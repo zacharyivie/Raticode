@@ -3,8 +3,21 @@ import ReactDOM from "react-dom/client";
 import { createHashRouter, RouterProvider } from "react-router-dom";
 import { AppCrashBoundary, RouteCrashPage } from "./components/AppCrashBoundary.jsx";
 import { installGoferApiFetchAuth } from "./lib/api.js";
-const App = lazy(() => import("./pages/App.jsx"));
 import "./styles/index.css";
+
+// App.jsx exports helpers beside its component, so React Fast Refresh rejected every
+// update to it (or to a module only it reaches), passed the update here, rejected it again
+// because this file has no exports, and Vite reloaded the whole window. Nothing in the app
+// imports those helpers but App itself (tests do, outside Vite), so the refresh can skip
+// them and swap the new App in place, keeping what the studio has open.
+let appHelperExports = [];
+const App = lazy(() => import("./pages/App.jsx").then((module) => {
+  appHelperExports = Object.keys(module).filter((name) => name !== "default");
+  return module;
+}));
+if (import.meta.hot) {
+  window.__getReactRefreshIgnoredExports = ({ id }) => (String(id).endsWith("/src/pages/App.jsx") ? appHelperExports : []);
+}
 
 installGoferApiFetchAuth();
 

@@ -21,7 +21,7 @@ async function request(options = {}) {
   return payload;
 }
 
-function refreshRemLibrary() {
+export function refreshRemLibrary() {
   inflight ??= request()
     .then((payload) => publish({ loaded: true, error: "", ...payload }))
     .catch((error) => publish({ ...state, loaded: true, error: error.message }))

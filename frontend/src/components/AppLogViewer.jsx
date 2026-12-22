@@ -23,6 +23,15 @@ import {
 import { askRemAboutText } from "../lib/fileAttachments.js";
 import WorktreeContextMenu from "./WorktreeContextMenu.jsx";
 
+export const LOG_TEXT = {
+  title: "Application log",
+  description: "Messages from the desktop app, its backend and phone connections as they happen, newest first. The same message repeated in a row shows once with a count; click the count to see each entry. Drag across rows to select them, then right-click to copy them or ask Rem.",
+  source: "Source",
+  copy: "Copy shown",
+  history: "Include earlier launches",
+  about: "What this log includes",
+};
+
 const POLL_MS = 1000;
 const PAGE = 200;
 // Dragging within this distance of the list's top or bottom edge scrolls it.
@@ -81,7 +90,9 @@ export default function AppLogViewer({ bridge, logFile, version = "", platform =
   const [levels, setLevels] = useState(DEFAULT_LEVELS);
   const [source, setSource] = useState("all");
   const [query, setQuery] = useState("");
-  const [pausedAt, setPausedAt] = useState(null);
+  // appendEntries replaces the bounded array, so a pause can retain the rows
+  // on screen while polling continues to rotate the live log.
+  const [pause, setPause] = useState(null);
   const [shown, setShown] = useState(PAGE);
   const [showHistory, setShowHistory] = useState(true);
   const [notice, setNotice] = useState("");
@@ -91,8 +102,6 @@ export default function AppLogViewer({ bridge, logFile, version = "", platform =
   const [activeKey, setActiveKey] = useState(null);
   const [expanded, setExpanded] = useState(EMPTY);
   const [menu, setMenu] = useState(null);
-  // Selecting pauses the list so rows don't move under the pointer; clearing resumes it.
-  const autoPaused = useRef(false);
   const drag = useRef(null);
   const listRef = useRef(null);
   const cursor = useRef(0);
@@ -130,13 +139,17 @@ export default function AppLogViewer({ bridge, logFile, version = "", platform =
     return () => { stopped = true; window.clearTimeout(timer); };
   }, [bridge, poll]);
 
-  const visibleLive = useMemo(() => (pausedAt === null ? live : live.filter((entry) => entry.seq <= pausedAt)), [live, pausedAt]);
-  const waiting = pausedAt === null ? 0 : live.length - visibleLive.length;
+  const visibleLive = pause?.entries ?? live;
+  const lastVisible = visibleLive.at(-1)?.seq ?? 0;
+  const waiting = pause ? live.length - 1 - live.findLastIndex((entry) => entry.seq <= lastVisible) : 0;
   const earlier = useMemo(() => (showHistory ? history?.entries || [] : []), [showHistory, history]);
   const matchingLive = useMemo(() => visibleLive.filter((entry) => matchesFilter(entry, { levels, source, query })).reverse(), [visibleLive, levels, source, query]);
   const matchingHistory = useMemo(() => earlier.filter((entry) => matchesFilter(entry, { levels, source, query })).reverse(), [earlier, levels, source, query]);
   const counts = useMemo(() => countLevels(visibleLive, earlier), [visibleLive, earlier]);
-  const sources = useMemo(() => sourcesOf(live, history?.entries), [live, history]);
+  const sources = useMemo(() => sourcesOf(visibleLive, history?.entries), [visibleLive, history]);
+  // When the last entry from a source rolls out, the dropdown falls back to
+  // All sources. Reset the filter too, including when leaving a paused snapshot.
+  if (source !== "all" && !sources.includes(source)) setSource("all");
   const total = matchingLive.length + matchingHistory.length;
   // Repeats of one message in a row share a row; pages count rows, not entries.
   const liveGroups = useMemo(() => groupRepeats(matchingLive), [matchingLive]);
@@ -162,7 +175,8 @@ export default function AppLogViewer({ bridge, logFile, version = "", platform =
   const count = (n) => `${n} ${n === 1 ? "entry" : "entries"}`;
 
   function select(keys, { from = anchor, active } = {}) {
-    if (keys.length && pausedAt === null) { setPausedAt(live.at(-1)?.seq ?? 0); autoPaused.current = true; }
+    if (!keys.length) return clearSelection();
+    if (!pause) setPause({ entries: live, automatic: true });
     setSelected(new Set(keys));
     if (from !== undefined) setAnchor(from);
     if (active) setActiveKey(active);
@@ -171,7 +185,7 @@ export default function AppLogViewer({ bridge, logFile, version = "", platform =
   function clearSelection() {
     setSelected(EMPTY);
     setAnchor(null);
-    if (autoPaused.current) { autoPaused.current = false; setPausedAt(null); }
+    if (pause?.automatic) setPause(null);
   }
 
   async function copy(entries, what) {
@@ -322,21 +336,21 @@ export default function AppLogViewer({ bridge, logFile, version = "", platform =
   const n = chosen.length;
   return <section aria-labelledby="app-log-heading" className="app-log space-y-2">
     <div className="flex flex-wrap items-center gap-2">
-      <h3 id="app-log-heading" className="mr-auto text-xs font-semibold">Application log</h3>
-      <button type="button" className="app-log-button" aria-pressed={pausedAt === null} onClick={() => { autoPaused.current = false; setPausedAt(pausedAt === null ? (live.at(-1)?.seq ?? 0) : null); }}>
-        <span aria-hidden="true" className={pausedAt === null ? "app-log-live-dot" : "app-log-paused-dot"} />
-        {pausedAt === null ? "Following" : waiting ? `Paused, ${waiting} new` : "Paused"}
+      <h3 id="app-log-heading" className="mr-auto text-xs font-semibold">{LOG_TEXT.title}</h3>
+      <button type="button" className="app-log-button" aria-pressed={!pause} onClick={() => setPause(pause ? null : { entries: live, automatic: false })}>
+        <span aria-hidden="true" className={pause ? "app-log-paused-dot" : "app-log-live-dot"} />
+        {!pause ? "Following" : waiting ? `Paused, ${waiting} new` : "Paused"}
       </button>
-      <button type="button" className="app-log-button" disabled={!total} onClick={() => void copy([...matchingLive, ...matchingHistory], "shown")}>Copy shown</button>
+      <button type="button" className="app-log-button" disabled={!total} onClick={() => void copy([...matchingLive, ...matchingHistory], "shown")}>{LOG_TEXT.copy}</button>
     </div>
-    <p className="text-[11px] text-muted">Messages from the desktop app, its backend and phone connections as they happen, newest first. The same message repeated in a row shows once with a count; click the count to see each entry. Drag across rows to select them, then right-click to copy them or ask Rem.</p>
+    <p className="text-[11px] text-muted">{LOG_TEXT.description}</p>
     <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Levels to show">
       {LOG_LEVELS.map(({ id, label }) => <button key={id} type="button" title={`Show ${label.toLowerCase()}`} aria-pressed={levels[id]} className={`app-log-chip app-log-chip-${id}`} onClick={() => { setLevels({ ...levels, [id]: !levels[id] }); resetView(); }}>
         {label}<span className="app-log-count">{counts[id]}</span>
       </button>)}
     </div>
     <div className="flex flex-wrap items-center gap-2">
-      <label className="flex items-center gap-1.5 text-[11px] text-muted">Source
+      <label className="flex items-center gap-1.5 text-[11px] text-muted">{LOG_TEXT.source}
         <select className="app-log-field" value={source} onChange={(event) => { setSource(event.target.value); resetView(); }}>
           <option value="all">All sources</option>
           {sources.map((id) => <option key={id} value={id}>{sourceName(id)}</option>)}
@@ -359,7 +373,7 @@ export default function AppLogViewer({ bridge, logFile, version = "", platform =
       aria-activedescendant={activeKey && byKey.has(activeKey) ? rowId(activeKey) : undefined}
       onMouseDown={onMouseDown} onMouseMove={onMouseMove} onContextMenu={openMenu} onKeyDown={onKeyDown}
       onDoubleClick={(event) => { const key = rowKeyFrom(event.target); if (key && !ownsPointer(event.target)) toggleExpanded(key); }}>
-      {total === 0 ? <p className="app-log-empty">{live.length || earlier.length ? "No entries match these filters." : "No log entries yet."}</p> : null}
+      {total === 0 ? <p className="app-log-empty">{visibleLive.length || earlier.length ? "No entries match these filters." : "No log entries yet."}</p> : null}
       {liveShown.length ? <div role="group" aria-label="This session">{liveShown.map(renderGroup)}</div> : null}
       {historyShown.length ? <div role="group" aria-labelledby="app-log-earlier">
         <p id="app-log-earlier" className="app-log-divider">Before this launch{history?.truncated ? " (most recent part of the log file)" : ""}</p>
@@ -371,10 +385,10 @@ export default function AppLogViewer({ bridge, logFile, version = "", platform =
     <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted">
       <span className="mr-auto">{more ? `Showing the newest ${shownEntries} of ${total} matching entries.` : `${total} matching ${total === 1 ? "entry" : "entries"}.`}</span>
       {more ? <button type="button" className="app-log-button" onClick={() => setShown(shown + PAGE)}>Show {PAGE} more</button> : null}
-      <label className="flex items-center gap-1.5"><input type="checkbox" checked={showHistory} onChange={(event) => setShowHistory(event.target.checked)} />Include earlier launches</label>
+      <label className="flex items-center gap-1.5"><input type="checkbox" checked={showHistory} onChange={(event) => setShowHistory(event.target.checked)} />{LOG_TEXT.history}</label>
     </div>
     <details className="app-log-about text-[11px] text-muted">
-      <summary className="cursor-pointer text-ink">What this log includes</summary>
+      <summary className="cursor-pointer text-ink">{LOG_TEXT.about}</summary>
       <ul className="mt-1 list-disc space-y-1 pl-4">
         <li>Included: desktop app warnings and errors, backend messages at every level, phone and paired-desktop connections, window errors and crashes, and built-in browser problems.</li>
         <li>Debug is hidden by default. It adds detail such as connections that closed before identifying themselves.</li>
@@ -382,7 +396,7 @@ export default function AppLogViewer({ bridge, logFile, version = "", platform =
         <li>Ask Rem attaches the selected entries to Rem&apos;s message box and puts the cursor there for your question; nothing is sent until you send it. Copy puts the same text on the clipboard. Selecting a repeated message takes in every entry it counts, each with its own time.</li>
         <li>Not included: Electron and Chromium&apos;s own native messages, such as GPU or graphics warnings. They only reach a terminal. On a Mac, quit Raticode and start it from Terminal with <code>/Applications/Raticode.app/Contents/MacOS/Raticode</code> to see them.</li>
         <li>Phone problems that never reach this computer, such as a wrong Wi-Fi network or a firewall that blocks the connection, appear only on the phone. If the phone times out and nothing appears here, check the computer&apos;s firewall (on a Mac: System Settings › Network › Firewall).</li>
-        <li>Kept: the newest 5,000 entries of this session in memory, and up to four 5 MB files on disk{logFile ? <> at <span className="select-text break-all">{logFile}</span></> : null}.</li>
+        <li>The live log keeps the newest 5,000 entries of this session. Pausing holds the current list until you resume. Raticode keeps up to four 5 MB files on disk{logFile ? <> at <span className="select-text break-all">{logFile}</span></> : null}.</li>
       </ul>
     </details>
   </section>;

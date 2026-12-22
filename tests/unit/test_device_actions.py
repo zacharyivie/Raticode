@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import secrets
+import socket
 import threading
 import time
 from collections.abc import Iterator
@@ -20,7 +21,7 @@ from gofer.devices import control as control_module
 from gofer.devices.control import DEVICE_ACTIONS, DeviceControl, Needs
 from gofer.devices.registry import PairingError
 from gofer.devices.storage import StorageError
-from tests.unit.test_device_application import TestSecrets
+from tests.helpers.stand_ins import MemorySecrets
 
 LOOPBACK = {"host": "127.0.0.1", "port": 4100}
 WIFI = {"host": "192.168.1.20", "port": 4100}
@@ -35,8 +36,23 @@ def control(tmp_path, monkeypatch) -> Iterator[DeviceControl]:
         "RATICODE_DEVICE_PORT",
     ):
         monkeypatch.delenv(name, raising=False)
-    value = DeviceControl(tmp_path, store=TestSecrets())
+    value = DeviceControl(tmp_path, store=MemorySecrets())
     value.action({"action": "enable"})
+    yield value
+    value.close()
+
+
+@pytest.fixture
+def stopped(tmp_path, monkeypatch) -> Iterator[DeviceControl]:
+    """A desktop whose paired-device service has not been turned on yet."""
+    for name in (
+        "RATICODE_DEVICE_EXPERIMENTAL_NETWORK",
+        "RATICODE_DEVICE_HOST",
+        "RATICODE_DEVICE_PORT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    value = DeviceControl(tmp_path, store=MemorySecrets())
+    assert value.registry is None
     yield value
     value.close()
 
@@ -74,7 +90,7 @@ def test_every_action_has_a_handler_and_a_parity_key():
 def test_actions_need_the_started_service_except_enable(tmp_path, monkeypatch):
     monkeypatch.delenv("RATICODE_DEVICE_HOST", raising=False)
     monkeypatch.delenv("RATICODE_DEVICE_EXPERIMENTAL_NETWORK", raising=False)
-    control = DeviceControl(tmp_path, store=TestSecrets())
+    control = DeviceControl(tmp_path, store=MemorySecrets())
     try:
         for name in ("cancel_invitation", "fleet_status", "tailnet_check", "not_an_action"):
             with pytest.raises(StorageError, match="protected_device_service_unavailable"):
@@ -241,3 +257,132 @@ def test_reconnect_runs_one_at_a_time_and_cancel_pairing_stops_it(control, monke
         time.sleep(0.01)
     assert started == [(near, LOOPBACK)]
     assert control.action({"action": "cancel_pairing"})["outbound"] == "failed"
+
+
+SWITCHES = [
+    ("remote_control", "invalid_remote_control_choice", "remote_control_peers"),
+    ("desktop_control", "invalid_desktop_control_choice", "desktop_control_peers"),
+]
+
+
+@pytest.mark.parametrize("choice", [None, 1, "true", [], {}])
+@pytest.mark.parametrize(("action", "error", "peers"), SWITCHES)
+def test_phone_control_switches_reject_a_non_boolean(control, action, error, peers, choice):
+    phone = paired(control, "controller")
+    control.action({"action": action, "device_id": phone, "enabled": True})
+    with pytest.raises(PairingError, match=error):
+        control.action({"action": action, "device_id": phone, "enabled": choice})
+    assert control.status()[peers] == [phone]
+    control.action({"action": action, "device_id": phone, "enabled": False})
+    with pytest.raises(PairingError, match=error):
+        control.action({"action": action, "device_id": phone, "enabled": choice})
+    assert control.status()[peers] == []
+
+
+@pytest.mark.parametrize(("action", "error", "peers"), SWITCHES)
+def test_phone_control_switches_turn_on_and_off_for_paired_phones_only(
+    control, action, error, peers
+):
+    phone, desktop = paired(control, "controller"), paired(control, "desktop")
+    assert control.status()[peers] == []
+    on = control.action({"action": action, "device_id": phone, "enabled": True})
+    assert on[peers] == [phone]
+    off = control.action({"action": action, "device_id": phone, "enabled": False})
+    assert off[peers] == []
+    with pytest.raises(PairingError, match="phone_required"):
+        control.action({"action": action, "device_id": desktop, "enabled": True})
+    with pytest.raises(PairingError, match="peer_unavailable"):
+        control.action({"action": action, "device_id": str(uuid4()), "enabled": True})
+    assert control.status()[peers] == []
+
+
+def grant_context(project: Any, **extra: Any) -> dict[str, Any]:
+    return {**CONTEXT, "project_path": str(project), **extra}
+
+
+def test_authorize_thread_refuses_a_bad_context(control, tmp_path):
+    peer, thread = paired(control, "controller"), str(uuid4())
+    project = tmp_path / "project"
+    project.mkdir()
+    body = {"action": "authorize_thread", "device_id": peer, "thread_id": thread}
+    not_a_dict: list[Any] = [None, "codex", [CONTEXT]]
+    for value in not_a_dict:
+        with pytest.raises(PairingError, match="invalid_thread_context"):
+            control.action({**body, "context": value})
+    with pytest.raises(PairingError, match="invalid_thread_context"):
+        control.action(body)
+    refused = [
+        (grant_context("project"), "missing_local_project"),
+        (grant_context(project, model=""), "missing_local_model"),
+        (grant_context(project, title="Remote\x07Rem"), "invalid_thread_title"),
+        (
+            grant_context(project, project_identity=[0, 0]),
+            "local_project_changed_since_authorization",
+        ),
+    ]
+    for context, error in refused:
+        with pytest.raises(ValueError, match=error):
+            control.action({**body, "context": context})
+    assert control.status()["grants"] == []
+
+
+def test_authorize_thread_stores_a_linked_project_as_its_real_folder(control, tmp_path):
+    peer, thread = paired(control, "controller"), str(uuid4())
+    project = tmp_path / "project"
+    project.mkdir()
+    link = tmp_path / "linked"
+    link.symlink_to(project, target_is_directory=True)
+    status = control.action(
+        {
+            "action": "authorize_thread",
+            "device_id": peer,
+            "thread_id": thread,
+            "context": grant_context(link),
+        }
+    )
+    [grant] = status["grants"]
+    assert grant["thread_id"] == thread
+    assert grant["project_path"] == str(project.resolve())
+    metadata = project.stat()
+    assert grant["project_identity"] == [metadata.st_dev, metadata.st_ino]
+    with pytest.raises(PairingError, match="peer_unavailable"):
+        control.action(
+            {
+                "action": "authorize_thread",
+                "device_id": str(uuid4()),
+                "thread_id": str(uuid4()),
+                "context": grant_context(project),
+            }
+        )
+    assert [g["thread_id"] for g in control.status()["grants"]] == [thread]
+
+
+@pytest.mark.parametrize("port", ["abc", "70000", "-1"])
+def test_enable_refuses_a_bad_listener_port_setting(stopped, monkeypatch, port):
+    monkeypatch.setenv("RATICODE_DEVICE_PORT", port)
+    with pytest.raises(PairingError, match="invalid_listener_port"):
+        stopped.action({"action": "enable"})
+    assert stopped.registry is None
+    assert stopped.status()["enabled"] is False
+    monkeypatch.delenv("RATICODE_DEVICE_PORT")
+    status = stopped.action({"action": "enable"})
+    assert status["enabled"] is True
+    assert stopped.registry is not None
+
+
+def test_enable_fails_while_another_program_holds_the_port(stopped, monkeypatch):
+    holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        holder.bind(("127.0.0.1", 0))
+        holder.listen()
+        port = holder.getsockname()[1]
+        monkeypatch.setenv("RATICODE_DEVICE_PORT", str(port))
+        with pytest.raises(OSError):
+            stopped.action({"action": "enable"})
+        assert stopped.registry is None
+        assert stopped.status()["enabled"] is False
+    finally:
+        holder.close()
+    status = stopped.action({"action": "enable"})
+    assert status["enabled"] is True
+    assert status["port"] == port

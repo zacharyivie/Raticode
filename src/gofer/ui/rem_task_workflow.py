@@ -30,7 +30,7 @@ from typing import Any
 
 from gofer.rattish.triggers import describe_cron
 from gofer.ui.rem_home_models import ACTIVE, WEEKDAYS, Recipe, RemConflict, now
-from gofer.ui.rem_home_store import NEWEST_RUN
+from gofer.ui.rem_home_store import NEWEST_RUN, with_internals
 
 # Schedules a cron trigger can repeat exactly. Interval tasks and one-time tasks can't.
 REPEATING = frozenset({"daily", "weekly", "cron"})
@@ -324,7 +324,11 @@ def start_draft(
             raise WorkflowSwitchError(
                 f"A task can become a workflow once it has passed {MIN_PASSES} times."
             )
-        runs = _passed_runs(db, task_id, RECENT_PASSES)
+        # The draft lists the commands their workers ran, from traces kept beside each run.
+        runs = [
+            with_internals(db, run, ("worker_traces",))
+            for run in _passed_runs(db, task_id, RECENT_PASSES)
+        ]
         draft = store.add_task(db, draft_recipe(task, runs, cli))
         draft["workflow_draft_for"] = {"task_id": task_id, "title": task["title"]}
         store.put(db, "tasks", draft)

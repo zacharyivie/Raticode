@@ -61,7 +61,7 @@ internal object UsageRangePrefs {
 internal data class SeriesLook(val fill: Color, val pattern: String)
 
 /** Patterns, by position, for a provider the desktop sent no style for. Those are drawn gray. */
-private val FALLBACK_PATTERNS = listOf("stripes", "dots", "horizontal", "vertical", "cross", "grid", "back-stripes", "checks", "rings", "solid")
+internal val FALLBACK_PATTERNS = listOf("stripes", "dots", "horizontal", "vertical", "cross", "grid", "back-stripes", "checks", "rings", "solid")
 
 /** A provider's look from the desktop's palette (gofer/core/provider_colors.py), or gray with a pattern. */
 internal fun seriesLook(provider: UsageSeriesProvider, index: Int, dark: Boolean): SeriesLook =
@@ -110,9 +110,12 @@ private fun Swatch(look: SeriesLook) {
     Canvas(Modifier.size(12.dp).clip(RoundedCornerShape(2.dp))) { drawLook(look, Rect(Offset.Zero, size)) }
 }
 
-/** A bucket's name in words, short for the scale or long for the selected bar. */
+/**
+ * A bucket's name in words, short for the scale or long for the selected bar, read at the start's own
+ * offset so a day never shifts into this phone's zone. A start that won't parse has no name, as on the desktop.
+ */
 internal fun bucketLabel(bucket: UsageBucket, kind: String, long: Boolean): String {
-    val start = runCatching { OffsetDateTime.parse(bucket.start) }.getOrNull() ?: return bucket.start
+    val start = runCatching { OffsetDateTime.parse(bucket.start) }.getOrNull() ?: return ""
     val pattern = when (kind) {
         "hour" -> if (long) "MMM d, h a" else "h a"
         "week" -> if (long) "'Week of' MMM d, yyyy" else "MMM d"

@@ -101,7 +101,20 @@ The list reads a small summary of each run, not its full record, so it stays qui
 
 The **Pause all triggers** switch in the view's header pauses every [trigger](../workflows/triggers.md#pause-all-triggers) on this computer at once (from 0.5.5). The line beside it counts how many triggers are on, or says when the pause began. While paused, scheduled times are skipped rather than caught up. Turning the switch off resumes exactly the triggers that were on before.
 
-Under the switch, **Set daily limit** sets an optional [daily limit](../workflows/triggers.md#daily-limit) on the estimated cost, tokens or both of every triggered run on this computer (new in 0.6.0). The line shows how much of it today has used. Once it is used up, triggered starts are skipped until midnight; runs you start yourself aren't affected. **Change** edits it and **Remove limit** clears it.
+Under it, a line says what runs triggers on this computer: **Running in Raticode**, **Running in the background scheduler**, or **Not running. Nothing will fire until Raticode or its scheduler starts.** Next comes the **[Start at login](../workflows/triggers.md#start-at-login)** switch, the same one each workflow's Triggers section has. It starts the background scheduler when you log in, so triggers still fire after a reboot with no Raticode window open. When it can't turn on, such as on Windows with a `%` in the data folder path, the reason shows under it in red and the switch stays off. *New in Raticode 0.8.0.*
+
+Below that, **Set daily limit** sets an optional [daily limit](../workflows/triggers.md#daily-limit) on the estimated cost, tokens or both of every triggered run on this computer (new in 0.6.0). The line shows how much of it today has used. Once it is used up, triggered starts are skipped until midnight; runs you start yourself aren't affected. **Change** edits it and **Remove limit** clears it.
+
+#### Triggers that aren't starting
+
+Under the switch, a short list names each trigger that is on but whose starts are skipped, headed **1 trigger isn't starting** or **3 triggers aren't starting**. Each row gives the workflow, the trigger's label (or its type and schedule or folder) and why, in the words the trigger's history uses:
+
+- **Workflow changed since you approved it.** The workflow or a file it runs changed after you [approved it](../workflows/triggers.md#approved-versions), or a file changed during a triggered run.
+- **Waiting for you to approve this workflow version.** An agent added the trigger and nobody has approved its workflow yet.
+- **Daily limit reached.** The trigger's own or this computer's [daily limit](../workflows/triggers.md#daily-limit) is used up for today.
+- A line starting **Can't start:**, such as a file trigger whose folder is gone or a webhook whose port is taken.
+
+Triggers with **Run edits without approval** on aren't listed for a change. **Open** opens the workflow in the Studio with **Workflow settings** showing, scrolled to its trigger in **Triggers**; for a change waiting for approval, the trigger's **Review changes** is already open. The list is empty while all triggers are paused, and it updates every 15 seconds. Your phone still gets its Workflow messages for these as before. *New in Raticode 0.8.0.*
 
 In a terminal, `Raticode rattish runs --all` prints the same list. Add `--status`, `--since` (an ISO time, or a span such as `30m`, `24h` or `7d`), `--workflow WORKFLOW_ID` and `--output text`. JSON output includes `totals` with the same summary line. See the [CLI reference](../reference/cli-commands.md#raticode-rattish-runs-list).
 
@@ -146,6 +159,7 @@ Pick a run in the run menu (**More graph actions › Select workflow run**):
 
 - **Resume** starts a new run that reuses the steps that finished and runs the failed or cut-off step again, then the steps after it. It works for failed, stopped and interrupted runs of the workflow as it was then. If the workflow changed since, start a new run instead.
 - **Run again with the same inputs** starts a new run of the workflow as it is now, with the inputs and trigger events the earlier run used. It works for a run with any outcome. The new run's record names the run it repeated (`rerun_of`).
+- **Add to tests** opens the **Tests** panel with a new test case that holds the run's inputs and trigger events, ready to save. It is off for the same reasons as Run again, and while the run is still going. See [Add a case from a run](../workflows/tests.md#add-a-case-from-a-run). *New in Raticode 0.8.0.*
 
 If Raticode or the computer stops in the middle of a run, Resume runs again only the step that was going when it stopped (from 0.6.2). As each step finishes, the run adds it to `RUN_ID.journal` beside its record, which only your user account can read. The next time the interrupted run is opened or resumed, its record takes in those steps and the journal is deleted. A run that ends deletes its journal, and clean-up and **Prune** delete it with the run.
 
@@ -153,7 +167,7 @@ When one of these buttons is off, a short line under it says why, such as that t
 
 ### Saved inputs and trigger events
 
-Each run saves the inputs it was started with and the [trigger events](../workflows/triggers.md#trigger-events) that started it, so Resume and Run again can use them:
+Each run saves the inputs it was started with and the [trigger events](../workflows/triggers.md#trigger-events) that started it, so Resume, Run again and Add to tests can use them:
 
 - They are saved beside the run's record, in the workflow's run folder, as `RUN_ID.inputs`. Only your user account can read the file.
 - Up to 256 file events are saved, and a webhook body up to 1 MiB, the most a trigger sends. A run started with more saves none of its values, and Resume and Run again say why.
@@ -289,7 +303,7 @@ The dialog lists each running run, with:
 - how it was started: **Manual**, **Trigger**, **Phone** or **Rem**
 - how long it has been running
 
-It also lists any files with unsaved changes, with **Keep drafts** and **Save all** as before. Then choose:
+It also lists any files with unsaved changes, with **Keep drafts** and **Save all** as before, and under **Running in terminals** any terminal still running a program, which closes with the window (see [Close a busy terminal](./terminal.md#close-a-busy-terminal)). Then choose:
 
 - **Cancel** keeps Raticode open and the runs going.
 - **Quit anyway**, or **Restart anyway** for an update, stops the runs and goes ahead. With unsaved files, the buttons read **Keep drafts and quit** and **Save all and quit** instead.
@@ -305,6 +319,7 @@ An `approval-gate` node asks you for a decision.
 - Read its message and subject before you approve or reject.
 - A gate with `options` shows one button per option instead of Approve and Reject, and a gate with `reply` adds a box for a typed reply. Options that count as a rejection are shown in red. *New in Raticode 0.6.0.* See [Choices and typed replies](../nodes/approval-gate.md#choices-and-typed-replies).
 - Routes can branch on the decision, including a timeout.
+- Under each answer button a line says what that answer runs next: **Then: publish** names the nodes its routes start, and **Then: the run ends** means no route goes on from that answer. A node whose route condition also reads something besides your answer, such as a workflow input or another node's output, is marked **(may run)**. A gate with a `decision-timeout` adds **If time runs out:** with what its timeout decision runs. Raticode works this out from the gate's routes when the gate starts waiting, so a route that runs after a rejection too, such as `to: publish`, shows under Reject as well. *New in Raticode 0.8.0.*
 - Provider tool approvals are separate. The coding CLI's own permissions control those.
 
 Fields are in the [approval-gate reference](../nodes/approval-gate.md); conditional routes are in [Routes](../workflows/routes.md).

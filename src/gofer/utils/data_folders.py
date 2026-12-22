@@ -22,6 +22,8 @@ MANAGED_DATA_FOLDERS = frozenset(
         "chat-provider-sessions",
         "chat-steering",
         "command-slots",
+        # RT Computer Use's per-turn capability files (gofer.ui.computer_tools).
+        "computer-grants",
         "devices",
         "generation-jobs",
         "headless",
@@ -34,6 +36,8 @@ MANAGED_DATA_FOLDERS = frozenset(
         "organization-shared-worktrees",
         "organization-skills",
         "organization-worktrees",
+        # Each provider's MCP config files for a turn, holding tokens and secret keys.
+        "provider-configs",
         "radish",
         # Report theme settings handed to report and Second Brain tool servers, by content.
         "report-themes",

@@ -42,9 +42,17 @@ Node summarize:
 
 - **Provider IDs** come from the Rattish provider contracts. Write `claude-code`, not the legacy name `claude_code`.
 - **Model and effort** default to the provider contract's choice when you leave them out. A deployment profile adds runtime settings but never overrides the provider, model or effort you wrote.
-- **Prompt.** Use inline `prompt` or `prompt-path`, not both. Bind values through `with` and use them in the prompt as `{{name}}`.
+- **Prompt.** Use inline `prompt` or `prompt-path`, not both. Bind values through `with` and use them in the prompt as <span v-pre>`{{name}}`</span>.
 - **Memory** is `"none"`, `run` or `all`. Quote `"none"` so it reads as a string, not the absence literal. It does not turn on Second Brain.
 - **Output** is text by default. For typed output, declare one schema source: `output-schema` or `output-schema-path`. `repair-attempts` (0 to 3) retries invalid structured output, and each retry uses the provider again.
+
+## Fast mode
+
+*New in Raticode 0.8.0.* In **Action > Model**, choose a suggested speed or enter its ID. For example, use `model: gpt-6.1-terra@fast` with `provider: codex` when Codex lists Fast for Terra. Keep `effort` separate. The same names work in fallback entries, model overrides and CLI model arguments. Use the plain model ID to leave speed to the provider. See [provider support and costs](../rem/providers.md#fast-mode).
+
+Cursor includes effort in some Fast model IDs. For example, if the node has `effort: low`, choosing `cursor-grok-4.5-low-fast` in **Try another model** keeps Fast. If the effort conflicts with the model ID, Raticode stops before calling Cursor. Clear the effort or choose a matching model.
+
+For official API profiles, `@fast` requests OpenAI [Fast mode](https://developers.openai.com/api/docs/guides/fast-mode) or Anthropic [Fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode). OpenAI also offers [Ultrafast](https://developers.openai.com/api/docs/guides/ultrafast-mode) on GPT-6.2 Astra, GPT-6.2 Sol, GPT-6 Astra and GPT-6.1 Sol. Use `@ultrafast` for those. The API key needs access. Local servers and custom API addresses receive their own model IDs unchanged.
 
 ## Configuration
 

@@ -132,6 +132,18 @@ export function KindBadge({ kind, label, large = false }) {
   </span>;
 }
 
+// Over a file on a message that is still uploading: a turning ring on a dimmed tile.
+// The upload is one request, so the ring shows it's under way, not how far.
+function UploadRing({ small = false }) {
+  const size = small ? 20 : 28;
+  return <span aria-hidden="true" className="absolute inset-0 grid place-items-center bg-black/35" data-upload-ring="">
+    <svg className="motion-safe:animate-spin" width={size} height={size} viewBox="0 0 24 24" fill="none">
+      <circle cx="12" cy="12" r="9" stroke="white" strokeOpacity="0.35" strokeWidth="3" />
+      <path d="M12 3a9 9 0 0 1 9 9" stroke="white" strokeWidth="3" strokeLinecap="round" />
+    </svg>
+  </span>;
+}
+
 // One attachment. `variant` is composer (a compact chip with a small thumbnail and a
 // remove button) or message (pictures and videos get a larger thumbnail).
 export function AttachmentTile({ attachment, variant = "message", inverse = false, onRemove, onOpenLink }) {
@@ -232,10 +244,11 @@ export function AttachmentThumb({ attachment, inverse = false, onOpenLink, onGon
             : source.status === "loading"
               ? <span aria-hidden="true" className="block h-full w-full animate-pulse bg-slate-200/70 motion-reduce:animate-none dark:bg-white/5" />
               : <KindBadge kind={kind} label={label} large />}
+          {attachment.uploading ? <UploadRing /> : null}
         </span>
         <span className="flex min-w-0 flex-col px-2 py-1">
           <span className={`attachment-name truncate text-[11px] ${CAPTION_INK(inverse)}`}>{attachment.name}</span>
-          <span className={`attachment-meta truncate text-[10px] ${CAPTION_MUTED(inverse)}`}>{label} · {size}</span>
+          <span className={`attachment-meta truncate text-[10px] ${CAPTION_MUTED(inverse)}`}>{attachment.uploading ? `Uploading · ${size}` : `${label} · ${size}`}</span>
         </span>
       </button>
       {open ? <Suspense fallback={null}><AttachmentPreview attachment={attachment} onClose={() => setOpen(false)} onOpenLink={onOpenLink} /></Suspense> : null}
@@ -256,11 +269,43 @@ export function AttachmentRow({ attachment, inverse = false, onOpenLink, onGone 
       <button type="button" aria-label={`Preview ${attachment.name}`} title={`${attachment.name} · ${size}`}
         className="flex min-w-0 flex-1 items-center gap-2 rounded-[inherit] p-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60"
         onClick={() => setOpen(true)}>
-        <span className="h-9 w-9 shrink-0 overflow-hidden rounded-md"><KindBadge kind={kind} label={label} /></span>
+        <span className="relative h-9 w-9 shrink-0 overflow-hidden rounded-md"><KindBadge kind={kind} label={label} />{attachment.uploading ? <UploadRing small /> : null}</span>
         <span className="flex min-w-0 flex-1 flex-col">
           <span className={`attachment-name truncate text-xs font-medium ${CAPTION_INK(inverse)}`}>{attachment.name}</span>
-          <span className={`attachment-meta truncate text-[11px] ${CAPTION_MUTED(inverse)}`}>{label} · {size}</span>
+          <span className={`attachment-meta truncate text-[11px] ${CAPTION_MUTED(inverse)}`}>{attachment.uploading ? `Uploading · ${size}` : `${label} · ${size}`}</span>
         </span>
+      </button>
+      {open ? <Suspense fallback={null}><AttachmentPreview attachment={attachment} onClose={() => setOpen(false)} onOpenLink={onOpenLink} /></Suspense> : null}
+    </span>
+  );
+}
+
+// One file in a conversation's condensed list: a small chip with a tiny picture (or its
+// file type's icon) and its name. A picture opens in the message's gallery; anything else,
+// an HTML page too, opens in the viewer. Calls onGone when the file turns out to be gone.
+export function AttachmentChip({ attachment, onOpenLink, onGone }) {
+  const { kind, label } = fileKind(attachment.name, attachment.type);
+  const source = useAttachmentSource(attachment, kind === "image");
+  const [broken, setBroken] = useState(false);
+  const [open, setOpen] = useState(false);
+  const node = useRef(null);
+  useEffect(() => setBroken(false), [source.url]);
+  useEffect(() => { if (source.status === "missing") onGone?.(attachment); }, [source.status, attachment, onGone]);
+  const shown = kind === "image" && source.url && !broken ? source.url : "";
+  const openInGallery = useGalleryPicture({ url: shown, name: attachment.name, node,
+    actions: close => previewActions(source.path, onOpenLink, close) });
+  const Icon = ICONS[kind] || File;
+  const size = formatBytes(attachment.size);
+  return (
+    <span ref={node} className="attachment-chip inline-flex min-w-0 max-w-[15rem] rounded-md border border-line bg-slate-50 dark:bg-[#1f1f22]"
+      data-attachment-kind={kind} data-attachment-name={attachment.name} data-attachment-chip="">
+      <button type="button" aria-label={`Preview ${attachment.name}`} title={`${attachment.name} · ${label} · ${size}`}
+        className="flex h-7 min-w-0 items-center gap-1.5 rounded-[inherit] py-0.5 pl-0.5 pr-2 text-left outline-none hover:bg-slate-100 focus-visible:ring-2 focus-visible:ring-indigo-500/60 dark:hover:bg-white/10"
+        onClick={() => (openInGallery ? openInGallery() : setOpen(true))}>
+        <span aria-hidden="true" className={`grid h-6 w-6 shrink-0 place-items-center overflow-hidden rounded ${shown ? "bg-black/5" : TINTS[kind] || TINTS.file}`}>
+          {shown ? <img alt="" className="h-full w-full object-cover" src={shown} onError={() => setBroken(true)} /> : <Icon size={13} />}
+        </span>
+        <span className="attachment-name min-w-0 truncate text-xs text-ink">{attachment.name}</span>
       </button>
       {open ? <Suspense fallback={null}><AttachmentPreview attachment={attachment} onClose={() => setOpen(false)} onOpenLink={onOpenLink} /></Suspense> : null}
     </span>

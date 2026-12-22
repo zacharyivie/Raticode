@@ -109,6 +109,25 @@ def _fresh_memo() -> None:
         artifacts._validated_artifacts.clear()
 
 
+def test_starters_with_bound_urls_reuse_the_compiled_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fresh_memo()
+    loads = _LoadIrCalls(monkeypatch)
+    starters = Path(__file__).parents[2] / "rattish" / "starters"
+    for name in ("notify-on-condition", "summarize-a-link"):
+        source = tmp_path / name / "workflow.rattish"
+        source.parent.mkdir()
+        shutil.copyfile(starters / name / source.name, source)
+        first = artifacts.compile_rattish_file(source, data_dir=tmp_path / "data")
+        assert not first.cache_hit
+        for _ in range(2):
+            again = artifacts.compile_rattish_file(source, data_dir=tmp_path / "data")
+            assert again.cache_hit, loads.errors
+            assert again.ir == first.ir
+    assert loads.calls == 2
+
+
 def test_cache_hit_reuses_validated_artifact_without_load_ir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -314,3 +333,135 @@ def test_load_ir_reuses_validators_and_checks_each_output_schema_once(
         with pytest.raises(runtime.InvalidRattishIrError, match="invalid JSON Schema"):
             runtime.load_ir(document, schema, contracts, providers, {})
     assert len(checks) == 2
+
+
+def _write_source(path: Path, source: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(source, encoding="utf-8")
+    return path
+
+
+def _plain_workflow(name: str) -> str:
+    return f"Rattish: 1\nWorkflow:\n  name: {name}\n"
+
+
+CHILD_WORKFLOW = (
+    "Rattish: 1\nWorkflow:\n  name: Child\n  interface-version: 1\n"
+    "Node run:\n  type: bash-command\n  command: printf child\n"
+)
+
+
+def _parent_workflow(reference: str) -> str:
+    return f"Rattish: 1\nWorkflow:\n  name: Parent\nNode child:\n  type: workflow\n  {reference}\n"
+
+
+def _count_parses(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Clear the references cache and record each source artifacts parses."""
+    artifacts._workflow_references.cache_clear()
+    parsed: list[str] = []
+    original = artifacts.parse_rattish
+
+    def counted(source: str, *args: Any, **kwargs: Any) -> Any:
+        parsed.append(source)
+        return original(source, *args, **kwargs)
+
+    monkeypatch.setattr(artifacts, "parse_rattish", counted)
+    return parsed
+
+
+def test_workflow_listing_parses_each_unchanged_source_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The run monitor lists workflows every 5 s; unchanged sources aren't parsed again."""
+    from gofer.ui.api import list_workflow_payloads, open_project_payload
+
+    project = tmp_path / "project"
+    sources = [
+        _write_source(project / ".raticode" / name / "workflow.rattish", _plain_workflow(name))
+        for name in ("first", "second", "third")
+    ]
+    registry = tmp_path / "data"
+    open_project_payload(project, registry_dir=registry)
+    parsed = _count_parses(monkeypatch)
+
+    first = list_workflow_payloads(registry)
+    assert [item["status"] for item in first["workflows"]] == ["Ready"] * 3
+    assert len(parsed) == 3
+    parsed.clear()
+    list_workflow_payloads(registry)
+    assert parsed == []
+
+    sources[1].write_text(_plain_workflow("Edited"), encoding="utf-8")
+    edited = list_workflow_payloads(registry)
+    assert parsed == [_plain_workflow("Edited")]
+    assert "Edited" in {item["name"] for item in edited["workflows"]}
+
+
+def _listing_error_codes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record the diagnostic code of each workflow a listing reports as broken."""
+    from gofer.ui import api
+
+    codes: list[str] = []
+    original = api._rattish_validation_summary
+
+    def recording(exc: BaseException) -> str:
+        diagnostics = getattr(exc, "diagnostics", None) or getattr(
+            exc.__cause__, "diagnostics", None
+        )
+        codes.extend(item.code for item in diagnostics or ())
+        return original(exc)
+
+    monkeypatch.setattr(api, "_rattish_validation_summary", recording)
+    return codes
+
+
+@pytest.mark.parametrize("change", ["unregister", "delete"])
+def test_listing_sees_a_child_workflow_removed_after_its_parent_was_listed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    from gofer.rattish import workspaces
+    from gofer.ui.api import list_workflow_payloads, open_project_payload
+
+    project = tmp_path / "project"
+    child = _write_source(project / ".raticode" / "child" / "workflow.rattish", CHILD_WORKFLOW)
+    reference = (
+        "workflow-id: child"
+        if change == "unregister"
+        else "workflow-path: .raticode/child/workflow.rattish"
+    )
+    _write_source(
+        project / ".raticode" / "parent" / "workflow.rattish", _parent_workflow(reference)
+    )
+    registry = tmp_path / "data"
+    open_project_payload(project, registry_dir=registry)
+    parsed = _count_parses(monkeypatch)
+    codes = _listing_error_codes(monkeypatch)
+
+    for _ in range(2):
+        before = list_workflow_payloads(registry)
+        statuses = {item["name"]: item["status"] for item in before["workflows"]}
+        assert statuses == {"Child": "Ready", "Parent": "Ready"}
+    assert len(parsed) == 2  # each source once, then from the cache
+
+    if change == "unregister":
+        with workspaces._registry_transaction(registry.resolve()) as document:
+            document["workflows"] = [
+                item for item in document["workflows"] if item["id"] != "child"
+            ]
+        expected = {"RATTISH_CHILD_WORKFLOW_UNRESOLVED"}
+    else:
+        child.unlink()
+        expected = {"RATTISH_CHILD_WORKFLOW_UNRESOLVED", "RATTISH_WORKFLOW_PATH_INVALID"}
+
+    after = list_workflow_payloads(registry)
+    parent = next(item for item in after["workflows"] if item["name"] == "Parent")
+    assert parent["status"] == "Error"
+    assert codes and set(codes) <= expected, codes
+
+    # The same listing without the cache reports the same error.
+    cached_codes = list(codes)
+    codes.clear()
+    artifacts._workflow_references.cache_clear()
+    uncached = list_workflow_payloads(registry)
+    assert next(item for item in uncached["workflows"] if item["name"] == "Parent") == parent
+    assert codes == cached_codes

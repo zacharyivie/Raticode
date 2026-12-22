@@ -14,7 +14,8 @@ object AskRem {
     // The desktop stays the authority and refuses to read these files; this keeps a phone from passing one on if an older
     // desktop sends it anyway.
     private val SECRET_NAME = Regex("credential|secret|token|oauth|password|passwd|apikey|api[_-]key|^auth\\.json$" +
-        "|^\\.env(\\..*)?$|^id_[^.]+(\\.pub)?$|\\.(pem|key|p12|pfx|jks|keystore|kdbx|ppk)$" +
+        "|^\\.env(?!(?:\\.[^.]+)*\\.(?:example|sample|template|tpl|tmpl|dist|defaults?)$)(?:\\.[^.]+)*$" +
+        "|^id_[^.]+$|\\.(pem|key|p12|pfx|jks|keystore|kdbx|ppk)$" +
         "|^[._]netrc$|^\\.npmrc$|^\\.pypirc$|^\\.pgpass$|^\\.dockercfg$|^kubeconfig$" +
         "|\\.tfstate(\\.backup)?$", RegexOption.IGNORE_CASE)
     private val SECRET_IN_FOLDER = setOf(".git" to "config", ".docker" to "config.json", ".kube" to "config")

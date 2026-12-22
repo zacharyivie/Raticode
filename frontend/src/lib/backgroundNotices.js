@@ -1,7 +1,8 @@
 // Desktop notifications for things that finish while Raticode is in the background:
-// a thread's turn, Rem's reply, an approval Rem waits on in a tab, and Rem tasks.
+// a thread's turn, Rem's reply, an approval Rem waits on in a tab, Rem tasks, a trigger
+// that stops starting, and a post due or in Problems (both triggerNotices.js).
 // Electron grants web notifications; a browser only shows them once allowed.
-// A notice names the thread or tab, never the agent's words, like the phone's default.
+// A notice names the thread, tab or workflow, never the agent's words, like the phone's default.
 
 let enabled = true;
 // Tags already shown, so a thread notifies once per turn and an approval once per request.
@@ -18,7 +19,7 @@ export function backgroundNoticesAllowed() {
 }
 
 // The kinds a notice can be, as the app log names them.
-const NOTICE_KINDS = Object.freeze(["run", "reply", "thread", "approval", "self-work round"]);
+const NOTICE_KINDS = Object.freeze(["run", "reply", "thread", "approval", "self-work round", "trigger", "post"]);
 
 // Electron on Linux turns a notice's tag into the libnotify ID it replaces, so every
 // tagged notice would ask KDE or GNOME to replace a notice that doesn't exist, or another

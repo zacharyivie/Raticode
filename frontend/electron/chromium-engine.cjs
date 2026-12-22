@@ -18,6 +18,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { cookieMatchesSite } = require("./browser-policy.cjs");
 const { exitBeforeReady, streamDrained } = require("./browser-exit.cjs");
+const { delay } = require("./browser-utils.cjs");
 
 const LAUNCH_TIMEOUT_MS = 45000;
 const COMMAND_TIMEOUT_MS = 60000;
@@ -632,10 +633,6 @@ function cookieParam(cookie) {
     ...(Number.isInteger(cookie.sourcePort) ? { sourcePort: cookie.sourcePort } : {}),
     ...(cookie.partitionKey ? { partitionKey: cookie.partitionKey } : {}),
   };
-}
-
-function delay(ms) {
-  return new Promise((resolve) => { setTimeout(resolve, ms); });
 }
 
 module.exports = {

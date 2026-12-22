@@ -20,6 +20,10 @@ let failRefresh = false;
 let failSave = false;
 let storageAvailable = true;
 let pendingRefreshes = 0;
+// Held reads wait here until the test lets them answer: provider checks and token use apart.
+let holdRefresh = false;
+let holdTokens = false;
+const held = [];
 const credentialRequests = [];
 const alertRequests = [];
 let alertSettings = { enabled: true, thresholds: [80, 95], defaults: { enabled: true, thresholds: [80, 95] } };
@@ -141,6 +145,7 @@ async function main() {
           configuredCredentials.set(key, state);
           return response.end(JSON.stringify(credentialConfig(data.provider, data.profile)));
         }
+        if ((holdRefresh && request.method === "POST") || (holdTokens && request.url.includes("sections=tokens"))) await new Promise(resolve => held.push(resolve));
         if (request.method === "POST" && failRefresh) { response.statusCode = 503; return response.end('{"error":"Usage refresh unavailable"}'); }
         if (request.method === "POST" && pendingRefreshes > 0) { pendingRefreshes -= 1; return response.end(JSON.stringify({ ...overview, refreshing: true })); }
         response.end(JSON.stringify(overview));
@@ -235,36 +240,59 @@ async function main() {
   // Limit alerts: on by default at 80 and 95; levels keep a draft until blur and a rejected save shows why.
   await wait("document.querySelector('.usage-alerts [role=switch]') !== null");
   assert.equal(await evaluate("document.querySelector('.usage-alerts [role=switch]').getAttribute('aria-checked')"), "true");
-  assert.deepEqual(await evaluate("[...document.querySelectorAll('.usage-alert-level input')].map(input => input.value)"), ["80", "95"]);
+  const levels = () => evaluate("[...document.querySelectorAll('.usage-alert-level input')].map(input => input.value)");
+  assert.deepEqual(await levels(), ["80", "95"]);
   const levelInput = index => `document.querySelectorAll('.usage-alert-level input')[${index}]`;
   async function typeLevel(index, value) {
     await evaluate(`(() => { const input = ${levelInput(index)}; input.focus(); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(value)}); input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
   }
+  await typeLevel(0, "96");
+  await evaluate(`${levelInput(0)}.blur()`);
+  await wait("document.querySelector('.usage-alerts [role=alert]')?.textContent === 'The second alert level must be higher than the first.'");
+  assert.deepEqual(alertRequests, [{ thresholds: [96, 95] }]);
+  assert.deepEqual(await levels(), ["80", "95"]);
+  await evaluate("document.querySelector('.usage-alerts').scrollIntoView({ block: 'center' })");
+  await screenshot("limit-alerts-rejected");
+  await typeLevel(1, "99");
+  await evaluate(`${levelInput(1)}.blur()`);
+  await wait("!document.querySelector('.usage-alerts [role=switch]').disabled");
+  assert.deepEqual(alertRequests.at(-1), { thresholds: [80, 99] });
+  assert.deepEqual(await levels(), ["80", "99"]);
+  assert.equal(await evaluate("document.querySelector('.usage-alerts [role=alert]')"), null);
+  await win.loadURL(pageUrl);
+  await wait("document.querySelectorAll('.usage-account').length === 6 && document.querySelector('.usage-alerts [role=switch]') !== null");
+  assert.deepEqual(await levels(), ["80", "99"], "Reopening Settings shows the saved pair");
+  await evaluate("document.querySelector('.usage-alerts').scrollIntoView({ block: 'center' })");
+  await screenshot("limit-alerts-reopened");
+  const beforeLevelEdit = alertRequests.length;
   await typeLevel(0, "");
   assert.equal(await evaluate(`${levelInput(0)}.value`), "", "A cleared level stays empty while focused");
   await typeLevel(0, "7");
   await typeLevel(0, "75");
-  assert.equal(alertRequests.length, 0, "Nothing is saved while typing");
+  assert.equal(alertRequests.length, beforeLevelEdit, "Nothing is saved while typing");
   await evaluate(`${levelInput(0)}.blur()`);
   await wait("document.querySelectorAll('.usage-alert-level input')[0].value === '75' && !document.querySelector('.usage-alerts [role=switch]').disabled");
-  assert.deepEqual(alertRequests.at(-1), { thresholds: [75, 95] });
+  assert.deepEqual(alertRequests.at(-1), { thresholds: [75, 99] });
   await typeLevel(0, "");
   await evaluate(`${levelInput(0)}.blur()`);
   assert.equal(await evaluate(`${levelInput(0)}.value`), "75", "A cleared level goes back to the saved value");
-  assert.equal(alertRequests.length, 1);
+  assert.equal(alertRequests.length, beforeLevelEdit + 1);
   await typeLevel(1, "60");
   await evaluate(`${levelInput(1)}.blur()`);
   await wait("document.querySelector('.usage-alerts [role=alert]')?.textContent.includes('must be higher')");
-  assert.deepEqual(alertSettings.thresholds, [75, 95]);
+  assert.deepEqual(alertSettings.thresholds, [75, 99]);
+  assert.deepEqual(await levels(), ["75", "99"]);
   await evaluate("document.querySelector('.usage-alerts [role=switch]').click()");
   await wait("document.querySelector('.usage-alerts [role=switch]').getAttribute('aria-checked') === 'false'");
   assert.deepEqual(alertRequests.at(-1), { enabled: false });
+  assert.deepEqual(await levels(), ["75", "99"]);
   assert.equal(await evaluate(`${levelInput(0)}.disabled`), true);
   assert.equal(await evaluate("document.querySelector('.usage-alerts [role=alert]')"), null);
   await evaluate("document.querySelector('.usage-alerts').scrollIntoView({ block: 'center' })");
   await screenshot("limit-alerts-desktop");
   await evaluate("document.querySelector('.usage-alerts [role=switch]').click()");
   await wait("document.querySelector('.usage-alerts [role=switch]').getAttribute('aria-checked') === 'true'");
+  assert.deepEqual(await levels(), ["75", "99"]);
   assert.equal(requests.some(request => request.url.includes("/credentials")), false, "Credentials are fetched only when configuration is opened");
   await accountAction("Claude Code", "configure");
   await wait("document.querySelector('input[name=oauth_token]') !== null");
@@ -276,8 +304,9 @@ async function main() {
   await wait("document.querySelector('.usage-credential-saved') !== null");
   assert.deepEqual(credentialRequests.at(-1), { provider: "claude_code", profile: "personal", values: {}, remove: [] });
   await wait("Array.from(document.querySelectorAll('button')).some(b => b.textContent === 'Refresh usage')");
+  // Saved reporting settings check that account's allowance again; token use is left as it is.
   assert.equal(requests.at(-1).method, "POST");
-  assert.ok(requests.at(-1).url.startsWith("/api/usage/refresh?range=3mo&tz="), requests.at(-1).url);
+  assert.equal(requests.at(-1).url, "/api/usage/refresh?sections=allowance");
   await fieldValue("oauth_token", "temporary-draft");
   await fieldValue("oauth_token", "");
   assert.equal(await evaluate("document.querySelector('input[name=oauth_token]').value"), "");
@@ -489,16 +518,51 @@ async function main() {
   await wait("document.querySelector('.usage-chart-split [aria-checked=true]').textContent === 'By provider'");
   assert.equal(await evaluate("localStorage.getItem('raticode.usage.chartSplit')"), "provider");
   await click("By account");
+  const providerChecks = () => requests.filter(request => request.url.startsWith("/api/usage/refresh")).length;
+  const checksBeforePeriod = providerChecks();
+  const readsBeforePeriod = requests.length;
   await click("7d");
   await wait("document.querySelector('.usage-token-table') !== null");
   // The split is kept when the chart reloads for another period.
   await wait("document.querySelector('.usage-chart-split [aria-checked=true]')?.textContent === 'By account'");
   await click("By provider");
-  assert.ok(requests.some(request => request.method === "GET" && request.url.startsWith("/api/usage/overview?range=7d&tz=")));
+  assert.ok(requests.some(request => request.method === "GET" && request.url.startsWith("/api/usage/overview?range=7d&tz=") && request.url.endsWith("&sections=tokens")));
+  // Another period reads its token use only: allowances are neither read nor checked again.
+  assert.equal(providerChecks(), checksBeforePeriod);
+  assert.deepEqual(requests.slice(readsBeforePeriod).map(request => request.url).filter(url => !url.includes("sections=tokens")), []);
+  // A period read before opens on its last numbers while they are read again.
+  holdTokens = true;
+  await click("3mo");
+  await wait("document.querySelector('.usage-tab-status').textContent === 'Updating token use…'");
+  assert.equal(await evaluate("document.querySelector('.usage-total').textContent.includes('2 of 3 calls reported tokens')"), true);
+  await evaluate("document.querySelector('.usage-tabs').scrollIntoView({ block: 'start' })");
+  await screenshot("tokens-cached-while-updating");
+  holdTokens = false;
+  held.splice(0).forEach(resolve => resolve());
+  await wait("document.querySelector('.usage-tab-status').textContent === ''");
+  await click("7d");
+  await wait("document.querySelector('.usage-tab-status').textContent === ''");
+  // Token use doesn't wait for a slow provider check: it shows while the check still runs.
+  holdRefresh = true;
+  const readsBeforeRefresh = requests.length;
   await click("Refresh usage");
+  await wait("Array.from(document.querySelectorAll('button')).some(b => b.textContent === 'Checking…')");
+  const tokensRead = Date.now() + 5000;
+  while (!requests.slice(readsBeforeRefresh).some(request => request.url.includes("range=7d") && request.url.endsWith("&sections=tokens")) && Date.now() < tokensRead) await new Promise(resolve => setTimeout(resolve, 25));
+  await wait("document.querySelector('.usage-tab-status').textContent === ''");
+  assert.equal(await evaluate("document.querySelector('.usage-token-table').checkVisibility()"), true);
+  assert.equal(await evaluate("Array.from(document.querySelectorAll('button')).some(b => b.textContent === 'Checking…')"), true, "The provider check is still running");
+  await evaluate("document.querySelector('.usage-tabs').scrollIntoView({ block: 'start' })");
+  await screenshot("tokens-shown-while-providers-check");
+  await click("Remaining allowance");
+  await wait("document.querySelector('.usage-tab-status').textContent === 'Checking allowances…'");
+  await evaluate("document.querySelector('.usage-tabs').scrollIntoView({ block: 'start' })");
+  await screenshot("allowance-cached-while-checking");
+  await click("Tokens in Raticode");
+  holdRefresh = false;
+  held.splice(0).forEach(resolve => resolve());
   await wait("Array.from(document.querySelectorAll('button')).some(b => b.textContent === 'Refresh usage')");
-  assert.equal(requests.at(-1).method, "POST");
-  assert.ok(requests.at(-1).url.startsWith("/api/usage/refresh?range=7d&tz="));
+  assert.ok(requests.slice(readsBeforeRefresh).some(request => request.method === "POST" && request.url === "/api/usage/refresh?sections=allowance"));
   // A custom range is checked before it is asked for.
   await click("Custom");
   await wait("document.querySelector('.usage-range-custom') !== null");
@@ -556,7 +620,7 @@ async function main() {
   await new Promise(resolve => setTimeout(resolve, 300));
   assert.ok(requests.slice(reloads).some(request => request.url.startsWith("/api/usage/overview?range=custom&start=2026-03-10&end=2026-04-10")));
   assert.deepEqual(errors, []);
-  console.log("Usage UI passed: settings integration, limit alert switch and levels, allowance and token views, stacked token chart with tooltips and keyboard reading, 3mo to All and custom periods with validation, saved period and 90-day migration, credential preserve/replace/remove, draft clear/type/blur, profile isolation, credential store errors, saved usage refresh, mobile and dark rendering.");
+  console.log("Usage UI passed: settings integration, limit alert switch and levels, allowance and token views, stacked token chart with tooltips and keyboard reading, 3mo to All and custom periods with validation, saved period and 90-day migration, credential preserve/replace/remove, draft clear/type/blur, profile isolation, credential store errors, saved usage refresh, tabs read apart with cached numbers first, mobile and dark rendering.");
   clearTimeout(timer);
   win.destroy();
   await vite.close();

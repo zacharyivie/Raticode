@@ -184,19 +184,20 @@ async def stream_codex_turn(
     hidden: Iterable[Path] = (),
     host_sockets_closed: bool = False,
     data_dir: Path | None = None,
+    grant_files: Iterable[Path] = (),
 ) -> AsyncIterator[dict[str, Any]]:
     codex = credential_mask.inner_command(command)
     child_env = build_subprocess_env(env_with_executable_on_path(codex[0], env))
     app_server = _app_server_command(codex)
     if credential_mask.is_masked(command):
         # The same bubblewrap start as the exec command, covering the same files.
-        app_server = [*command[: command.index("--") + 1], *app_server]
+        app_server = [*credential_mask.box_prefix(command), *app_server]
     else:
         # Without Raticode's permission profile (full access), the app-server starts
-        # inside credential_mask, keeping only its own account folder and covering
-        # ``hidden`` too.
+        # inside credential_mask, keeping only its own account folder and the turn's own
+        # Computer grant (``grant_files``), and covering ``hidden`` too.
         app_server = credential_mask.mask_unsandboxed(
-            "codex", app_server, env=env, check=command, hidden=hidden
+            "codex", app_server, env=env, check=command, hidden=hidden, grant_files=grant_files
         )
     if host_sockets_closed:
         # An unattended run: away from the computer's Unix sockets, as its exec command.

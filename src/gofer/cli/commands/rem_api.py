@@ -26,8 +26,9 @@ from gofer.cli.client import (
     wait_until,
 )
 from gofer.cli.commands import _backend as backend
-from gofer.cli.commands._resources import write_private_text
-from gofer.cli.commands.rem_rems import rems_app
+from gofer.cli.commands.rem_commits import commits_app
+from gofer.cli.commands.rem_rems import find_rem, rems_app
+from gofer.utils.private_files import write_private_text
 
 # Rem run states that are still going (``rem_home_models.ACTIVE``).
 ACTIVE_RUNS = {"queued", "executing", "verifying", "repairing", "cancelling"}
@@ -71,6 +72,7 @@ def register(app: typer.Typer) -> None:
     app.command("read-now")(read_now)
     app.command("conversation-thread")(conversation_thread)
     app.command("take-back")(take_back)
+    app.command("send-to")(send_to)
     app.command("messages")(messages)
     app.command("search")(search)
     app.command("follow")(follow)
@@ -85,6 +87,7 @@ def register(app: typer.Typer) -> None:
     app.add_typer(runs_app, name="runs")
     app.add_typer(thread_app, name="thread")
     app.add_typer(rems_app, name="rems")
+    app.add_typer(commits_app, name="commits")
 
 
 # Chat -----------------------------------------------------------------------------
@@ -313,6 +316,30 @@ def take_back(
         return CommandResult(data=result, text=text)
 
     backend.run("rem take-back", output, (endpoint, token_file, data_dir), body)
+
+
+def send_to(
+    message_id: str = typer.Argument(..., help="Your message's ID (rem messages lists them)"),
+    rem: str = typer.Argument(..., help="The Rem's name or id; rem for the default Rem"),
+    output: opts.Output = opts.OutputFormat.json,
+    endpoint: opts.EndpointUrl = None,
+    token_file: opts.TokenFile = None,
+    data_dir: opts.DataDir = None,
+) -> None:
+    """Send your message to another Rem, as Send to… under its "Auto-routed to" note does.
+
+    That Rem answers it instead, and the note says you sent it. A reply the first Rem is
+    writing keeps going; cancel-reply stops it. Only a message Rem has read can be sent.
+    """
+
+    def body(client: ApiClient, out: Output) -> CommandResult:
+        identity, _ = find_rem(client, rem)
+        result: dict[str, Any] = client.post(
+            f"/rem/messages/{backend.segment(message_id)}/route", {"rem_id": identity}
+        )
+        return CommandResult(data=result, text=f"Sent {message_id} to {rem}.")
+
+    backend.run("rem send-to", output, (endpoint, token_file, data_dir), body)
 
 
 def messages(
@@ -638,7 +665,9 @@ def notices(
     """Alerts for anything that needs you: stuck or finished tasks, proposals, workflows.
 
     workflow alerts are the notices notification nodes with channel: phone stored for
-    the phone; each names its workflow_id and run_id. A run past 20 notices has one
+    the phone; each names its workflow_id and run_id, and source says what left it
+    (notification, or trigger_approval and daily-limit for a trigger that stopped
+    starting). A run past 20 notices has one
     notice with more_from_run set instead, and dropped counts workflow notices removed
     from the computer's store (it keeps the newest 500) before this read reached them.
 
@@ -1736,15 +1765,22 @@ def _task_result(data: dict[str, Any]) -> CommandResult:
 def tasks_list(
     needs_you: bool = typer.Option(False, "--needs-you", help="Only tasks waiting on you"),
     active: bool = typer.Option(False, "--active", help="Only tasks with a run going"),
+    archived: bool = typer.Option(
+        False,
+        "--archived",
+        help="Only archived tasks: finished over a week ago or archived, newest first",
+    ),
     output: opts.Output = opts.OutputFormat.json,
     endpoint: opts.EndpointUrl = None,
     token_file: opts.TokenFile = None,
     data_dir: opts.DataDir = None,
 ) -> None:
-    """List Rem's tasks with their latest run, without prompts (show has them)."""
+    """List Rem's tasks with their latest run, without prompts (show has them).
+
+    Archived tasks are left out unless you pass --archived."""
 
     def body(client: ApiClient, out: Output) -> CommandResult:
-        found = list(client.get("/rem/tasks")["tasks"])
+        found = _archived_tasks(client) if archived else list(client.get("/rem/tasks")["tasks"])
         if needs_you:
             found = [t for t in found if _needs_user(t)]
         if active:
@@ -1752,6 +1788,17 @@ def tasks_list(
         return CommandResult(data=found, text="\n".join(map(_task_line, found)) or "No tasks.")
 
     backend.run("rem tasks list", output, (endpoint, token_file, data_dir), body)
+
+
+def _archived_tasks(client: ApiClient) -> list[dict[str, Any]]:
+    """Every archived task, newest first, read 200 at a time."""
+    found: list[dict[str, Any]] = []
+    while True:
+        query = {"archived": "1", "offset": str(len(found)), "limit": "200"}
+        page = client.get("/rem/tasks", query=query)
+        found.extend(page["tasks"])
+        if not page["tasks"] or len(found) >= int(page.get("total") or 0):
+            return found
 
 
 @tasks_app.command("show")
@@ -1890,6 +1937,9 @@ def tasks_edit(
     future_only: bool = typer.Option(
         False, "--future-only", help="Leave a run already going as it is"
     ),
+    rem: str | None = typer.Option(
+        None, "--rem", help="The Rem that owns the task from its next run, by name or id"
+    ),
     request: opts.RequestId = None,
     output: opts.Output = opts.OutputFormat.json,
     endpoint: opts.EndpointUrl = None,
@@ -1905,6 +1955,8 @@ def tasks_edit(
             raise backend.invalid("Use --after or --clear-after, not both.")
         if after or clear_after:
             fields["after"] = list(after or [])
+        if rem:
+            fields["rem_id"] = find_rem(client, rem)[0]
         if not fields:
             raise backend.invalid("Change at least one field.")
         if future_only:
@@ -2215,6 +2267,62 @@ def tasks_delete(
 
     backend.run(
         "rem tasks delete", output, (endpoint, token_file, data_dir), body, request_id=identity
+    )
+
+
+def _archive(
+    command: str,
+    task_ids: list[str] | None,
+    hide: bool,
+    request: str | None,
+    output: opts.OutputFormat,
+    connection: Connection,
+) -> None:
+    identity = backend.request_id(request)
+
+    def body(client: ApiClient, out: Output) -> CommandResult:
+        fields: dict[str, Any] = {"archived": hide}
+        if task_ids:
+            fields["task_ids"] = task_ids
+        result = client.post("/rem/tasks/archive", fields, request_id=identity)
+        count = int(result.get("count") or 0)
+        skipped = int(result.get("skipped") or 0)
+        noun = "task" if count == 1 else "tasks"
+        text = f"Archived {count} {noun}." if hide else f"Moved {count} {noun} back to Done."
+        if skipped:
+            text += f" {skipped} weren't finished or don't exist, so they stayed."
+        return CommandResult(data=result, text=text)
+
+    backend.run(command, output, connection, body, request_id=identity)
+
+
+@tasks_app.command("archive")
+def tasks_archive(
+    task_ids: list[str] | None = typer.Argument(None, help="Tasks to archive; all of Done if none"),
+    request: opts.RequestId = None,
+    output: opts.Output = opts.OutputFormat.json,
+    endpoint: opts.EndpointUrl = None,
+    token_file: opts.TokenFile = None,
+    data_dir: opts.DataDir = None,
+) -> None:
+    """Move finished tasks from Done to Archived tasks; nothing is deleted.
+
+    Without task IDs, every task in Done now is archived."""
+    _archive("rem tasks archive", task_ids, True, request, output, (endpoint, token_file, data_dir))
+
+
+@tasks_app.command("unarchive")
+def tasks_unarchive(
+    task_ids: list[str] = typer.Argument(..., help="Archived tasks to move back to Done"),
+    request: opts.RequestId = None,
+    output: opts.Output = opts.OutputFormat.json,
+    endpoint: opts.EndpointUrl = None,
+    token_file: opts.TokenFile = None,
+    data_dir: opts.DataDir = None,
+) -> None:
+    """Move archived tasks back to Done. One that finished over a week ago stays archived."""
+    _archive(
+        "rem tasks unarchive", task_ids, False, request, output, (endpoint, token_file, data_dir)
     )
 
 

@@ -28,6 +28,18 @@ test("site patterns normalize and match subdomains only", () => {
   assert.equal(policy.hostMatches("evilgithub.com", "github.com"), false);
   assert.equal(policy.cookieMatchesSite(".github.com", "github.com"), true);
   assert.equal(policy.cookieMatchesSite("gist.github.com", "github.com"), true);
+});
+
+test("a blocked site's address with a trailing root dot is still blocked", () => {
+  const blocked = { remBlockedSites: policy.normalizeSiteList(["evil.com"]), remAllowedSites: [] };
+  assert.equal(policy.remSiteAllowed("https://evil.com/", blocked), false);
+  assert.equal(policy.remSiteAllowed("https://evil.com./", blocked), false);
+  assert.equal(policy.remSiteAllowed("https://www.evil.com../path", blocked), false);
+  assert.equal(policy.remSiteAllowed("https://notevil.com./", blocked), true);
+  // The same address is still the allowed site on an allow-list.
+  const allowed = { remBlockedSites: [], remAllowedSites: policy.normalizeSiteList(["github.com"]) };
+  assert.equal(policy.remSiteAllowed("https://github.com./", allowed), true);
+  assert.equal(policy.remSiteAllowed("https://evil.com./", allowed), false);
   // A site receives cookies its parent domain sets.
   assert.equal(policy.cookieMatchesSite(".google.com", "mail.google.com"), true);
   assert.equal(policy.cookieMatchesSite("example.org", "github.com"), false);

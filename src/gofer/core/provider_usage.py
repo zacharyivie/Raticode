@@ -26,9 +26,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from gofer.core.http import read_response_bytes
 from gofer.core.provider_capabilities import ProviderId, resolve_provider_executable
-from gofer.core.provider_groups import COMMAND_LINE_USAGE_PROVIDERS, SIGN_IN_USAGE_PROVIDERS
+from gofer.core.provider_groups import (
+    COMMAND_LINE_USAGE_PROVIDERS,
+    PROVIDER_LABELS,
+    SIGN_IN_USAGE_PROVIDERS,
+    provider_label,
+)
 from gofer.core.provider_profiles import (
     DEFAULT_DIRECT_API_BASE_URLS,
     ProfileSubscription,
@@ -36,6 +40,8 @@ from gofer.core.provider_profiles import (
     resolve_provider_settings,
     resolved_provider_env,
 )
+from gofer.core.provider_usage_reports import credentialed_json
+from gofer.core.sqlite_busy import read_only_store
 from gofer.core.usage_credentials import UsageCredentialError, resolve_usage_credentials
 from gofer.subscriptions.acp_transport import (
     AcpRpcError,
@@ -64,19 +70,6 @@ ANTIGRAVITY_SIGN_IN = re.compile(
     r"sign(?:ed)?[ -]?in|log(?:ged)?[ -]?in|auth|credential|keyring|keychain",
     re.IGNORECASE,
 )
-PROVIDER_LABELS = {
-    "codex": "Codex",
-    "claude_code": "Claude Code",
-    "cursor": "Cursor",
-    "copilot": "GitHub Copilot",
-    "opencode": "OpenCode",
-    "antigravity": "Antigravity",
-    "grok": "Grok",
-    "openai_api": "OpenAI API",
-    "anthropic_api": "Anthropic API",
-    # A classification provider for jev workflow nodes, not a coding provider.
-    "jev": "Jev (TypeSafe)",
-}
 DASHBOARD_URLS = {
     "codex": "https://chatgpt.com/codex/settings/usage",
     "claude_code": "https://claude.ai/settings/usage",
@@ -105,7 +98,7 @@ def provider_usage_placeholder(provider: str, profile: str | None = None) -> dic
     return {
         "provider": provider,
         "profile": profile,
-        "label": PROVIDER_LABELS.get(provider, provider),
+        "label": provider_label(provider),
         "status": "unavailable" if provider in _UNAVAILABLE else "not_checked",
         "reason": _UNAVAILABLE.get(provider, "Refresh to check account allowances."),
         "source": None,
@@ -129,7 +122,7 @@ def _percentage(value: Any) -> float | None:
 def _reset(value: Any) -> str | None:
     try:
         if isinstance(value, str):
-            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            stamp = datetime.fromisoformat(value)
             # A date-only value is a provider reset date, not a local timezone.
             if stamp.tzinfo is None:
                 stamp = stamp.replace(tzinfo=UTC)
@@ -575,19 +568,19 @@ def _cursor_native_token(env: dict[str, str], profile: str | None) -> str | None
         if sys.platform == "win32" and not profile and os.environ.get("APPDATA")
         else config
     )
-    database = app / "Cursor" / "User" / "globalStorage" / "state.vscdb"
-    if database.is_file():
-        try:
-            with closing(
-                sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True, timeout=2)
-            ) as db:
+    try:
+        opened = read_only_store(
+            app / "Cursor" / "User" / "globalStorage" / "state.vscdb", timeout=2
+        )
+        if opened is not None:
+            with closing(opened) as db:
                 row = db.execute(
                     "SELECT value FROM ItemTable WHERE key='cursorAuth/accessToken'"
                 ).fetchone()
             if row and isinstance(row[0], str):
                 candidates.append(row[0])
-        except sqlite3.Error:
-            pass
+    except sqlite3.Error:
+        pass
     for token in candidates:
         claims = _jwt_claims(token.strip())
         expiry, subject = _number(claims.get("exp")), claims.get("sub")
@@ -612,15 +605,8 @@ def _cursor_allowance(token: str) -> list[dict[str, Any]]:
 
 
 def _read_json(request: urllib.request.Request) -> dict[str, Any]:
-    opener = urllib.request.build_opener(_RejectRedirects())
-    with opener.open(request, timeout=REFRESH_TIMEOUT_SECONDS) as response:
-        data = read_response_bytes(response, MAX_OUTPUT_BYTES)
-    if len(data) > MAX_OUTPUT_BYTES:
-        raise ValueError("Oversized usage response")
-    payload = json.loads(data)
-    if not isinstance(payload, dict):
-        raise ValueError("Invalid usage response")
-    return payload
+    deadline = time.monotonic() + REFRESH_TIMEOUT_SECONDS
+    return credentialed_json(request, deadline=deadline, limit=MAX_OUTPUT_BYTES)
 
 
 def _chatgpt_allowance(token: str, account: str | None) -> list[dict[str, Any]]:
@@ -1060,35 +1046,19 @@ async def _grok_allowance(
     )
 
 
-class _RejectRedirects(urllib.request.HTTPRedirectHandler):
-    def redirect_request(
-        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
-    ) -> None:
-        # A reporting credential belongs only to the documented API origin.
-        raise urllib.error.HTTPError(req.full_url, code, "Redirect rejected", headers, fp)
-
-
 def _cursor_spending(api_key: str, email: str) -> list[dict[str, Any]]:
     """Read a single exact team member, following the documented spend pagination."""
     auth = base64.b64encode(f"{api_key}:".encode()).decode()
-    opener = urllib.request.build_opener(_RejectRedirects())
     deadline = time.monotonic() + REFRESH_TIMEOUT_SECONDS
     for page in range(1, 21):
-        remaining_time = deadline - time.monotonic()
-        if remaining_time <= 0:
-            raise TimeoutError("Usage deadline exceeded")
         request = urllib.request.Request(
             "https://api.cursor.com/teams/spend",
             data=json.dumps({"searchTerm": email, "page": page, "pageSize": 100}).encode(),
             headers={"Authorization": f"Basic {auth}", "Content-Type": "application/json"},
             method="POST",
         )
-        with opener.open(request, timeout=min(5, remaining_time)) as response:
-            data = read_response_bytes(response, MAX_OUTPUT_BYTES)
-        if len(data) > MAX_OUTPUT_BYTES:
-            raise ValueError("Oversized usage response")
-        payload = json.loads(data)
-        if not isinstance(payload, dict) or not isinstance(payload.get("teamMemberSpend"), list):
+        payload = credentialed_json(request, deadline=deadline, limit=MAX_OUTPUT_BYTES)
+        if not isinstance(payload.get("teamMemberSpend"), list):
             raise ValueError("Invalid spend response")
         for member in payload["teamMemberSpend"]:
             if (
@@ -1355,7 +1325,7 @@ async def _read_reporting_api_usage(row: dict[str, Any], request: _UsageRequest)
             report_config[scope] = value
     windows = await asyncio.to_thread(fetch_reporting_usage, provider, report_config)
     row.update(
-        source=f"{PROVIDER_LABELS[provider]} organization usage report",
+        source=f"{provider_label(provider)} organization usage report",
         windows=windows,
         status="available" if windows else "unavailable",
         reason="Organization usage is metered billing; no token allowance is reported."

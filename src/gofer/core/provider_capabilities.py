@@ -29,17 +29,20 @@ from gofer.core.antigravity_models import (
     effort_name,
     split_antigravity_model,
 )
-from gofer.core.cursor_models import split_cursor_model
+from gofer.core.cursor_models import cursor_model_id, split_cursor_model
 from gofer.core.provider_groups import (
     ACP_PERMISSION_MODE_PROVIDERS,
     ALL_CLI_PROVIDERS,
+    SPEED_SETTING_PROVIDERS,
     UNSANDBOXED_CLI_PROVIDERS,
     UNSANDBOXED_EFFORT_PROVIDERS,
+    provider_label,
 )
 from gofer.core.provider_groups import CLI_PROVIDERS as CLI_PROVIDERS
 from gofer.core.provider_groups import ProviderId as ProviderId
 from gofer.core.provider_permissions import CLAUDE_PERMISSION_MODES, CODEX_PERMISSION_MODES
 from gofer.core.provider_preferences import provider_preference
+from gofer.core.provider_speed import claude_fast_available, codex_speeds, split_speed
 from gofer.utils.process import build_subprocess_env, env_with_executable_on_path, run_subprocess
 
 PROVIDER_BINARIES = {
@@ -50,6 +53,16 @@ PROVIDER_BINARIES = {
     "opencode": "opencode",
     "antigravity": "agy",
     "grok": "grok",
+}
+# Each app's own install and sign-in page, the same links as website/docs/setup.md's table.
+# Grok Build has no public page.
+PROVIDER_SETUP_URLS = {
+    "codex": "https://developers.openai.com/codex/cli",
+    "claude_code": "https://code.claude.com/docs/en/setup",
+    "cursor": "https://cursor.com/docs/cli/overview",
+    "copilot": "https://docs.github.com/en/copilot/concepts/agents/about-copilot-cli",
+    "opencode": "https://opencode.ai/docs/",
+    "antigravity": "https://antigravity.google/docs/cli",
 }
 # Checked against agy 1.5.4, which answers 'stream input content block type "image" is
 # not supported (only "text")' to the input stream Raticode uses.
@@ -115,6 +128,9 @@ class ModelCapability(BaseModel):
     # validates and shows where it is already selected, but stays out of menus.
     listed: bool = True
     alias_of: str | None = None
+    speeds: list[str] = Field(default_factory=list)
+    speed: str | None = None
+    base_model: str | None = None
 
 
 class ProviderCapability(BaseModel):
@@ -137,6 +153,46 @@ class ProviderCapability(BaseModel):
     models: list[ModelCapability] = Field(default_factory=list)
     error: str | None = None
     discovered_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    # When the default sign-in ends, from the CLI's own status (Claude Code only).
+    sign_in_ends_at: str | None = None
+
+    def model_choices(self) -> list[ModelCapability]:
+        """Expand advertised speeds for every picker, including model-only menus."""
+        choices = []
+        for model in self.models:
+            choices.append(model)
+            if not model.listed:
+                continue
+            speeds = model.speeds
+            if self.id == "claude_code" and claude_fast_available(model.id, self.version):
+                speeds = ["fast"]
+            for speed in speeds:
+                choices.append(
+                    model.model_copy(
+                        update={
+                            "id": f"{model.id}@{speed}",
+                            "is_default": False,
+                            "base_model": model.id,
+                            "speed": speed,
+                            "display_name": f"{model.display_name} · {speed.title()}",
+                        }
+                    )
+                )
+            if self.id == "cursor":
+                # Cursor also offers combinations such as high-fast in Effort.
+                # Model-only pickers need the full native ID to request one.
+                for effort in model.efforts:
+                    if "fast" in effort.id.split("-"):
+                        choices.append(
+                            ModelCapability(
+                                id=f"{model.id}-{effort.id}",
+                                display_name=effort.description
+                                or f"{model.display_name} {effort.display_name}",
+                                base_model=model.id,
+                                speed="fast",
+                            )
+                        )
+        return choices
 
     def to_ui_payload(
         self, *, executable: str | None = None, resolve_executable: bool = True
@@ -147,8 +203,12 @@ class ProviderCapability(BaseModel):
         override_model = preference.get("defaultModel", "")
         override_effort = preference.get("defaultEffort", "")
         denied_models = preference.get("deniedModels", [])
-        blocked_models = {*denied_models, *self._blocked_model_ids(denied_models)}
-        allowed_models = [model for model in self.models if model.id not in blocked_models]
+        choices = self.model_choices()
+        aliases = self.alias_targets()
+        blocked_models = {
+            m.id for m in choices if model_block_applies(self.id, m.id, denied_models, aliases)
+        }
+        allowed_models = [model for model in choices if model.id not in blocked_models]
         default_model = next(
             (model.id for model in allowed_models if model.id == override_model),
             self.default_model
@@ -157,7 +217,7 @@ class ProviderCapability(BaseModel):
         )
         # Apply preferences to the response, never to the cached discovery result.
         # Stale overrides remain saved but cannot select an unavailable model/effort.
-        effort_model = next((model for model in self.models if model.id == default_model), None)
+        effort_model = next((model for model in choices if model.id == default_model), None)
         effective_effort = (
             override_effort
             if effort_model
@@ -170,6 +230,8 @@ class ProviderCapability(BaseModel):
             "executable": executable,
             "executableOverride": preference.get("executable", ""),
             "detected": executable is not None,
+            "executableName": PROVIDER_BINARIES.get(self.id),
+            "setupUrl": PROVIDER_SETUP_URLS.get(self.id),
             "id": self.id,
             "displayName": self.display_name,
             "available": self.available,
@@ -235,13 +297,19 @@ class ProviderCapability(BaseModel):
                     "supportsImages": model.supports_images,
                     "listed": model.listed,
                     "aliasOf": model.alias_of,
+                    **(
+                        {"baseModel": model.base_model, "speed": model.speed} if model.speed else {}
+                    ),
                 }
-                for model in self.models
+                for model in choices
             ],
             "error": self.error,
             "discoveredAt": self.discovered_at.isoformat(),
+            "signInEndsAt": self.sign_in_ends_at,
+            "signInEndsSoon": self.discovery_status == "ready"
+            and _sign_in_ends_soon(self.sign_in_ends_at),
         }
-        payload["discoveredModels"] = payload["models"]
+        payload["discoveredModels"] = [m for m in payload["models"] if not m.get("baseModel")]
         payload["models"] = [
             model for model in payload["models"] if model["id"] not in blocked_models
         ]
@@ -250,17 +318,18 @@ class ProviderCapability(BaseModel):
     def alias_targets(self) -> dict[str, str]:
         return {model.id: model.alias_of for model in self.models if model.alias_of}
 
-    def _blocked_model_ids(self, denied: list[str]) -> list[str]:
-        aliases = self.alias_targets()
-        return [
-            model.id
-            for model in self.models
-            if model_block_applies(self.id, model.id, denied, aliases)
-        ]
-
 
 class ProviderCapabilityError(ValueError):
     pass
+
+
+def _base_model(provider: str, model: str) -> str:
+    if provider == "cursor":
+        base, variant = split_cursor_model(model)
+        return base if variant and "fast" in variant.split("-") else model
+    if provider in SPEED_SETTING_PROVIDERS:
+        return split_speed(model)[0]
+    return model
 
 
 def model_block_applies(
@@ -272,7 +341,7 @@ def model_block_applies(
     so it follows the full model it stands for. Without a catalog that names the
     aliases, one that may mean a blocked model's family is refused rather than run.
     """
-    if model in denied:
+    if model in denied or _base_model(provider_id, model) in denied:
         return True
     if provider_id != "claude_code":
         return False
@@ -289,7 +358,7 @@ def _block_verdict_without_catalog(
     denied = list(provider_preference(provider_id).get("deniedModels", []))
     if not model:
         return False, denied
-    if model in denied:
+    if model in denied or _base_model(provider_id, model) in denied:
         return True, denied
     # Only Claude Code has aliases, and with no blocks there is nothing to resolve.
     return (False if provider_id != "claude_code" or not denied else None), denied
@@ -460,6 +529,7 @@ class CodexCapabilityProbe(ProviderCapabilityProbe):
                         description=_nonempty_string(raw_model.get("description")),
                         default_effort=_nonempty_string(raw_model.get("default_reasoning_level")),
                         efforts=efforts,
+                        speeds=codex_speeds(raw_model),
                     ),
                 )
             )
@@ -526,6 +596,7 @@ class ClaudeCodeCapabilityProbe(ProviderCapabilityProbe):
                 for model_id in [current_model, *[a for a in aliases if a != current_model]]
                 if model_id is not None
             ]
+        sign_in_ends_at = await _claude_sign_in_end()
         return ProviderCapability(
             id=self.provider_id,
             display_name=self.display_name,
@@ -536,6 +607,7 @@ class ClaudeCodeCapabilityProbe(ProviderCapabilityProbe):
             version=version,
             default_model=default_model,
             models=models,
+            sign_in_ends_at=sign_in_ends_at,
         )
 
     async def _reported_models(self, executable: str) -> list[_ClaudeReportedModel]:
@@ -758,10 +830,17 @@ def _validate_capability_selection(
         model = None
     if not capability.available:
         raise ProviderCapabilityError(f"{capability.display_name} CLI is not available on PATH")
-    if capability.discovery_status != "ready":
-        return
     selected_model = model or capability.default_model
-    selected = next((item for item in capability.models if item.id == selected_model), None)
+    speed_choice = bool(
+        selected_model and _base_model(capability.id, selected_model) != selected_model
+    )
+    if capability.discovery_status != "ready":
+        if speed_choice:
+            raise ProviderCapabilityError(f"Cannot verify {selected_model}. Refresh providers.")
+        return
+    selected = next(
+        (item for item in capability.model_choices() if item.id == selected_model), None
+    )
     if selected is None and capability.id == "antigravity" and selected_model:
         base, native_effort = split_antigravity_model(selected_model)
         selected = next(
@@ -775,6 +854,7 @@ def _validate_capability_selection(
         )
     if (
         selected is None
+        and not speed_choice
         and capability.supports_custom_model
         and (not effort or capability.id == "claude_code")
     ):
@@ -783,6 +863,12 @@ def _validate_capability_selection(
         raise ProviderCapabilityError(
             f"Model '{selected_model}' is not available in {capability.display_name} on this host"
         )
+    if capability.id == "cursor" and selected.speed == "fast":
+        try:
+            cursor_model_id(selected.id, effort)
+        except ValueError as exc:
+            raise ProviderCapabilityError(str(exc)) from exc
+        return
     if effort and effort not in {item.id for item in selected.efforts}:
         raise ProviderCapabilityError(
             f"Effort '{effort}' is not supported by model '{selected_model}'"
@@ -963,6 +1049,31 @@ async def _cli_version(executable: str, version_arg: str = "--version") -> str |
         return None
     version = stdout.strip()
     return version or None
+
+
+def _sign_in_ends_soon(expires_at: str | None) -> bool:
+    from gofer.core.provider_accounts import sign_in_ends_soon
+
+    return sign_in_ends_soon(expires_at)
+
+
+async def _claude_sign_in_end() -> str | None:
+    """When Claude Code's default sign-in ends, from ``claude auth status``, or None.
+
+    provider_accounts.default_status notes an end date under SIGN_IN_ENDING_SOON away for
+    Rem's notice. Any failure is None: the end date is extra, never a reason discovery
+    fails.
+    """
+    from gofer.core import claude_accounts, provider_accounts
+
+    try:
+        status = await asyncio.to_thread(provider_accounts.default_status, claude_accounts.ADAPTER)
+    except Exception:  # noqa: BLE001 - a missing end date leaves the rest of discovery as is
+        return None
+    if status.get("state") != provider_accounts.SIGNED_IN:
+        return None
+    expires = status.get("login_expires_at")
+    return expires if isinstance(expires, str) else None
 
 
 async def _run_probe(
@@ -1458,13 +1569,7 @@ class AdditionalCliCapabilityProbe(ProviderCapabilityProbe):
 
     def __init__(self, provider_id: ProviderId) -> None:
         self.provider_id = provider_id
-        self.display_name = {
-            "cursor": "Cursor",
-            "copilot": "GitHub Copilot",
-            "opencode": "OpenCode",
-            "antigravity": "Antigravity",
-            "grok": "xAI Grok",
-        }[provider_id]
+        self.display_name = provider_label(provider_id)
         self.binary_name = PROVIDER_BINARIES[provider_id]
 
     async def _discover_available(self, executable: str, version: str | None) -> ProviderCapability:

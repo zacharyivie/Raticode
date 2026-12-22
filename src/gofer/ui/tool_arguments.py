@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from gofer.utils.list_text import and_list
+
 MAX_PROBLEMS = 5
 
 _TYPE_NOUNS = {
@@ -151,10 +153,10 @@ def _describe_type(schema: dict[str, Any], kind: str, plural: bool) -> str:
     if kind == "object":
         properties = schema.get("properties")
         if isinstance(properties, dict) and properties:
-            phrase = f"{noun} with {_join(list(properties))}"
+            phrase = f"{noun} with {and_list(list(properties))}"
             required = [key for key in schema.get("required") or [] if key in properties]
             if required and len(required) < len(properties):
-                phrase += f" ({_join(required)} required)"
+                phrase += f" ({and_list(required)} required)"
             return phrase
     if kind in {"integer", "number"}:
         low, high = schema.get("minimum"), schema.get("maximum")
@@ -229,12 +231,6 @@ def _kind(value: Any) -> str:
 def _short(value: Any) -> str:
     text = json.dumps(value, ensure_ascii=False)
     return text if len(text) <= 60 else text[:57] + "..."
-
-
-def _join(names: list[str]) -> str:
-    if len(names) <= 1:
-        return "".join(names)
-    return ", ".join(names[:-1]) + " and " + names[-1]
 
 
 def _label(path: list[Any]) -> str:

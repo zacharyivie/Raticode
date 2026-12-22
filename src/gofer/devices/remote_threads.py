@@ -22,6 +22,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from gofer.devices.application import DeviceApplication, host_template
 from gofer.devices.client import exchange
+from gofer.devices.phone_guard import DESKTOP_LOCKED_PREFIX
 
 # The device protocol's chat.submit text limit.
 TEXT_LIMIT = 4000
@@ -34,6 +35,17 @@ TERMINAL = frozenset({"completed", "failed", "cancelled", "outcome_unknown"})
 
 class RemoteThreadError(Exception):
     """A user-facing reason the turn could not run on the other desktop."""
+
+
+def _locked(name: str, detail: str) -> RemoteThreadError | None:
+    """The other desktop locked this one's threads there (its suspicious-request guard)."""
+    if not detail.startswith(DESKTOP_LOCKED_PREFIX):
+        return None
+    return RemoteThreadError(
+        f"{name} locked the threads this computer runs there: it flagged a request from "
+        f"here as suspicious and stopped it. If you sent it, open Raticode on {name}, then "
+        "Settings > Devices > Paired devices, and choose Unlock on this computer's entry."
+    )
 
 
 def _setup_hint(name: str) -> str:
@@ -185,6 +197,9 @@ class RemoteThreads:
         )
         if created["type"] == "error":
             detail = created["payload"]["detail"]
+            locked = _locked(name, detail)
+            if locked is not None:
+                raise locked
             if created["payload"]["code"] == "unauthorized":
                 raise RemoteThreadError(_setup_hint(name))
             raise RemoteThreadError(f"{name}: {detail}")
@@ -384,7 +399,9 @@ class RemoteThreads:
         elif status == "cancelled" and cancel_event is not None and cancel_event.is_set():
             return
         else:
-            yield {"type": "error", "error": f"{name}: {outcome['detail']}"}
+            detail = str(outcome["detail"])
+            locked = _locked(name, detail)
+            yield {"type": "error", "error": str(locked) if locked else f"{name}: {detail}"}
 
     def _progress(
         self,

@@ -32,6 +32,13 @@ class LiveNavigationTest {
         assertNull(LiveNavigation.initialThread(target))
     }
 
+    @Test fun aPostsMessageOpensThePostsPage() {
+        val target = dev.raticode.mobile.live.RemAlertRules.POSTS_TARGET
+        assertEquals("Posts", LiveNavigation.initialPage(target))
+        assertNull(LiveNavigation.initialThread(target))
+        assertEquals("More", LiveNavigation.back("Posts", "More"))
+    }
+
     @Test fun backReturnsToRemAndThenLeaves() {
         assertNull(LiveNavigation.back("Rem", "Rem"))
         assertEquals("Rem", LiveNavigation.back("Threads", "Threads"))

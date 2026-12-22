@@ -34,9 +34,9 @@ import json
 import re
 import sqlite3
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 from gofer.ui import rem_self_work_windows as windows
 from gofer.ui import rems
@@ -44,6 +44,7 @@ from gofer.ui.rem_home_models import ACTIVE, ClockTime
 from gofer.ui.rem_objectives import SETTING as OBJECTIVES_SETTING
 from gofer.ui.rem_ticket_activity import STATUS_LABELS
 from gofer.utils.instants import stored_instant
+from gofer.utils.list_text import and_list
 
 SETTING = "self_work_stop"
 MAX_CONDITION = 500
@@ -183,6 +184,24 @@ def clean_condition(text: Any) -> str:
     if len(cleaned) > MAX_CONDITION:
         raise StopRefused("invalid", f"Keep the stop condition under {MAX_CONDITION} characters.")
     return cleaned
+
+
+def done_when_statements(value: Any) -> Any:
+    """A proposal's finish line as statements: text splits at line breaks, blank ones
+    drop, each is single-spaced and cut to 300 characters, and only the first three stay."""
+    if isinstance(value, str):
+        value = [line for line in re.split(r"\n+", value) if line.strip()]
+    if isinstance(value, list):
+        value = [" ".join(str(v).split())[:300] for v in value if str(v).strip()][:3]
+    return value
+
+
+# A proposal's finish line: one to three checkable statements of at most 300 characters.
+DoneWhen = Annotated[
+    list[Annotated[str, Field(max_length=300)]],
+    Field(max_length=3),
+    BeforeValidator(done_when_statements),
+]
 
 
 def resolve_fallback(when: ClockTime, clock: datetime) -> tuple[datetime, str]:
@@ -532,8 +551,7 @@ def open_named_tickets(condition: str, found: dict[str, Any]) -> Judgment | None
     ]
     if len(still_open) > OPEN_SHOWN:
         parts.append(f"{len(still_open) - OPEN_SHOWN} more are still open")
-    listed = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
-    return Judgment(met=False, evidence=f"Not met: {listed}."[:MAX_EVIDENCE])
+    return Judgment(met=False, evidence=f"Not met: {and_list(parts)}."[:MAX_EVIDENCE])
 
 
 def _self_started(run: dict[str, Any]) -> bool:

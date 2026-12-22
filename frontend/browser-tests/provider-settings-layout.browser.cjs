@@ -266,6 +266,23 @@ async function main() {
     const formOverflow = await evaluate(`[...document.querySelector('[data-provider-part=workflow-only]').querySelectorAll('*')].filter(el => el.getBoundingClientRect().right > document.querySelector('[aria-label="Application settings"]').getBoundingClientRect().right + 1).length`);
     assert.equal(formOverflow, 0, "A workflow-only form sticks out of the Settings panel");
     await shot(`providers-${theme}-workflow-only`);
+    // Remove on a server and Remove key ask first in a dialog inside the window; Keep as is changes nothing.
+    for (const [part, button, confirmLabel, kept] of [
+      ["local-model-servers", "Remove", "Remove server", "http://127.0.0.1:11434/v1"],
+      ["classification-models", "Remove key", "Remove key", "Key saved in the system keychain."],
+    ]) {
+      // Focused first, as a pointer press would, so the dialog hands focus back to it.
+      await evaluate(`(() => { const el = [...document.querySelectorAll('[data-workflow-source=${part}] button')].find(el => el.textContent === ${JSON.stringify(button)}); el.focus(); el.click(); })()`);
+      await wait(`Boolean(document.querySelector('[data-testid=confirm-dialog]'))`);
+      const dialog = await evaluate(`(() => { const panel = document.querySelector('[data-testid=confirm-dialog]'); const box = panel.getBoundingClientRect();
+        return { buttons: [...panel.querySelectorAll('button')].map(el => el.textContent), inside: box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight }; })()`);
+      assert.deepEqual(dialog, { buttons: ["Keep as is", confirmLabel], inside: true });
+      await shot(`providers-${theme}-${part}-remove-question`);
+      await evaluate(`document.querySelector('[data-testid=confirm-dialog] button').click()`);
+      await wait(`!document.querySelector('[data-testid=confirm-dialog]')`);
+      assert.ok(await evaluate(`document.querySelector('[data-workflow-source=${part}]').textContent.includes(${JSON.stringify(kept)})`), `${button} kept ${kept}`);
+      assert.equal(await evaluate(`document.activeElement?.textContent`), button, "Keep as is hands focus back to the button");
+    }
     // Change opens Settings > Rem with focus on the provider's Accounts picker.
     await evaluate(`document.querySelector('[aria-label="Change the Claude Code account for threads, tasks and Rem’s replies"]').click()`);
     await wait(`document.activeElement?.getAttribute('aria-label') === "Claude Code account"`);
@@ -275,6 +292,37 @@ async function main() {
         visible: box.top >= list.top && box.bottom <= list.bottom, value: select.value }; })()`);
     assert.deepEqual(reveal, { category: "Rem", row: true, visible: true, value: "work" });
     await shot(`providers-${theme}-change-opens-rem-accounts`);
+  }
+  // A sign-in that ends within three days: Claude Code's default sign-in and the work
+  // account show "Sign-in ends <date>" next to a Sign in button, inside the panel.
+  const ends = new Date(Date.now() + 2 * 86400000).toISOString();
+  Object.assign(providers.find(provider => provider.id === "claude_code"), { signInEndsAt: ends, signInEndsSoon: true });
+  Object.assign(accounts.accounts.find(account => account.name === "work"), { login_expires_at: ends, sign_in_ends_soon: true });
+  for (const theme of ["light", "dark"]) {
+    await win.loadURL(`${base}?theme=${theme}`);
+    await wait(`Boolean(document.querySelector('[data-provider=claude_code] [data-sign-in-ends]'))`);
+    await wait(`!document.body.textContent.includes("Checking providers")`);
+    const read = selector => evaluate(`(() => { const row = document.querySelector(${JSON.stringify(selector)});
+      const panel = document.querySelector('[aria-label="Application settings"]').getBoundingClientRect();
+      const label = row.querySelector('[data-sign-in-ends]'); const box = label.getBoundingClientRect();
+      const button = label.nextElementSibling; const next = button.getBoundingClientRect();
+      return { text: label.textContent, button: button.textContent, inside: box.left >= panel.left && next.right <= panel.right + 1,
+        sameLine: Math.abs((box.top + box.bottom) / 2 - (next.top + next.bottom) / 2) <= 4, gap: Math.round(next.left - box.right),
+        height: Math.round(row.getBoundingClientRect().height) }; })()`);
+    const provider = await read("section[data-provider=claude_code]");
+    assert.match(provider.text, /^Sign-in ends [A-Z][a-z]{2}, [A-Z][a-z]{2} \d{1,2}, \d{1,2}:\d{2}\s?[AP]M$/);
+    assert.equal(provider.button, "Sign in");
+    assert.ok(provider.inside && provider.sameLine && provider.gap >= 4, JSON.stringify(provider));
+    assert.ok(provider.height <= 80, `Claude Code's row is ${provider.height}px tall`);
+    await shot(`providers-${theme}-sign-in-ends`);
+    await evaluate(`document.querySelector('[aria-controls="provider-details-claude_code"]').click()`);
+    await wait(`Boolean(document.querySelector('[data-account=work] [data-sign-in-ends]'))`);
+    await evaluate(`document.querySelector('[data-account=work]').scrollIntoView({ block: "center" })`);
+    const account = await read("[data-account=work]");
+    assert.match(account.text, /^Sign-in ends /);
+    assert.equal(account.button, "Sign in");
+    assert.ok(account.inside && account.sameLine && account.gap >= 4, JSON.stringify(account));
+    await shot(`providers-${theme}-account-sign-in-ends`);
   }
   console.log("Provider settings layout: compact summary rows, details with the folded App location line, the account ⋯ menu by keyboard, the accounts in use with their Change links, the Not installed group and the workflow-only sources fit in light and dark mode.");
 }

@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from gofer.utils.paths import resolves_inside
 from gofer.utils.size_text import size_text
 
 FILE_FORMAT = "file"
@@ -383,17 +384,6 @@ def _link_or_copy(source: Path, destination: Path, spec: FileInputSpec) -> str:
     return _copy_into(source, destination, spec)
 
 
-def _inside(path: Path, folder: Path) -> bool:
-    """Whether ``path`` is in ``folder``, a resolved path, once '..' parts and links resolve.
-
-    ``Path.is_relative_to`` alone compares text, so ``<folder>/../x`` would count.
-    """
-    try:
-        return path.resolve().is_relative_to(folder)
-    except (OSError, RuntimeError, ValueError):
-        return False
-
-
 def missing_copies(
     ir: Mapping[str, Any] | None, inputs: Mapping[str, Any], earlier_record: Path
 ) -> list[str]:
@@ -408,7 +398,7 @@ def missing_copies(
         if not isinstance(value, str):
             continue
         path = Path(value)
-        if _inside(path, folder) and not path.is_file():
+        if resolves_inside(path, folder) and not path.is_file():
             missing.append(name)
     return missing
 
@@ -474,7 +464,7 @@ def stage_file_inputs(
             value = Path(str(inputs[name]))
             target_dir = folder / safe_file_name(name, "input")
             _private_dir(target_dir)
-            if earlier is not None and _inside(value, earlier):
+            if earlier is not None and resolves_inside(value, earlier):
                 value = value.resolve()
                 if not value.is_file():
                     raise FileInputError(missing_copies_message([name]))
@@ -484,7 +474,7 @@ def stage_file_inputs(
                 source = check_file(spec, str(value), base=base)
                 destination = target_dir / safe_file_name(source.name)
                 digest = _copy_into(source, destination, spec)
-                if _inside(source, uploads):
+                if resolves_inside(source, uploads):
                     consumed.append(source)
             result[name] = str(destination)
             contents[str(destination)] = content_token(name, destination.name, digest)
@@ -518,7 +508,7 @@ def remove_upload(path: Path, data_dir: Path) -> None:
     """Delete a phone upload's folder once a run has its copy."""
     root = uploads_dir(data_dir)
     parent = path.parent
-    if parent.parent == root and _inside(parent, root):
+    if parent.parent == root and resolves_inside(parent, root):
         remove_tree(parent)
 
 

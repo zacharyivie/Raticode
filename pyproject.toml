@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "raticode"
-version = "0.7.2"
+version = "0.8.0"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE"]
 authors = [{ name = "Raticode", email = "support@raticode.dev" }]
@@ -22,7 +22,7 @@ dependencies = [
     "referencing>=0.35",
     "tzdata>=2026.4",
     "watchdog>=7.1.1",
-    "pypdf>=7.1.1",
+    "pypdf>=7.2.0",
     "fastembed>=0.7",
     "bibtexparser>=2.1.0,<3",
     # Offline dictation. Pinned: re-run the dictation benchmark before each upgrade.

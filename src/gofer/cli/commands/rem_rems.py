@@ -33,6 +33,11 @@ _FOR = typer.Option(None, "--for", help="What this Rem is for; it reads this on 
 _THREADS = typer.Option(None, "--max-threads", min=1, max=16, help="Tasks it may run at once")
 _SELF_WORK = typer.Option(None, "--self-work", help="on or off")
 _PULL = typer.Option(None, "--pull-backlog", help="on or off: pull backlog tickets when free")
+_RETRY = typer.Option(
+    None,
+    "--retry-blocked",
+    help="on or off: pick its own tasks blocked in the last 24 hours back up (on by default)",
+)
 _APPROVE = typer.Option(
     None,
     "--approve-own",
@@ -58,6 +63,18 @@ _CONFIG = typer.Option(
     ),
 )
 
+_FALLBACKS = typer.Option(
+    None,
+    "--fallbacks",
+    help=(
+        'JSON list of fallback providers in order, such as [{"provider": "codex", "model": '
+        '"gpt-5.5"}]; [] clears it. Used for 4 hours when the Rem\'s provider breaks'
+    ),
+)
+_STOP_FALLBACK = typer.Option(
+    False, "--stop-fallback", help="Stop using fallback model: go back to the Rem's provider now"
+)
+
 
 def _switch(name: str, value: str | None) -> bool | None:
     if value is None:
@@ -76,9 +93,11 @@ def _body(
     max_threads: int | None = None,
     self_work: str | None = None,
     pull_backlog: str | None = None,
+    retry_blocked: str | None = None,
     approve_own: str | None = None,
     confirm_auto_approve: bool = False,
     config: str | None = None,
+    fallbacks: str | None = None,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {}
     if name is not None:
@@ -94,6 +113,7 @@ def _body(
     for key, flag, value in (
         ("enabled", "--self-work", self_work),
         ("auto_pull_backlog", "--pull-backlog", pull_backlog),
+        ("retry_blocked", "--retry-blocked", retry_blocked),
         ("auto_approve_proposals", "--approve-own", approve_own),
     ):
         switched = _switch(flag, value)
@@ -110,6 +130,13 @@ def _body(
             raise CliError(
                 "--config must be JSON", code="usage", exit_code=ExitCode.USAGE
             ) from None
+    if fallbacks is not None:
+        try:
+            body["fallback_providers"] = json.loads(fallbacks)
+        except ValueError:
+            raise CliError(
+                "--fallbacks must be JSON", code="usage", exit_code=ExitCode.USAGE
+            ) from None
     return body
 
 
@@ -119,14 +146,29 @@ def _listing(data: dict[str, Any]) -> CommandResult:
         names = ", ".join(Path(root).name for root in rem.get("projects") or []) or "no projects"
         work = "self-work on" if (rem.get("self_work") or {}).get("enabled") else "self-work off"
         kind = " (default)" if rem.get("default") else ""
+        listed = rem.get("fallback_providers") or []
+        backup = (
+            "; fallbacks "
+            + ", ".join(
+                f"{item.get('provider')}" + (f" ({item['model']})" if item.get("model") else "")
+                for item in listed
+            )
+            if listed
+            else ""
+        )
+        now = rem.get("fallback") or {}
+        if now.get("kind") == "fallback":
+            backup += f"; using fallback {now.get('label')} until {now.get('until')}"
+        elif now.get("kind") == "stopped":
+            backup += f"; {now.get('text')}"
         lines.append(
             f"{rem.get('name')}{kind} [{rem.get('id')}]: {names}; "
-            f"max threads {rem.get('max_threads')}; {work}"
+            f"max threads {rem.get('max_threads')}; {work}{backup}"
         )
     return CommandResult(data=data, text="\n".join(lines))
 
 
-def _find(client: Any, rem: str) -> tuple[str, int]:
+def find_rem(client: Any, rem: str) -> tuple[str, int]:
     """A Rem's id from its id or name, and the list's revision."""
     data = client.get("/rem/rems")
     for item in data.get("rems", []):
@@ -162,6 +204,7 @@ def rems_add(
     max_threads: int | None = _THREADS,
     self_work: str | None = _SELF_WORK,
     pull_backlog: str | None = _PULL,
+    retry_blocked: str | None = _RETRY,
     approve_own: str | None = _APPROVE,
     confirm_auto_approve: bool = _CONFIRM,
     config: str | None = _CONFIG,
@@ -182,6 +225,7 @@ def rems_add(
             max_threads=max_threads,
             self_work=self_work,
             pull_backlog=pull_backlog,
+            retry_blocked=retry_blocked,
             approve_own=approve_own,
             confirm_auto_approve=confirm_auto_approve,
             config=config,
@@ -201,9 +245,12 @@ def rems_edit(
     max_threads: int | None = _THREADS,
     self_work: str | None = _SELF_WORK,
     pull_backlog: str | None = _PULL,
+    retry_blocked: str | None = _RETRY,
     approve_own: str | None = _APPROVE,
     confirm_auto_approve: bool = _CONFIRM,
     config: str | None = _CONFIG,
+    fallbacks: str | None = _FALLBACKS,
+    stop_fallback: bool = _STOP_FALLBACK,
     output: opts.Output = opts.OutputFormat.json,
     endpoint: opts.EndpointUrl = None,
     token_file: opts.TokenFile = None,
@@ -220,13 +267,17 @@ def rems_edit(
             max_threads=max_threads,
             self_work=self_work,
             pull_backlog=pull_backlog,
+            retry_blocked=retry_blocked,
             approve_own=approve_own,
             confirm_auto_approve=confirm_auto_approve,
             config=config,
+            fallbacks=fallbacks,
         )
+        if stop_fallback:
+            body["stop_fallback"] = True
         if not body:
             raise CliError("Give something to change", code="usage", exit_code=ExitCode.USAGE)
-        identity, revision = _find(client, rem)
+        identity, revision = find_rem(client, rem)
         return _listing(
             client.patch(f"/rem/rems/{quote(identity, safe='')}", {**body, "revision": revision})
         )
@@ -245,7 +296,7 @@ def rems_remove(
     """Remove an added Rem. Its open tickets go back to Rem; running work finishes."""
 
     def drop(client: Any, out: Any) -> CommandResult:
-        identity, revision = _find(client, rem)
+        identity, revision = find_rem(client, rem)
         return _listing(
             client.delete(
                 f"/rem/rems/{quote(identity, safe='')}", query={"revision": str(revision)}

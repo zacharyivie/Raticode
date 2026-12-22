@@ -76,7 +76,11 @@ def profile_usage_identity(name: str, data_dir: Path | None = None) -> str:
 
 # Raised when the ledger's tables, columns, indexes or triggers change, so an open only
 # prepares the file when it is older than this code. Version 10 switched it to WAL.
-USAGE_SCHEMA = 10
+# Version 11 took earlier turns off resumed Codex calls (usage_codex_resume).
+# Version 12 counts writes to usage_turn_context (turn_context_changes).
+USAGE_SCHEMA = 12
+# usage_meta's count of writes to usage_turn_context, kept by triggers.
+_TURN_CONTEXT_CHANGES = "turn_context_changes"
 # How the ledger is named in the log.
 USAGE_DATABASE_NAME = "the usage ledger"
 # How long SQLite waits for another writer on each try, and how long a ledger write waits
@@ -149,7 +153,8 @@ def _prepare_usage_db(db: sqlite3.Connection) -> None:
     begin(db, lock_wait=USAGE_LOCK_WAIT, name=USAGE_DATABASE_NAME, log=logger)
     try:
         # Another process may have prepared it while this one waited for the lock.
-        if db.execute("PRAGMA user_version").fetchone()[0] >= USAGE_SCHEMA:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version >= USAGE_SCHEMA:
             db.rollback()
             return
         for statement in _USAGE_TABLES:
@@ -193,6 +198,23 @@ def _prepare_usage_db(db: sqlite3.Connection) -> None:
             "AFTER UPDATE ON usage_invocations BEGIN "
             "UPDATE usage_meta SET value=CAST(value AS INTEGER) + 1 WHERE key='updates'; END"
         )
+        # Every write to the turn sizes, for readers that keep what they made of them.
+        db.execute(f"INSERT OR IGNORE INTO usage_meta VALUES ('{_TURN_CONTEXT_CHANGES}', '0')")
+        for operation in ("INSERT", "UPDATE", "DELETE"):
+            db.execute(
+                f"CREATE TRIGGER IF NOT EXISTS usage_turn_context_{operation.lower()}_counted "
+                f"AFTER {operation} ON usage_turn_context BEGIN "
+                "UPDATE usage_meta SET value=CAST(value AS INTEGER) + 1 "
+                f"WHERE key='{_TURN_CONTEXT_CHANGES}'; END"
+            )
+        if version < 11:
+            # Resumed Codex calls saved with their whole thread's totals count only their
+            # own. Once: later calls are saved with their own share already.
+            from gofer.core.usage_codex_resume import correct_resumed_codex_calls
+
+            corrected = correct_resumed_codex_calls(db)
+            if corrected:
+                logger.info("Counted only their own tokens for %d resumed Codex calls", corrected)
         db.execute(f"PRAGMA user_version={USAGE_SCHEMA}")
         db.commit()
     except BaseException:
@@ -248,6 +270,14 @@ def read_ledger_mark(db: sqlite3.Connection) -> tuple[int, int]:
     newest = db.execute("SELECT MAX(rowid) FROM usage_invocations").fetchone()[0]
     updates = db.execute("SELECT value FROM usage_meta WHERE key='updates'").fetchone()
     return int(newest or 0), int(updates[0]) if updates else 0
+
+
+def turn_context_changes(db: sqlite3.Connection) -> int:
+    """How many writes usage_turn_context has had, on a ledger that is already open."""
+    row = db.execute(
+        "SELECT value FROM usage_meta WHERE key=?", (_TURN_CONTEXT_CHANGES,)
+    ).fetchone()
+    return int(row[0]) if row else 0
 
 
 def record_invocation(
@@ -456,6 +486,19 @@ def reported_cost(metadata: Mapping[str, Any]) -> float | None:
 LOCAL_ROWS = "computer_id IS NULL"
 
 
+def empty_totals() -> dict[str, Any]:
+    """Zero call counts and unreported (None) token totals, as summarize_calls starts from."""
+    return {
+        "calls": 0,
+        "reported_calls": 0,
+        "unknown_calls": 0,
+        "partial_calls": 0,
+        "estimated_calls": 0,
+        **dict.fromkeys(TOKEN_FIELDS),
+        "estimated_total_tokens": None,
+    }
+
+
 def summarize_calls(rows: Iterable[Any]) -> dict[str, Any]:
     """Call counts and reported tokens, in total and per provider account.
 
@@ -464,21 +507,10 @@ def summarize_calls(rows: Iterable[Any]) -> dict[str, Any]:
     """
     groups: dict[tuple[str, str | None], dict[str, Any]] = {}
 
-    def empty() -> dict[str, Any]:
-        return {
-            "calls": 0,
-            "reported_calls": 0,
-            "unknown_calls": 0,
-            "partial_calls": 0,
-            "estimated_calls": 0,
-            **dict.fromkeys(TOKEN_FIELDS),
-            "estimated_total_tokens": None,
-        }
-
-    total = empty()
+    total = empty_totals()
     for row in rows:
         key = (row["provider"], row["profile"])
-        group = groups.setdefault(key, {"provider": key[0], "profile": key[1], **empty()})
+        group = groups.setdefault(key, {"provider": key[0], "profile": key[1], **empty_totals()})
         tokens = json.loads(row["tokens"])
         complete = all(k in tokens for k in ("input_tokens", "output_tokens"))
         for target in (group, total):

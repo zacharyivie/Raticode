@@ -7,6 +7,8 @@
 // their own folded group below. The backend sends the first OBJECTIVES_PAGE of them; the
 // side pane asks for more as the user scrolls to the bottom.
 
+import { remPictureFields } from "./rems.js";
+
 export const NO_OBJECTIVES = Object.freeze({ revision: 0, items: Object.freeze([]), open: 0, done: 0, stale: 0, total: 0 });
 export const OBJECTIVE_TEXT_MAX = 200;
 export const OBJECTIVE_CRITERIA_MAX = 500;
@@ -293,7 +295,7 @@ function inProject(view, change, apply) {
 // a Rem's self-work view ({ objectives, projects }). A project's threads add up across Rems;
 // levels of effort belong to one Rem, so the merged sections have none.
 export function everyRemObjectives(entries = []) {
-  const tag = rem => item => ({ ...item, rem: { id: rem.id, name: rem.name, picture: rem.picture } });
+  const tag = rem => item => ({ ...item, rem: { id: rem.id, name: rem.name, ...remPictureFields(rem) } });
   const items = [];
   const sections = new Map();
   for (const { rem, view } of entries) {

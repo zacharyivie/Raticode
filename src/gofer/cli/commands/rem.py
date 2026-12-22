@@ -99,6 +99,19 @@ def _servers_table(servers: list[dict[str, object]]) -> None:
         connection = rem_library.describe_mcp(server)
         if isinstance(names, list) and names:
             connection += "\nenv: " + ", ".join(map(str, names))
+        status = server.get("secretStatus")
+        status = status if isinstance(status, dict) else {}
+        for key, label, field in (
+            ("secretHeaders", "header", "header"),
+            ("secretEnv", "secret env", "name"),
+        ):
+            items = server.get(key)
+            for item in items if isinstance(items, list) else []:
+                if isinstance(item, dict):
+                    secret = item.get("secret")
+                    connection += f"\n{label}: {item.get(field)} from secret {secret}"
+                    if status.get(secret) == "missing":
+                        connection += " [yellow](not saved)[/yellow]"
         table.add_row(
             str(server["name"]),
             "HTTP" if server["type"] == "http" else "Local program",
@@ -216,6 +229,12 @@ def list_servers(data_dir: Path | None = _DATA_DIR, output: str = _FORMAT) -> No
         "  Raticode rem mcp add docs --url https://example.com/mcp\n\n"
         "  Raticode rem mcp add github --env GITHUB_PERSONAL_ACCESS_TOKEN -- "
         "github-mcp-server stdio\n\n"
+        "  Raticode rem mcp add search --url https://example.com/mcp "
+        "--secret-header X-Api-Key=SEARCH_KEY\n\n"
+        "  Raticode rem mcp add github --secret-env GITHUB_PERSONAL_ACCESS_TOKEN=GITHUB_TOKEN -- "
+        "github-mcp-server stdio\n\n"
+        "Move a key out of the URL or arguments: save it with Raticode rattish secrets set "
+        "NAME, then name it with --secret-header or --secret-env.\n\n"
         "A package runner (npx, uvx) should name an exact version, such as "
         "npx -y PACKAGE@1.2.3, or each run fetches the newest release."
     ),
@@ -233,6 +252,25 @@ def add_server(
             "Only the name is stored"
         ),
     ),
+    secret_header: list[str] | None = typer.Option(
+        None,
+        "--secret-header",
+        help=(
+            "HEADER=SECRET (repeat it): Rem threads send this header with a saved workflow "
+            "secret's value. Use it instead of a key in the URL. The URL must start with "
+            "https:// unless the server runs on this computer. Only the names are stored. "
+            "Refused inside an agent turn"
+        ),
+    ),
+    secret_env: list[str] | None = typer.Option(
+        None,
+        "--secret-env",
+        help=(
+            "NAME=SECRET (repeat it): Rem threads start a local server with this variable "
+            "set to a saved workflow secret's value. Use it instead of a key in the "
+            "arguments. Only the names are stored. Refused inside an agent turn"
+        ),
+    ),
     replace: bool = typer.Option(
         False, "--replace", help="Update an existing server. Refused inside an agent turn"
     ),
@@ -244,6 +282,11 @@ def add_server(
     (home folder, user, PATH, shell, terminal, locale and temporary-folder variables) and
     the variables named with --env, taken from Raticode's environment. Rem threads
     start servers through their provider and don't use --env.
+
+    --secret-header and --secret-env store only the header or variable name and the
+    secret's name. Each Rem thread turn reads the value and hands it to the provider in a
+    private file or its own environment, never on a command line. A server whose secret
+    is missing is left out of the turn.
     """
     from pydantic import ValidationError
 
@@ -251,12 +294,28 @@ def add_server(
 
     if replace:
         _refuse_in_agent_turn("replace an MCP server that's already in Rem's library")
+    if secret_header or secret_env:
+        # A server the agent chose could otherwise send a saved secret anywhere.
+        _refuse_in_agent_turn("give an MCP server a workflow secret")
     if bool(url) == bool(command):
         _fail(ValueError("Give either --url or a local program after --"))
     if url and env:
         _fail(ValueError("--env is for a local program; an HTTP server isn't started here"))
+    if url and secret_env:
+        _fail(ValueError("--secret-env is for a local program; use --secret-header"))
+    if command and secret_header:
+        _fail(ValueError("--secret-header is for an HTTP server; use --secret-env"))
     server: dict[str, object] = (
-        {"name": name, "type": "http", "url": url, "description": description}
+        {
+            "name": name,
+            "type": "http",
+            "url": url,
+            "description": description,
+            "secretHeaders": [
+                {"header": key, "secret": secret}
+                for key, secret in _secret_pairs(secret_header, "--secret-header")
+            ],
+        }
         if url
         else {
             "name": name,
@@ -265,6 +324,10 @@ def add_server(
             "args": (command or [])[1:],
             "description": description,
             "env": list(env or []),
+            "secretEnv": [
+                {"name": key, "secret": secret}
+                for key, secret in _secret_pairs(secret_env, "--secret-env")
+            ],
         }
     )
     try:
@@ -278,6 +341,40 @@ def add_server(
         _fail(exc)
     console.print(f"{'Updated' if replace else 'Added'} MCP server [bold]{name}[/bold].")
     console.print("Turn it on in Thread tools to use it in a Rem thread.")
+    _warn_key_exposure(name, server)
+
+
+def _warn_key_exposure(name: str, server: dict[str, object]) -> None:
+    """Point a key in the URL or arguments at the option that keeps it out of them."""
+    from gofer.core.mcp_secrets import mcp_key_exposure
+
+    reason = mcp_key_exposure(server)
+    if reason is None:
+        return
+    option, example = (
+        ("--secret-env", "NAME=SECRET")
+        if server["type"] == "stdio"
+        else ("--secret-header", "HEADER=SECRET")
+    )
+    err_console.print(
+        f"[yellow]Warning:[/yellow] {name} holds a key in plain text: {reason}. Rem's MCP "
+        "list and the provider's command line show it. Save the key with Raticode rattish "
+        f"secrets set SECRET, then add the server again with --replace and {option} "
+        f"{example} instead.",
+        markup=True,
+        highlight=False,
+    )
+
+
+def _secret_pairs(values: list[str] | None, option: str) -> list[tuple[str, str]]:
+    """Split each NAME=SECRET value of ``option``."""
+    pairs = []
+    for value in values or []:
+        key, sep, secret = value.partition("=")
+        if not sep or not key.strip() or not secret.strip():
+            _fail(ValueError(f"Write {option} as NAME=SECRET, such as X-Api-Key=SEARCH_KEY"))
+        pairs.append((key.strip(), secret.strip()))
+    return pairs
 
 
 @mcp_app.command(
@@ -397,10 +494,13 @@ def _lease_held(store: Path) -> bool:
     import time
     from contextlib import closing
 
-    if not store.is_file():
-        return False
+    from gofer.core.sqlite_busy import read_only_store
+
     try:
-        with closing(sqlite3.connect(f"{store.resolve().as_uri()}?mode=ro", uri=True)) as db:
+        opened = read_only_store(store, timeout=5.0)
+        if opened is None:
+            return False
+        with closing(opened) as db:
             row = db.execute("SELECT expires FROM lease WHERE id=1").fetchone()
     except sqlite3.Error:
         # Damaged or unreadable: a backend can't be using it either.

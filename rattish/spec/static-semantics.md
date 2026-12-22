@@ -294,8 +294,11 @@ Every `to` target must resolve to a Node. Duplicate routes from one node to the 
 under the same condition are errors.
 
 An unconditional route is eligible after success or allowed failure. A `when failed` route
-requires `allow-fail: true`; otherwise it is unreachable and is a compile error. Structured
-output predicates are eligible only after success.
+requires `allow-fail: true`; otherwise it is unreachable and is a compile error. So does a
+route whose predicate compares the source node's own `status` channel in a way `failure` can
+satisfy, such as `node.<id>.status == "failure"` or `node.<id>.status != "success"`. A
+comparison on another node's status is not a failure route. Structured output predicates are
+eligible only after success.
 
 Every conditional route may match. Route lists do not use first-match behavior.
 `otherwise` matches when no conditional route from that completion matched. Unconditional

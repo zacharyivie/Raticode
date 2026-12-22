@@ -47,6 +47,8 @@ class OSSecretStore:
             self._backend: Any = backend()
             if self._backend.priority <= 0:
                 raise StorageError("protected_store_unavailable")
+        except StorageError:
+            raise
         except Exception:
             raise StorageError("protected_store_unavailable") from None
 
@@ -56,6 +58,8 @@ class OSSecretStore:
             if result is not None and not isinstance(result, str):
                 raise StorageError("protected_store_invalid")
             return result
+        except StorageError:
+            raise
         except Exception:
             raise StorageError("protected_store_locked_or_unavailable") from None
 
@@ -153,6 +157,9 @@ class Identity:
             ):
                 raise ValueError()
             cert.verify_directly_issued_by(cert)
+            # AESGCM also takes 16- and 24-byte keys; the identity always holds a 256-bit one.
+            if len(identity.storage_key) != 32:
+                raise ValueError()
             AESGCM(identity.storage_key)
             return identity
         except Exception:

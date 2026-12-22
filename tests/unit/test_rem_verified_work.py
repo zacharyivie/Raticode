@@ -18,11 +18,13 @@ import pytest
 
 from gofer.core.usage_history import resolve_range
 from gofer.core.usage_ledger import record_invocation
+from gofer.devices.desktop_control import DesktopControl
+from gofer.ui import rem_kanban as kanban
 from gofer.ui import rem_project_checks as project_checks
 from gofer.ui import rem_self_work_windows as windows
 from gofer.ui import rem_ticket_activity as activity
 from gofer.ui import rem_verified_work as verified
-from gofer.ui import turn_failures
+from gofer.ui import rems, turn_failures
 from gofer.ui.rem_home import RemHome
 from gofer.ui.rem_home_recall import excerpt
 from gofer.ui.rem_home_store import RemHomeStore
@@ -33,6 +35,8 @@ from tests.unit.test_rem_home import home as home
 from tests.unit.test_rem_home import recipe, wait_run
 
 LINE = "1 of 3 tickets passed review first time"
+# Only two accepted tickets still have run records tying them to self-work.
+REPORT_LINE = "1 of 2 tickets passed review first time"
 
 
 def _run(identity: str, **fields: Any) -> dict[str, Any]:
@@ -99,7 +103,7 @@ class Seeder:
             "self_work": {"ticket_id": ticket_id},
             "created_at": (self.clock - timedelta(seconds=30)).isoformat(),
             "repair_count": 0,
-            "state": "succeeded",
+            "state": run["state"],
             "thread_id": run["thread_id"],
             "recipe": {"title": f"Work for {ticket_id}"},
             "finished_at": self.clock.isoformat(),
@@ -107,7 +111,7 @@ class Seeder:
         }
         self.db.execute(
             "INSERT INTO runs VALUES(?,?,?,?,?)",
-            (run["id"], run["task_id"], run["id"], "succeeded", json.dumps(body)),
+            (run["id"], run["task_id"], run["id"], body["state"], json.dumps(body)),
         )
 
 
@@ -301,6 +305,8 @@ FAILURES = {
     "You've hit your usage limit. Your limit resets 5am.",
     "transient": "The provider kept failing after 3 retries: API Error: 529 Overloaded",
     "provider_error": "The provider app stopped with an error: API Error: 400 invalid_request",
+    "signed_out": "The provider app stopped with an error: Failed to authenticate: this "
+    "login reached its time limit and cannot be renewed.",
     "signal": "The provider was stopped by the system (SIGKILL). This usually means the "
     "computer ran out of memory, often because a test or build used too much.",
     "not_started": "Could not start 'claude' CLI: [Errno 2] No such file or directory",
@@ -329,6 +335,7 @@ def test_a_failed_task_is_counted_by_what_its_status_entry_says(tmp_path: Path):
         "turn_limit": ("Reached the 120-minute turn limit", 1),
         "usage_limit": ("Usage limit waits used up", 1),
         "provider_error": ("Provider error", 3),
+        "signed_out": ("Sign-in ran out", 1),
         "not_started": ("Couldn't start", 2),
         "failed": ("Other failure", 1),
     }
@@ -413,6 +420,84 @@ def test_cli_lists_each_failure_cause_in_json_and_text(backend):
     assert "Other failure 1" in text
 
 
+def test_each_rem_reports_only_its_own_self_work_reviews(tmp_path: Path) -> None:
+    start = datetime.now(UTC) - timedelta(hours=1)
+    store = RemHomeStore(tmp_path)
+    with store.connect() as db:
+        seed = Seeder(db, start)
+        for owner in (rems.DEFAULT_ID, "astra"):
+            with rems.acting_as(owner):
+                windows.begin_period(db, start)
+                ticket = kanban.new_ticket(db)
+                run = _run(f"run-{owner}")
+                repairs = ["Add a test."] if owner == "astra" else []
+                _accept(seed, ticket, run, repairs)
+                seed.store_run(run, ticket["id"], repair_count=len(repairs), **rems.tag())
+                kanban.put_ticket(db, ticket)
+                if owner == "astra":
+                    # Reassign the completed ticket before either report is built.
+                    ticket.pop("assignee_rem")
+                    kanban.put_ticket(db, ticket)
+
+        manual = kanban.new_ticket(db)
+        run = _run("run-manual", state="blocked", criteria=[])
+        seed.follow(manual, "blocked", run)
+        seed.store_run(
+            run,
+            manual["id"],
+            self_work={"origin": "user", "ticket_id": manual["id"]},
+        )
+        kanban.put_ticket(db, manual)
+
+        for owner, first in ((rems.DEFAULT_ID, 1), ("astra", 0)):
+            with rems.acting_as(owner):
+                closed = windows.close_period(db, seed.clock, "user", data_dir=tmp_path)
+            assert closed is not None
+            _, message = closed
+            desktop = message["self_work_report"]
+            phone = DesktopControl._rem_message(message)["self_work_report"]
+            for view in (desktop, phone):
+                assert view["verified_work"] == {
+                    "accepted": 1,
+                    "first_pass": first,
+                    "repairs": 1 - first,
+                    "blocked": 0,
+                    "finished": 1,
+                    "line": f"{first} of 1 ticket passed review first time",
+                }
+                row = next(row for row in view["rows"] if row["key"] == "verified")
+                assert row["label"] == "Passed review first time" and row["card"] is True
+                assert row["value"] == f"{first} of 1 ticket ({first * 100}%)"
+                assert row["value"] not in message["body"]
+            assert "Passed review" not in message["body"]
+
+    usage = verified.verified_work(tmp_path, resolve_range(period="24h", tz="UTC"))
+    assert usage["line"] == "1 of 2 tickets passed review first time"
+    assert usage["blocked"] == 1 and usage["finished"] == 3
+
+
+def test_self_work_does_not_claim_a_later_manual_success_on_the_same_ticket(tmp_path: Path) -> None:
+    start = datetime.now(UTC) - timedelta(hours=1)
+    store = RemHomeStore(tmp_path)
+    with store.connect() as db:
+        seed = Seeder(db, start)
+        ticket = kanban.new_ticket(db)
+        blocked = _run("self-work", state="blocked", criteria=[])
+        seed.follow(ticket, "blocked", blocked)
+        seed.store_run(blocked, ticket["id"])
+        manual = _run("manual")
+        _accept(seed, ticket, manual, [])
+        seed.store_run(
+            manual, ticket["id"], self_work={"origin": "user", "ticket_id": ticket["id"]}
+        )
+        report = windows.build_report(
+            db, {"id": "p", "started_at": start.isoformat()}, seed.clock, "UTC", tmp_path
+        )
+    assert report["verified_work"]["blocked"] == 1
+    assert report["verified_work"]["accepted"] == 0
+    assert all(row["key"] != "verified" for row in windows.card(report, seed.clock, "user")["rows"])
+
+
 def test_the_self_work_report_card_gets_the_line_but_its_chat_text_does_not(tmp_path: Path):
     start = datetime.now(UTC) - timedelta(hours=1)
     seed_history(tmp_path, start)
@@ -421,8 +506,8 @@ def test_the_self_work_report_card_gets_the_line_but_its_chat_text_does_not(tmp_
         report = windows.build_report(
             db, {"id": "p1", "started_at": start.isoformat()}, datetime.now(UTC), "UTC"
         )
-    assert report["verified_work"]["line"] == LINE
-    assert report["verified_work"]["accepted"] == 3
+    assert report["verified_work"]["line"] == REPORT_LINE
+    assert report["verified_work"]["accepted"] == 2
     text = windows.report_text(report, datetime.now(UTC), "user")
     assert "first time" not in text
     message = {
@@ -443,19 +528,23 @@ def test_verified_numbers_never_reach_rems_or_a_workers_prompt(home: RemHome, tm
         report = windows.build_report(
             db, {"id": "p1", "started_at": start.isoformat()}, datetime.now(UTC), "UTC"
         )
-        assert report["verified_work"]["line"] == LINE
+        assert report["verified_work"]["line"] == REPORT_LINE
         home.store.message(
             db,
             windows.report_text(report, datetime.now(UTC), "user"),
             identity="self-work-period-p1",
             kind="self_work_report",
-            self_work_report={**report, "ended_by": "user"},
+            self_work_report={
+                **report,
+                "ended_by": "user",
+                **windows.card(report, datetime.now(UTC), "user"),
+            },
         )
     prompts: list[str] = []
 
     def generate(prompt: str, config: Any, cancel: Any) -> dict[str, Any]:
         prompts.append(prompt)
-        return {"reply": "Self-work finished three tickets."}
+        return {"reply": "Self-work finished two tickets."}
 
     home.generate = generate
     home.submit_message({"request_id": "ask", "body": "How did self-work do? Search self-work."})
@@ -475,6 +564,7 @@ def test_verified_numbers_never_reach_rems_or_a_workers_prompt(home: RemHome, tm
     assert any("Self-work report" in prompt for prompt in prompts[:1])
     for prompt in prompts:
         assert "first time" not in prompt
+        assert "1 of 2 tickets (50%)" not in prompt
         assert "verified_work" not in prompt
         assert "first_pass" not in prompt
 
@@ -498,3 +588,89 @@ def test_cli_and_usage_overview_return_the_same_numbers(backend):
     assert "Project check failed on the first try: 1 of 2 checked tickets" in text
     assert "Flaky check runs (failed, then passed on a rerun of the same commit): 1" in text
     assert "Tokens per accepted ticket: 2,000" in text
+
+
+def _run_facts(data: Path) -> dict[str, tuple[Any, ...]]:
+    with sqlite3.connect(data / verified.STORE_FILE) as db:
+        return {row[0]: tuple(row[1:]) for row in db.execute("SELECT * FROM run_review_facts")}
+
+
+def test_run_facts_follow_every_run_write_so_bodies_are_never_parsed(tmp_path: Path):
+    """Verified work reads each run's few fields from run_review_facts, which triggers keep.
+
+    Run bodies run to megabytes; parsing every one took seconds on each Usage load.
+    """
+    runs = seed_history(tmp_path, datetime.now(UTC) - timedelta(days=2))
+    period = resolve_range(period="30d", tz="UTC")
+    numbers = verified.verified_work(tmp_path, period)
+    # The seeder writes runs with plain INSERTs, as any other writer might: kept all the same.
+    facts = _run_facts(tmp_path)
+    assert set(facts) == {runs["clean"], runs["twice"]}
+    # repair_count, project_check's type, skipped, ticket, created_at, flakes.
+    assert facts[runs["twice"]][0] == 2 and facts[runs["twice"]][3] == "ticket-twice"
+    assert facts[runs["clean"]][1] == "object" and facts[runs["clean"]][5] == 1
+    assert numbers["project_check"]["flaky"] == 1
+    store = RemHomeStore(tmp_path)
+    with store.connect() as db:
+        # A body that isn't JSON still saves, with no fields, as it did before.
+        db.execute("INSERT INTO runs VALUES('broken', 't', 'broken', 'failed', 'not json')")
+        db.execute(
+            "UPDATE runs SET body=json_set(body, '$.project_check_flakes', 0) WHERE id=?",
+            (runs["clean"],),
+        )
+    facts = _run_facts(tmp_path)
+    assert facts["broken"] == (None,) * 6
+    assert facts[runs["clean"]][5] == 0
+    # The kept history was made before the write, so the change shows on the next read.
+    assert verified.verified_work(tmp_path, period)["project_check"]["flaky"] == 0
+    with store.connect() as db:
+        db.execute("DELETE FROM runs WHERE id='broken'")
+    assert "broken" not in _run_facts(tmp_path)
+    expected = verified.verified_work(tmp_path, period)
+    # A store from before the table: read straight from the bodies while it is opened
+    # read-only, and filled in once when Raticode next opens it.
+    with sqlite3.connect(tmp_path / verified.STORE_FILE) as db:
+        db.executescript(
+            "DROP TABLE run_review_facts; DROP TRIGGER runs_insert_review_facts; "
+            "DROP TRIGGER runs_update_review_facts; DROP TRIGGER runs_delete_review_facts;"
+        )
+    verified._kept.clear()
+    assert verified.verified_work(tmp_path, period) == expected
+    RemHomeStore(tmp_path)
+    assert set(_run_facts(tmp_path)) == {runs["clean"], runs["twice"]}
+    verified._kept.clear()
+    assert verified.verified_work(tmp_path, period) == expected
+
+
+def test_periods_share_one_read_of_the_history_until_something_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    runs = seed_history(tmp_path, datetime.now(UTC) - timedelta(days=2))
+    reads: list[int] = []
+    original = verified.read_history
+
+    def counted(db: sqlite3.Connection) -> Any:
+        reads.append(1)
+        return original(db)
+
+    monkeypatch.setattr(verified, "read_history", counted)
+    for key in ("30d", "7d", "all", "30d"):
+        verified.verified_work(tmp_path, resolve_range(period=key, tz="UTC"))
+    assert len(reads) == 1
+    # A call recorded for an accepted run changes its tokens.
+    record_invocation(
+        invocation_id="call-more",
+        provider="codex",
+        data_dir=tmp_path,
+        run_id=runs["clean"],
+        metadata={"input_tokens": 500, "output_tokens": 0},
+    )
+    numbers = verified.verified_work(tmp_path, resolve_range(period="30d", tz="UTC"))
+    assert len(reads) == 2 and numbers["tokens"]["total"] == 6500
+    # A new timeline entry: the user asked for changes on a ticket.
+    with RemHomeStore(tmp_path).connect() as db:
+        activity.add_comment(
+            db, "ticket-clean", author="user", title="Requested changes", body="One more."
+        )
+    numbers = verified.verified_work(tmp_path, resolve_range(period="30d", tz="UTC"))
+    assert len(reads) == 3 and numbers["step_ins"]["request_changes"] == 1

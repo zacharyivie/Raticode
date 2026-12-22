@@ -529,8 +529,13 @@ def test_stop_without_a_backend_writes_stop_markers(monkeypatch, tmp_path) -> No
     assert code == 1, payload
     assert payload["error"]["message"].startswith("Could not ask the run to stop:")
 
-    code, payload, _ = run("rattish", "stop", workflow_id, "--run", "../x", "--data-dir", str(data))
+    code, payload, _ = run(
+        "rattish", "stop", workflow_id, "--run", "not a run", "--data-dir", str(data)
+    )
     assert code == 2 and "Invalid run ID" in payload["error"]["message"]
+    # A slash never reaches the run records: it isn't one path segment.
+    code, payload, _ = run("rattish", "stop", workflow_id, "--run", "../x", "--data-dir", str(data))
+    assert code == 2 and payload["error"]["message"] == "Give an ID."
     # A backend named with --endpoint may be another data folder's: no fallback.
     code, _, _ = run(
         "rattish", "stop", workflow_id, "--endpoint", "http://127.0.0.1:9",
@@ -678,15 +683,6 @@ def test_triggers_export_and_apply_are_idempotent(backend) -> None:
 
 
 # Removed commands ----------------------------------------------------------------
-
-
-def test_the_removed_org_command_says_organizations_was_removed() -> None:
-    result = CliRunner().invoke(app, ["org", "list", "--format", "json"])
-    assert result.exit_code == 1
-    assert "Organizations was removed" in result.output
-    # Hidden: the help lists no org command.
-    listed = CliRunner().invoke(app, ["--help"]).output
-    assert not [line for line in listed.splitlines() if line.strip("│ ").startswith("org ")]
 
 
 def test_the_removed_swarm_commands_are_gone() -> None:

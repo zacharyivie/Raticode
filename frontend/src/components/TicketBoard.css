@@ -32,7 +32,6 @@
 .oh-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .oh svg.lucide { flex-shrink: 0; }
 .oh-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; flex-shrink: 0; }
-.oh-loading { padding: 24px; color: var(--muted); }
 
 /* Frame */
 .oh-main { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; transition: margin-right .18s ease; }
@@ -68,6 +67,15 @@
 .oh-av.unassigned { background: var(--faint); color: var(--panel); }
 
 /* Loading outline: the page's shape in soft blocks while the first read arrives. */
+.oh-outline-card { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.oh-outline-bar { display: block; height: 9px; width: 78%; border-radius: 5px; background: var(--line); }
+.oh-outline-bar.short { width: 48%; opacity: .6; }
+/* Kanban's view switch and New ticket while its code loads, so the header keeps its height. */
+.oh-outline-control { display: block; flex-shrink: 0; height: 34px; width: 130px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.oh-outline-control.button { height: 30px; width: 110px; border-radius: 7px; background: var(--raised); }
+@media (prefers-reduced-motion: no-preference) {
+  .oh-outline-bar { animation: view-skeleton-pulse 1.4s ease-in-out 300ms infinite; }
+}
 
 /* Organization */
 

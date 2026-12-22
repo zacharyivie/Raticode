@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { allowanceLabel, checkedLabel, costLabel, formatUsd, formatUsageAmount, formatUsageNumber, formatUsageTime, paceText, paceTime, remainingPercent, resetCountdown, signInLabel, usageCards, usageDashboardUrl, usageSignIn, usageStatus, weeklyBurndown } from "./usage.js";
+import { allowanceLabel, checkedLabel, keepUsageOverview, lastUsageOverview, costLabel, formatUsd, formatUsageAmount, formatUsageNumber, formatUsageTime, paceText, paceTime, remainingPercent, resetCountdown, signInLabel, usageCards, usageDashboardUrl, usageSignIn, usageStatus, weeklyBurndown } from "./usage.js";
 
 test("usage retains missing values and the provider's units", () => {
   assert.equal(formatUsageNumber(null), "Not reported");
@@ -184,4 +184,15 @@ test("weekly burndown steps through the readings and holds the last one until it
   assert.deepEqual(empty.points, []);
   assert.equal(empty.left, null);
   assert.equal(empty.text, "Not enough readings yet");
+});
+
+test("Usage opens on the last overview read for the same range in this window", () => {
+  assert.equal(lastUsageOverview("range=week-test"), null);
+  const overview = { accounts: [{ id: "claude", provider: "claude" }], refreshing: false };
+  keepUsageOverview("range=week-test", overview);
+  assert.deepEqual(lastUsageOverview("range=week-test"), overview);
+  // Another range has its own numbers, so it doesn't borrow this one's.
+  assert.equal(lastUsageOverview("range=month-test"), null);
+  keepUsageOverview("range=week-test", null);
+  assert.deepEqual(lastUsageOverview("range=week-test"), overview);
 });

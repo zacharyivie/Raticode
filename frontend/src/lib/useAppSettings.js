@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import brandCompat from "./brandCompat.js";
 import { reportArchiveError } from "./chatThreads.js";
 import { normalizeReportThemes } from "./reportThemes.js";
 import { followRenamedAccount, loadAppSettings, matchesKeybinding, reducedMotionEnabled, resolvedTheme, saveAppSettings, updateSetting } from "./settings.js";
-import { clamp as clampNumber } from "./terminalWorkspace.js";
+import { clamp } from "./numbers.js";
 import { browserChromeOwnsShortcut } from "./useBrowserTabs.js";
 
 export const TEXT_ZOOM_STORAGE_KEY = "raticode.textZoom.v1";
@@ -37,7 +37,11 @@ export function useAppSettings() {
     window.addEventListener("raticode:open-browser-settings", openBrowser);
     const openDevices = () => { setSettingsCategory("devices"); setSettingsOpen(true); };
     window.addEventListener("raticode:open-device-settings", openDevices);
+    // A terminal whose shell didn't start offers Settings > Terminal, where the shell is chosen.
+    const openTerminal = () => { setSettingsCategory("terminal"); setSettingsOpen(true); };
+    window.addEventListener("raticode:open-terminal-settings", openTerminal);
     return () => {
+      window.removeEventListener("raticode:open-terminal-settings", openTerminal);
       window.removeEventListener("raticode:open-device-settings", openDevices);
       window.removeEventListener("raticode:open-provider-settings", openProviders);
       window.removeEventListener("raticode:open-browser-settings", openBrowser);
@@ -59,10 +63,19 @@ export function useAppSettings() {
     return () => window.removeEventListener("raticode:provider-account-renamed", follow);
   }, []);
 
-  useEffect(() => {
-    const timer = window.setTimeout(() => saveAppSettings(settings), 120);
-    return () => window.clearTimeout(timer);
+  // Retry and backend restarts flush the current edits in place of the pending write.
+  const [saveFailures, setSaveFailures] = useState(0);
+  const saveTimer = useRef(null);
+  const saveSettingsNow = useCallback(() => {
+    window.clearTimeout(saveTimer.current);
+    const saved = saveAppSettings(settings);
+    setSaveFailures(count => saved ? 0 : count + 1);
   }, [settings]);
+  useLayoutEffect(() => {
+    const timer = window.setTimeout(saveSettingsNow, 120);
+    saveTimer.current = timer;
+    return () => window.clearTimeout(timer);
+  }, [saveSettingsNow]);
 
   useLayoutEffect(() => {
     const zoomFactor = textZoom / 100;
@@ -153,14 +166,14 @@ export function useAppSettings() {
   useEffect(() => {
     void Promise.resolve(window.goferDesktop?.appearance?.setTheme?.(theme)).catch(() => {});
   }, [theme]);
-  return { settings, setSettings, textZoom, setTextZoom, settingsOpen, setSettingsOpen, settingsCategory, setSettingsCategory, settingsBrowserSection, setSettingsBrowserSection, settingsReveal, setSettingsReveal, changeSetting, theme };
+  return { settings, setSettings, saveFailures, saveSettingsNow, textZoom, setTextZoom, settingsOpen, setSettingsOpen, settingsCategory, setSettingsCategory, settingsBrowserSection, setSettingsBrowserSection, settingsReveal, setSettingsReveal, changeSetting, theme };
 }
 
 export function loadTextZoom(storage = globalThis.window?.localStorage) {
   try {
     const stored = Number(brandCompat.readBrandedStorage(storage, TEXT_ZOOM_STORAGE_KEY));
     return Number.isFinite(stored) && stored
-      ? clampNumber(stored, TEXT_ZOOM_MIN, TEXT_ZOOM_MAX)
+      ? clamp(stored, TEXT_ZOOM_MIN, TEXT_ZOOM_MAX)
       : 100;
   } catch {
     return 100;
@@ -172,7 +185,7 @@ export function nextTextZoom(current, direction) {
   const normalized = Number.isFinite(value)
     ? Math.round(value / TEXT_ZOOM_STEP) * TEXT_ZOOM_STEP
     : 100;
-  return clampNumber(
+  return clamp(
     normalized + Math.sign(direction) * TEXT_ZOOM_STEP,
     TEXT_ZOOM_MIN,
     TEXT_ZOOM_MAX,

@@ -73,7 +73,7 @@ def api_quota_windows(provider: str, headers: dict[str, str]) -> list[dict[str, 
                     )
                     reset = (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat()
             elif raw_reset:
-                timestamp = datetime.fromisoformat(raw_reset.replace("Z", "+00:00"))
+                timestamp = datetime.fromisoformat(raw_reset)
                 if timestamp.tzinfo is not None:
                     reset = timestamp.isoformat()
         except (ValueError, OverflowError):
@@ -141,6 +141,8 @@ def normalize_usage(provider: str, metadata: dict[str, Any]) -> dict[str, Any]:
             "reasoning_tokens",
             "reasoningTokens",
             "reasoningOutputTokens",
+            # Codex exec's turn.completed; part of its output_tokens.
+            "reasoning_output_tokens",
             "thinking_tokens",
             "reasoning",
         ),
@@ -236,6 +238,40 @@ def normalize_usage(provider: str, metadata: dict[str, Any]) -> dict[str, Any]:
     if any(_number(result.get(key)) is not None for key in aliases):
         result.setdefault("source", "provider_metadata")
     return result
+
+
+def thread_usage_totals(usage: dict[str, Any]) -> dict[str, int | float]:
+    """The token counts of a turn's normalized usage, kept as the thread's totals so far."""
+    from gofer.core.usage_ledger import STORED_TOKEN_FIELDS
+
+    return {key: usage[key] for key in STORED_TOKEN_FIELDS if _number(usage.get(key)) is not None}
+
+
+def resumed_turn_usage(reported: dict[str, Any], previous: dict[str, Any] | None) -> dict[str, Any]:
+    """One turn's share of usage a provider reported as its thread's totals so far.
+
+    ``codex exec`` counts a turn's usage from zero in each process against the thread's
+    running total, so a ``codex exec resume`` turn reports every earlier turn of the
+    thread too. ``previous`` is what the thread's last turn reported
+    (thread_usage_totals). Without it the turn can't be told from the earlier ones: it
+    keeps no token counts and is partial. When a count went down the provider started
+    counting again, so the report is already this turn's own.
+    """
+    from gofer.core.usage_ledger import STORED_TOKEN_FIELDS
+
+    counted = [key for key in STORED_TOKEN_FIELDS if _number(reported.get(key)) is not None]
+    if not counted:
+        return reported
+    turn = {key: value for key, value in reported.items() if key not in STORED_TOKEN_FIELDS}
+    if not previous:
+        return {**turn, "partial": True}
+    if any(
+        _number(previous.get(key)) is not None and reported[key] < previous[key] for key in counted
+    ):
+        return reported
+    for key in counted:
+        turn[key] = reported[key] - (_number(previous.get(key)) or 0)
+    return turn
 
 
 def provider_payload_usage(provider: str, payloads: list[dict[str, Any]]) -> dict[str, Any]:

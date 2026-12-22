@@ -1,4 +1,5 @@
 import { apiJson } from "./api.js";
+import { formatRunTime } from "./durationText.js";
 import { dateTime } from "./timeText.js";
 
 export const RUNS_ONLY_WHILE_RUNNING =
@@ -174,6 +175,9 @@ export function modelNoticeText(notice) {
   return `${notice.node} on ${notice.provider}: ${notice.message}`;
 }
 
+// What Start at login does, under its switch in the Triggers section and Workflow runs.
+export const START_AT_LOGIN_HINT = "Starts the background scheduler when you log in, so triggers still fire after a reboot. No Raticode window is needed, but the computer has to be on and logged in.";
+
 export const PAUSED_TEXT = "All triggers are paused. Nothing fires until you resume them in Workflow runs.";
 
 export function schedulerSummary(scheduler) {
@@ -236,18 +240,6 @@ export function parseRunTime(text) {
   seconds = Math.round(seconds);
   if (seconds > MAX_RUN_SECONDS_CEILING) throw new Error("The time limit can be at most 30 days. Leave it empty for no limit.");
   return seconds || null;
-}
-
-// A length of time as people read it: 45 s, 12 min, 6 h or 7 h 12 min.
-export function formatRunTime(seconds) {
-  const whole = Math.max(0, Math.floor(Number(seconds) || 0));
-  if (whole < 60) return `${whole} s`;
-  if (whole < 3600) {
-    const rest = whole % 60;
-    return `${Math.floor(whole / 60)} min${rest ? ` ${rest} s` : ""}`;
-  }
-  const minutes = Math.floor((whole % 3600) / 60);
-  return `${Math.floor(whole / 3600)} h${minutes ? ` ${minutes} min` : ""}`;
 }
 
 // The same length in the form the Time limit field takes back: 6h, 1h30m, 90s.
@@ -390,6 +382,33 @@ export function dailyLimitText(today) {
 export function budgetSummary(dailyBudget) {
   if (!dailyBudget?.today) return "No daily limit for triggered runs.";
   return dailyLimitText(dailyBudget.today);
+}
+
+// Triggers that are on but whose starts are skipped (the pause payload's needsYou).
+// Open shows these reasons' trigger with its Review changes open.
+const APPROVAL_REASONS = new Set(["changed", "changed_in_run", "unapproved"]);
+
+export function needsYouItems(state) {
+  if (state?.pause?.paused) return [];
+  return Array.isArray(state?.needsYou) ? state.needsYou : [];
+}
+
+export function needsYouHeading(count) {
+  return count === 1 ? "1 trigger isn't starting" : `${count} triggers aren't starting`;
+}
+
+// What the Studio needs to show one item: its workflow's settings at that trigger.
+// A trigger notice's item may name only its workflow and whether it is an approval.
+export function triggerFocusRequest(item) {
+  return { workflowId: item.workflowId, triggerId: item.triggerId || "", review: item.review ?? APPROVAL_REASONS.has(item.reason) };
+}
+
+// A trigger notice's click (triggerNotices.js): the trigger on that workflow that isn't
+// starting, an approval one first for an approval notice, which also names its project.
+// Without one, the workflow alone.
+export function noticeTriggerItem(state, { workflowId, review = false }) {
+  const items = needsYouItems(state).filter(item => item.workflowId === workflowId);
+  return items.find(item => APPROVAL_REASONS.has(item.reason) === review) || items[0] || { workflowId, review };
 }
 
 // The Pause all triggers switch's line under its label.

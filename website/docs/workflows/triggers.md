@@ -126,6 +126,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -d '{"ref":"main"}' http://127.0.
 
 - The call returns `202` with `started`, `queued` or `skipped`.
 - Requests from a web page are refused.
+- The listener handles up to 8 calls at once and closes any connection past that straight away. One call may take 15 seconds in total, from connecting to the end of its body. A call that runs over is closed and starts nothing: once its headers have arrived it gets `408`, so send it again.
 - A `loop` with a `trigger-events` source receives the JSON body as `payload`. Treat it as untrusted input.
 - The body must be strict JSON in UTF-8, or empty (the payload is then `null`). A body the run record couldn't store gets `400` with the reason and starts nothing: `NaN` or `Infinity`, whole numbers beyond 9,007,199,254,740,991 (send those as strings), text with a lone surrogate escape, or nesting thousands of levels deep.
 - On a computer with other user accounts, keep the token off the command line, where other accounts can read it. `curl -H @header-file` reads the header from a private file.
@@ -156,7 +157,9 @@ Before each triggered start, Raticode compares those files with the approved ver
 
 - The start is skipped and the trigger's history shows **Workflow changed since you approved it.** More starts skipped for the same reason add to that one entry's count.
 - The paired phone gets one Workflow message for the change, however many starts it stops. A later, different change sends another.
+- The desktop shows the same message as a [notification](../rem/chat.md#notifications-while-raticode-is-in-the-background) while Raticode is in the background, once per change, titled **Workflow changed since you approved it** (or **A trigger is waiting for your approval** for a trigger nobody has approved yet). Clicking it opens the workflow's **Triggers** with the trigger's **Review changes** open. *New in Raticode 0.8.0.*
 - The trigger's card in the Triggers section says **Workflow changed since you approved it** with a **Review changes** button.
+- [Workflow runs](../studio/runs.md#triggers-that-aren-t-starting) lists the trigger under **Pause all triggers**, and its **Open** shows this Review changes. *New in Raticode 0.8.0.*
 
 **Review changes** lists each changed file with a diff, in the same view as the test sets' **Show source change**: lines added in green, removed in red. A file the workflow now runs for the first time shows as **Now used**, one it no longer runs as **No longer used**. **Approve this version** approves exactly what you reviewed. If the workflow changed again in the meantime, nothing is approved and the new diff loads.
 
@@ -358,6 +361,7 @@ How it works:
 - **Once a limit is used up**, new triggered starts are recorded as **Skipped** with the reason **Daily limit reached** and what was used, until midnight. Queued runs that come due are skipped too. A webhook call gets `202` with `skipped`.
 - **The day** ends at midnight in the trigger's time zone: a cron trigger's own time zone, or this computer's for file and webhook triggers. The computer-wide limit uses this computer's time zone. A run counts toward the day it started.
 - **The phone** gets one Workflow message the first time each limit is reached that day, under the **Workflow messages** alert switch.
+- **The desktop** shows the same message as a [notification](../rem/chat.md#notifications-while-raticode-is-in-the-background) while Raticode is in the background, once per limit per day: **Daily limit reached:** *workflow* for a trigger's own limit, **Daily limit reached for all triggers** for the computer's. Clicking it opens that workflow's **Triggers**. Rem's **While you were away** card also says how many triggers aren't starting. *New in Raticode 0.8.0.*
 - **Only triggered runs count.** Runs you start yourself in the app or a terminal, from the phone, or by Rem don't count toward a daily limit and are never blocked by one.
 - **Unknown cost** follows the [`max-cost-usd` rule](./rattish.md#workflow-limits): with a cost limit, a call that doesn't report its cost ends the run, and what it cost isn't counted. Saving a trigger with a daily cost limit warns when the workflow uses a provider that may not report cost, such as Codex or Rem. For those, use a token limit. A [local model server](../setup.md#local-model-servers) reports its calls as $0, so they never use up a cost limit.
 - While a triggered run is still running, what was left when it started counts as used for any other start under the same limit. A run that comes due beside it is skipped with **Daily limit reached**, so runs that overlap can't together pass the limit. Once the running run finishes, only what it really used counts, and the next start gets the rest. A trigger whose overlap is `queue` waits for its own running run instead of being skipped. Screens and `triggers list` show what was really used.
@@ -375,13 +379,15 @@ Stop a triggered run the same way as any other (from 0.5.5): **Stop** in the app
 
 ## Start at login
 
-The **Start at login** switch, or `Raticode rattish triggers login on`, adds a per-user login entry that runs `Raticode rattish triggers start`. It needs no Raticode window, but the computer must be on and logged in.
+The **Start at login** switch, in each workflow's Triggers section and beside **Pause all triggers** in [Workflow runs](../studio/runs.md#pause-all-triggers), or `Raticode rattish triggers login on`, adds a per-user login entry that runs `Raticode rattish triggers start`. It needs no Raticode window, but the computer must be on and logged in.
 
 | System | Login entry |
 | --- | --- |
 | Linux | `~/.config/autostart/raticode-triggers-*.desktop` |
 | macOS | `~/Library/LaunchAgents/com.raticode.triggers.*.plist` |
 | Windows | A script in your Startup folder |
+
+On Windows, the data folder path can't contain `%`, because Windows would read it as an environment variable; Start at login says so and doesn't turn on.
 
 - The entry keeps the `PATH` of the process that switched it on, so providers are found at login. Other environment variables aren't copied, so an API key exported in your shell profile isn't there. Save it as a [workflow secret](./inputs.md#secrets) instead (from 0.5.5): `secret["NAME"]` reads the system keychain, which most desktops unlock when you log in. If the keychain is still locked when a trigger fires, preflight stops that run and says so.
 - Only one process runs a data directory's triggers at a time. If you open the desktop app while the background scheduler holds them, the app waits on standby and takes over if the scheduler exits.

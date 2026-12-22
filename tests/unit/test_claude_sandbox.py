@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +20,7 @@ from gofer.core import command_slots, secrets_folder
 from gofer.ui import chat, claude_sandbox
 from gofer.ui.chat import ChatProviderError, stream_workflow_chat
 from gofer.utils import process
-from tests.helpers.sandbox_probes import run_probe
+from tests.helpers.sandbox_probes import bubblewrap_starts, run_probe
 
 
 def test_sandbox_is_unavailable_on_windows_and_without_its_tools() -> None:
@@ -117,7 +120,8 @@ def test_no_secrets_folder_adds_nothing(tmp_path: Path) -> None:
         root=tmp_path / "project", data_dir=tmp_path / "data", read_only=False
     )
     deny_read = settings["sandbox"]["filesystem"]["denyRead"]
-    assert deny_read == [*claude_sandbox.SECRET_PATHS, str((tmp_path / "data").resolve())]
+    data = (tmp_path / "data").resolve()
+    assert deny_read == [*claude_sandbox.secret_paths(), str(data), str(data / "provider-configs")]
 
 
 def test_headless_secrets_folders_are_hidden_from_the_shell_and_read_tool(
@@ -151,6 +155,35 @@ def test_headless_secrets_folders_are_hidden_from_the_shell_and_read_tool(
     assert "~/.ssh" in deny_read and "Read(~/.ssh/**)" in deny
 
 
+def test_every_hidden_file_is_denied_to_the_shell_and_the_read_tool(tmp_path: Path) -> None:
+    # Claude Code binds an empty file over each denyRead path again at every shell
+    # command, so a file left out of the list would be readable for the whole turn.
+    other = tmp_path / "other project"
+    hidden_files = [
+        other / ".env",
+        other / "deploy" / "service-account.json",
+        tmp_path / "keys" / "id_ed25519",
+        *(tmp_path / f"project-{n}" / ".npmrc" for n in range(300)),
+        # Listed twice, as when two projects' key files are gathered together.
+        other / ".env",
+    ]
+    settings = claude_sandbox.sandbox_settings(
+        root=tmp_path / "project",
+        data_dir=tmp_path / "data",
+        read_only=False,
+        hidden_files=hidden_files,
+    )
+    deny_read = settings["sandbox"]["filesystem"]["denyRead"]
+    deny = settings["permissions"]["deny"]
+    for path in hidden_files:
+        assert str(path) in deny_read, f"{path} is readable to the shell"
+        # Absolute paths in permission rules start with two slashes.
+        assert f"Read(/{path})" in deny, f"{path} is readable to the Read tool"
+    # One entry each: hundreds of files keep the settings short.
+    assert len(deny_read) == len(set(deny_read))
+    assert sum(rule == f"Read(/{other / '.env'})" for rule in deny) == 1
+
+
 def test_writer_projects_stay_writable_and_data_folder_work_stays_visible(tmp_path: Path) -> None:
     data = tmp_path / "data"
     root = data / "rem-work" / "task-1"
@@ -173,6 +206,133 @@ def test_a_readable_parent_never_hides_a_writable_folder(tmp_path: Path) -> None
     )
     readable = settings["sandbox"]["filesystem"]["allowRead"]
     assert readable == [str((slots / "bin").resolve()), str((slots / "activity").resolve())]
+
+
+SESSION = "4a8e7f0c-1b2d-4c3e-9f00-0123456789ab"
+
+
+def test_a_sandboxed_turn_reads_its_saved_tool_outputs_but_nothing_else_of_claudes_folder(
+    tmp_path: Path,
+) -> None:
+    config = Path("~/.claude").expanduser()
+    project = tmp_path / "my project.v2"
+    project.mkdir()
+    settings = claude_sandbox.sandbox_settings(
+        root=project,
+        data_dir=tmp_path / "data",
+        read_only=False,
+        claude_env={"CLAUDE_CONFIG_DIR": str(config)},
+        session_id=SESSION,
+    )
+    files = settings["sandbox"]["filesystem"]
+    # Cut with a hash past 200 characters (test_claude_project_names_match_claude_codes).
+    name = claude_sandbox.claude_project_name(project.resolve(), {})
+    saved = config.resolve() / "projects" / name / SESSION / "tool-results"
+    assert str(saved) in files["allowRead"]
+    assert saved.is_dir() and stat.S_IMODE(saved.stat().st_mode) == 0o700
+    assert stat.S_IMODE(saved.parent.stat().st_mode) == 0o700
+    # Only that folder: settings, sign-in, other sessions and the memory of a project
+    # that has none stay hidden, and the shell writes none of it.
+    assert [p for p in files["allowRead"] if Path(p).is_relative_to(config.resolve())] == [
+        str(saved)
+    ]
+    assert "~/.claude" in files["denyRead"]
+    assert not any(Path(p).is_relative_to(config.resolve()) for p in files["allowWrite"])
+    # Deny rules beat allow rules, so the Read and Edit tools still reach none of it.
+    deny = settings["permissions"]["deny"]
+    for tool in ("Read", "Edit"):
+        assert f"{tool}(~/.claude/**)" in deny
+        assert f"{tool}(~/.claude)" in deny
+    # A session ID that isn't one names no folder.
+    odd = claude_sandbox.sandbox_settings(
+        root=project,
+        data_dir=tmp_path / "data",
+        read_only=False,
+        claude_env={},
+        session_id="../../settings",
+    )
+    assert not any(
+        Path(p).is_relative_to(config.resolve()) for p in odd["sandbox"]["filesystem"]["allowRead"]
+    )
+
+
+def test_an_accounts_saved_outputs_and_its_main_checkouts_memory_are_readable(
+    tmp_path: Path,
+) -> None:
+    data = tmp_path / "data"
+    account = data / "claude-accounts" / "work"
+    account.mkdir(parents=True)
+    checkout = tmp_path / "repo"
+    checkout.mkdir()
+    for args in (
+        ["init", "-q", "-b", "main"],
+        ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q",
+         "--allow-empty", "-m", "start"],
+        ["worktree", "add", "-q", "-b", "fix", str(checkout / ".worktrees" / "fix")],
+    ):  # fmt: skip
+        subprocess.run(["git", "-C", str(checkout), *args], check=True)
+    worktree = (checkout / ".worktrees" / "fix").resolve()
+    projects = account.resolve() / "projects"
+    # Claude Code keys auto-memory by the main checkout, not the worktree.
+    memory = projects / claude_sandbox.claude_project_name(checkout.resolve(), {}) / "memory"
+    memory.mkdir(parents=True)
+    (memory / "MEMORY.md").write_text("- [Fact](fact.md)\n", encoding="utf-8")
+    other_session = projects / claude_sandbox.claude_project_name(worktree, {}) / "other"
+    other_session.mkdir(parents=True)
+
+    settings = claude_sandbox.sandbox_settings(
+        root=worktree,
+        data_dir=data,
+        read_only=False,
+        claude_env={"CLAUDE_CONFIG_DIR": str(account)},
+        session_id=SESSION,
+    )
+    files = settings["sandbox"]["filesystem"]
+    saved = projects / claude_sandbox.claude_project_name(worktree, {}) / SESSION / "tool-results"
+    assert saved.is_dir()
+    assert [p for p in files["allowRead"] if Path(p).is_relative_to(account.resolve())] == [
+        str(saved),
+        str(memory),
+    ]
+    # The account folder is inside the hidden data folder.
+    assert str(data.resolve()) in files["denyRead"]
+    assert str(memory) not in files["allowWrite"]
+
+
+def test_claude_project_names_match_claude_codes(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert claude_sandbox.claude_project_name(Path("/home/x/.worktrees/a_b"), {}) == (
+        "-home-x--worktrees-a-b"
+    )
+    # Past 200 characters the name is cut and a hash follows. Written by Claude Code
+    # 2.1.319's own function in Node: a non-BMP character is two UTF-16 units.
+    long = Path("/home/someone/" + "long folder name é " * 12 + "\U0001f400")
+    assert claude_sandbox.claude_project_name(long, {}) == (
+        "-home-someone-" + "long-folder-name---" * 9 + "long-folder-nam-yrb7ep"
+    )
+    # CLAUDE_CODE_PROJECT_DIR_NAME counts only with CLAUDE_CONFIG_DIR, and only when valid.
+    named = {"CLAUDE_CODE_PROJECT_DIR_NAME": "proj_1"}
+    assert claude_sandbox.claude_project_name(Path("/a"), named) == "-a"
+    with_config = {**named, "CLAUDE_CONFIG_DIR": "/c"}
+    assert claude_sandbox.claude_project_name(Path("/a"), with_config) == "proj_1"
+    for bad in ("con", "a/b", ""):
+        env = {**with_config, "CLAUDE_CODE_PROJECT_DIR_NAME": bad}
+        assert claude_sandbox.claude_project_name(Path("/a"), env) == "-a"
+
+
+def test_sandbox_instructions_say_to_read_saved_outputs_with_the_shell() -> None:
+    text = claude_sandbox.sandbox_instructions(read_only=False, scratch=None)
+    assert (
+        "Claude Code saves a long tool output in your tool-results folder, "
+        "projects/<project>/<session ID>/tool-results in ~/.claude or the account's own "
+        "Claude folder, and gives you the file's path. The shell can read that folder and "
+        "the project's auto-memory folder, but the Read tool can't, so read saved outputs "
+        "with the shell (sed -n, grep, head)."
+    ) in text
+    # allowed_domains can't open the way to the backend either.
+    assert (
+        "Shell commands have no network access, including Raticode's own backend, and the "
+        "Bash tool's allowed_domains can't widen it."
+    ) in text
 
 
 def test_sandbox_environment_moves_temp_and_read_only_caches(tmp_path: Path) -> None:
@@ -553,12 +713,80 @@ async def test_unattended_claude_turns_pass_sandbox_settings(monkeypatch, tmp_pa
     assert str(slots) not in files["allowRead"]
     assert str(slots / "activity") in files["allowRead"]
     assert "Read(~/.ssh/**)" in settings["permissions"]["deny"]
+    # The turn names its session, so its shell may read the outputs Claude Code saves.
+    session = argv[argv.index("--session-id") + 1]
+    project = claude_sandbox.claude_project_name((tmp_path / "project").resolve(), {})
+    saved = Path("~/.claude").expanduser().resolve() / "projects" / project / session
+    assert str(saved / "tool-results") in files["allowRead"]
+    assert "~/.claude" in files["denyRead"]
     # The data folder isn't an extra directory, which the sandbox would make writable.
     added = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--add-dir"]
     assert str((tmp_path / "data").resolve()) not in added
     assert env["CLAUDE_CODE_TMPDIR"] == str(scratch)
     assert env["MYPY_CACHE_DIR"] == str(scratch / "mypy-cache")
     assert env[command_slots.SANDBOX_ENV] == "1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="Claude Code has no sandbox on Windows")
+async def test_an_unattended_turns_mcp_config_is_in_a_folder_its_tools_cant_read(
+    monkeypatch, tmp_path
+) -> None:
+    """The MCP config, with Raticode's tool tokens, was in /tmp, where any turn's shell
+    could read it. It is in the data folder's provider-configs now, which the sandbox
+    and every file tool deny, while Claude Code itself still reads it."""
+    monkeypatch.setattr(claude_sandbox, "unavailable_reason", lambda: None)
+    data = tmp_path / "data"
+    configs = (data / "provider-configs").resolve()
+    capability = "http://127.0.0.1:9/synthetic-capability-token-0123456789"
+    loaded = tmp_path / "loaded.json"
+    seen = await _fake_claude_turn(
+        monkeypatch,
+        tmp_path,
+        {"readOnly": False, "claudeSandbox": True, "runId": "run"},
+        scratch=data / "rem-work" / "turn-scratch" / "run-mcp",
+        # The fake CLI loads its servers from the file, as Claude Code does at start.
+        during=(
+            "config = sys.argv[sys.argv.index('--mcp-config') + 1]\n"
+            f"open({str(loaded)!r}, 'w').write(json.dumps("
+            "{'path': config, 'servers': json.load(open(config))['mcpServers']}))\n"
+        ),
+        workflow={
+            "remResources": {"mcpServers": [{"name": "tracker", "type": "http", "url": capability}]}
+        },
+    )
+    argv = seen["argv"]
+    assert capability not in " ".join(argv)
+    config = json.loads(loaded.read_text())
+    path = Path(config["path"])
+    assert path.is_relative_to(configs) and path.parent.parent == configs
+    assert config["servers"]["tracker"]["url"] == capability
+    # Gone once the turn ends.
+    assert not path.parent.exists()
+    settings = json.loads(argv[argv.index("--settings") + 1])
+    assert str(configs) in settings["sandbox"]["filesystem"]["denyRead"]
+    deny = settings["permissions"]["deny"]
+    for tool in ("Read", "Edit", "Grep", "Glob"):
+        assert f"{tool}(/{configs}/**)" in deny
+    assert len(deny) == len(set(deny))
+
+
+def test_private_mcp_config_goes_in_the_data_folders_provider_configs(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    inline = '{"mcpServers":{"tracker":{"type":"http","url":"http://127.0.0.1:9/t0k3n"}}}'
+    command, folder = chat._private_mcp_config(
+        "claude_code", ["claude", "--mcp-config", inline, "-p", "hi"], data
+    )
+    assert folder is not None
+    try:
+        config = Path(command[command.index("--mcp-config") + 1])
+        assert folder.parent == data.resolve() / "provider-configs" == config.parent.parent
+        assert stat.S_IMODE(folder.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(config.stat().st_mode) == 0o600
+        assert config.read_text(encoding="utf-8") == inline
+        assert "t0k3n" not in " ".join(command)
+    finally:
+        shutil.rmtree(folder)
 
 
 @pytest.mark.asyncio
@@ -674,6 +902,27 @@ def test_project_instructions_are_capped(monkeypatch, tmp_path) -> None:
     assert body == "x" * claude_sandbox.MAX_INSTRUCTION_BYTES
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
+def test_an_instruction_file_a_turn_made_a_fifo_is_skipped_without_waiting(tmp_path) -> None:
+    """A turn can write its project, so CLAUDE.md may be a FIFO. Opening one to read it
+    waited forever for a writer, holding the next turn's start."""
+    fifo = tmp_path / "CLAUDE.md"
+    os.mkfifo(fifo)
+    result: list[str | None] = []
+    thread = threading.Thread(
+        target=lambda: result.append(claude_sandbox._read_instruction_file(fifo, 1024)),
+        daemon=True,
+    )
+    thread.start()
+    thread.join(2)
+    waiting = thread.is_alive()
+    with contextlib.suppress(OSError):
+        os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+    thread.join(5)
+    assert not waiting, "reading CLAUDE.md waited on a FIFO"
+    assert result == [None]
+
+
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == "win32", reason="Claude Code has no sandbox on Windows")
 async def test_a_sandboxed_claude_turns_own_commit_loses_its_co_author_line(
@@ -721,7 +970,7 @@ async def test_a_sandboxed_claude_turns_own_commit_loses_its_co_author_line(
         f"subprocess.run(['git', 'commit', '-q', '--allow-empty', '-m', {message!r}], env=env,"
         " check=True)\n"
     )
-    await _fake_claude_turn(
+    seen = await _fake_claude_turn(
         monkeypatch,
         tmp_path,
         {"readOnly": False, "claudeSandbox": True, "runId": "run"},
@@ -736,6 +985,18 @@ async def test_a_sandboxed_claude_turns_own_commit_loses_its_co_author_line(
         check=True,
     ).stdout
     assert log.rstrip("\n") == "Fix it"
+    # Claude Code itself is told not to ask its model for the line in the first place,
+    # next to the turn's sandbox settings.
+    argv = seen["argv"]
+    settings = json.loads(argv[argv.index("--settings") + 1])
+    assert settings["sandbox"]["enabled"] is True
+    assert settings["attribution"] == {"commit": "", "pr": ""}
+    assert settings["includeCoAuthoredBy"] is False
+    assert argv.count("--settings") == 1
+    # The push check comes with the commit check, in the form the sandbox keeps.
+    env = seen["env"]
+    keys = {env[f"GIT_CONFIG_KEY_{i}"] for i in range(int(env["GIT_CONFIG_COUNT"]))}
+    assert f"hook.{commit_attribution.PUSH_HOOK_NAME}.command" in keys
 
 
 MOUNT_POINTS = (
@@ -1491,17 +1752,6 @@ def test_a_worktree_turns_git_folders_are_enough_to_commit(tmp_path: Path) -> No
     assert "Task work" in log
 
 
-def _bubblewrap_starts() -> bool:
-    if not sys.platform.startswith("linux") or shutil.which("bwrap") is None:
-        return False
-    probe = subprocess.run(
-        ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true"],
-        capture_output=True,
-        check=False,
-    )
-    return probe.returncode == 0
-
-
 def _turn_git_environment(seen: dict[str, Any], common: Path) -> tuple[dict[str, str], Path | None]:
     """The environment the turn's shell gets for git, and its objects folder if it has one.
 
@@ -1539,7 +1789,7 @@ def _copy_back(quarantine: Path | None, common: Path) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(not _bubblewrap_starts(), reason="needs bubblewrap that can start here")
+@pytest.mark.skipif(not bubblewrap_starts(), reason="needs bubblewrap that can start here")
 async def test_a_sandboxed_worktree_turn_commits_on_its_branch_but_cannot_move_dev(
     monkeypatch, tmp_path
 ) -> None:
@@ -1749,8 +1999,95 @@ async def test_a_worktree_turns_commit_joins_its_branch_when_the_turn_ends(
     assert list((data / git_quarantine.RECORDS_FOLDER).glob("*.json")) == []
 
 
+def _started_quarantines(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Every git objects folder the turn starts, as ``chat._start_quarantine`` returns it."""
+    started: list[Any] = []
+    start = chat._start_quarantine
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        started.append(start(*args, **kwargs))
+        return started[-1]
+
+    monkeypatch.setattr(chat, "_start_quarantine", spy)
+    return started
+
+
+def _assert_no_quarantine_left(started: list[Any], data: Path, scratch: Path) -> None:
+    """The turn's one objects folder, its record and its git wrapper were made, then removed."""
+    from gofer.utils import git_quarantine
+
+    assert len(started) == 1 and started[0] is not None
+    quarantine = started[0]
+    assert quarantine.record is not None and quarantine.wrapper is not None
+    assert not quarantine.folder.exists()
+    assert not quarantine.record.exists()
+    assert not quarantine.wrapper.exists()
+    assert list(scratch.glob("git-objects-*")) == []
+    records = data.resolve() / git_quarantine.RECORDS_FOLDER
+    assert list(records.rglob("git-objects-*")) == []
+    assert list(records.glob("*.json")) == []
+
+
 @pytest.mark.asyncio
-@pytest.mark.skipif(not _bubblewrap_starts(), reason="needs bubblewrap that can start here")
+@pytest.mark.skipif(sys.platform == "win32", reason="Claude Code has no sandbox on Windows")
+async def test_a_worktree_turn_whose_private_brain_the_sandbox_cant_hide_leaves_no_objects(
+    monkeypatch, tmp_path
+) -> None:
+    """A private brain that holds the turn's scratch folder can't be hidden, since the
+    turn must write there. The worktree turn's objects folder is already made by then;
+    the refusal removes it and its record, and Claude Code never starts."""
+    monkeypatch.setattr(claude_sandbox, "unavailable_reason", lambda: None)
+    _task_repository(tmp_path)
+    data = tmp_path / "data"
+    scratch = data / "rem-work" / "turn-scratch" / "run-hidden"
+    brain = scratch.parent
+    monkeypatch.setattr(chat, "_private_brains_in_turn", lambda **_options: [brain])
+    started = _started_quarantines(monkeypatch)
+    with pytest.raises(ChatProviderError) as raised:
+        await _fake_claude_turn(monkeypatch, tmp_path, _TASK_TURN, scratch=scratch)
+    assert str(raised.value) == (
+        f"The sandbox can't hide {brain.resolve()}: the turn must read or write in it"
+    )
+    assert isinstance(raised.value.__cause__, claude_sandbox.SandboxCantHide)
+    assert not (tmp_path / "report.json").exists()
+    _assert_no_quarantine_left(started, data, scratch)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="Claude Code has no sandbox on Windows")
+@pytest.mark.parametrize(
+    "step",
+    [
+        # Building Claude Code's settings, its turn's git variables, and its private
+        # MCP config just before Claude Code starts.
+        "_claude_sandbox_settings",
+        "_git_turn_environment",
+        "_private_mcp_config",
+    ],
+)
+async def test_a_worktree_turn_that_fails_before_claude_code_starts_leaves_no_objects(
+    monkeypatch, tmp_path, step
+) -> None:
+    """Any failure between the objects folder's start and the hand-off to the provider
+    removes the folder and its record, and the failure itself reaches the caller."""
+    monkeypatch.setattr(claude_sandbox, "unavailable_reason", lambda: None)
+    _task_repository(tmp_path)
+    data = tmp_path / "data"
+    scratch = data / "rem-work" / "turn-scratch" / "run-fails"
+    started = _started_quarantines(monkeypatch)
+
+    def fail(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError(f"{step} failed")
+
+    monkeypatch.setattr(chat, step, fail, raising=False)
+    with pytest.raises(RuntimeError, match=f"^{step} failed$"):
+        await _fake_claude_turn(monkeypatch, tmp_path, _TASK_TURN, scratch=scratch)
+    assert not (tmp_path / "report.json").exists()
+    _assert_no_quarantine_left(started, data, scratch)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not bubblewrap_starts(), reason="needs bubblewrap that can start here")
 async def test_a_sandboxed_worktree_turn_cant_overwrite_an_existing_object(
     monkeypatch, tmp_path
 ) -> None:
@@ -1876,7 +2213,7 @@ async def test_a_worktree_turn_and_step_cannot_change_the_worktrees_git_file(
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(not _bubblewrap_starts(), reason="needs bubblewrap that can start here")
+@pytest.mark.skipif(not bubblewrap_starts(), reason="needs bubblewrap that can start here")
 async def test_a_sandboxed_worktree_turn_cannot_rewrite_replace_or_remove_its_git_file(
     monkeypatch, tmp_path
 ) -> None:
@@ -2035,7 +2372,7 @@ def _claude_linux_sandbox(settings: dict[str, Any], workdir: Path) -> list[str]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(not _bubblewrap_starts(), reason="needs bubblewrap that can start here")
+@pytest.mark.skipif(not bubblewrap_starts(), reason="needs bubblewrap that can start here")
 async def test_a_sandboxed_reviewer_shell_lists_its_runs_evidence_but_not_another_runs(
     monkeypatch, tmp_path
 ) -> None:

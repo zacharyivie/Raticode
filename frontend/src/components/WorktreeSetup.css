@@ -31,3 +31,6 @@
 .wt-setup-button[data-variant=primary] { border-color: transparent; background: rgb(var(--color-brand-solid)); color: rgb(var(--color-on-brand)); font-weight: 600; }
 .wt-setup-button[data-variant=primary]:hover:not(:disabled) { background: rgb(var(--color-brand-hover)); }
 .wt-setup-button:focus-visible { outline: 2px solid rgb(var(--color-brand)); outline-offset: 2px; }
+.wt-setup-changes { display: grid; gap: 4px; min-width: 0; }
+.wt-setup-heading { margin: 0; font-size: 12px; font-weight: 600; color: rgb(var(--color-ink)); }
+.wt-setup-diff { max-height: 240px; border-radius: 4px; background: rgb(var(--color-ink) / .05); }

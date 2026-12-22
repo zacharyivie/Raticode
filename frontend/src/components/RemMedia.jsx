@@ -52,9 +52,13 @@ function useMediaPreview(path) {
 export function ReplyFiles({ files, onOpenLink }) {
   const [gone, setGone] = useState(() => new Set());
   const markGone = useCallback(path => setGone(current => current.has(path) ? current : new Set(current).add(path)), []);
-  const media = files.filter(file => replyMediaKind(file) && !gone.has(file.path));
-  const pages = files.filter(file => !replyMediaKind(file) && isHtmlFile(file));
-  const others = files.filter(file => !replyMediaKind(file) && !isHtmlFile(file));
+  // Rem can recreate a file at a path an earlier link found missing. Each reply checks its own preview.
+  const isGone = file => file.missing === true || gone.has(file.path);
+  const available = files.filter(file => !isGone(file));
+  const media = available.filter(replyMediaKind);
+  const pages = available.filter(file => !replyMediaKind(file) && isHtmlFile(file));
+  const others = available.filter(file => !replyMediaKind(file) && !isHtmlFile(file));
+  const missing = files.filter(isGone);
   return <>
     {media.length ? <div className="rem-media-list" aria-label="Pictures and videos" data-single={media.length === 1 || undefined}>
       {media.map(file => <ReplyMedia key={file.path} file={file} onOpenLink={onOpenLink} onGone={markGone} />)}
@@ -65,7 +69,7 @@ export function ReplyFiles({ files, onOpenLink }) {
     {others.length ? <div className="rem-files" aria-label="Attached files">
       {others.map(file => <FileButton key={file.path} file={file} onOpenLink={onOpenLink} />)}
     </div> : null}
-    {gone.size ? <div className="mt-2"><GoneAttachments files={files.filter(file => gone.has(file.path))} /></div> : null}
+    {missing.length ? <div className="mt-2"><GoneAttachments files={missing} /></div> : null}
   </>;
 }
 

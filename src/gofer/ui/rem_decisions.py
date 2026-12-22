@@ -45,8 +45,10 @@ change them through it.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 from datetime import UTC, datetime
@@ -532,20 +534,118 @@ def _commit_exists(project: Path, ref: str) -> bool:
     return result.returncode == 0
 
 
+# Shells whose ``-c`` script is the command a trace ran (Codex runs ``bash -lc '...'``).
+SHELLS = frozenset({"bash", "sh", "zsh", "dash", "fish"})
+
+
+def _words(text: str) -> list[str] | None:
+    """Shell words and operators of ``text``, or None when its quotes don't close."""
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        return list(lexer)
+    except ValueError:
+        return None
+
+
+def _commands(trace: dict[str, Any]) -> list[str]:
+    """The shell commands a trace may name: its command, its input and its detail."""
+    texts: list[str] = []
+    for key in ("command", "input", "detail"):
+        value = trace.get(key)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            # Claude Code's Bash input is {"command": ..., "description": ...}.
+            value = next(
+                (parsed[k] for k in ("command", "cmd", "script") if isinstance(parsed.get(k), str)),
+                "",
+            )
+        texts.append(value)
+    return texts
+
+
+# Shell words that open a function body, a subshell or a group: a command inside one
+# isn't the command ``_proves`` looks for, and a name defined there can stand in for it.
+_GROUPING = frozenset({"(", ")", "{", "}", "()"})
+
+
+def _proves(text: str, wanted: list[str], depth: int = 0) -> bool:
+    """Whether a successful exit of ``text`` proves that ``wanted`` ran and passed.
+
+    Only a ``&&`` chain says that every part passed, so ``wanted`` must be one of its
+    parts with nothing but ``cd <folder>`` parts before it, and no ``;`` after it: after
+    ``pytest; true`` the exit is ``true``'s. An earlier part that isn't ``cd`` could put a
+    stand-in on PATH or define a function of the same name. A pipe, ``||``, ``&``, a
+    subshell or a group anywhere means the exit code isn't the command's own. A
+    ``bash -lc '...'`` wrapper is opened up.
+    """
+    words = _words(text)
+    if not words:
+        return False
+    if (
+        depth < 2
+        and len(words) == 3
+        and os.path.basename(words[0]) in SHELLS
+        and words[1] in {"-c", "-lc"}
+    ):
+        return _proves(words[2], wanted, depth + 1)
+    parts: list[tuple[list[str], str]] = [([], "")]
+    for word in words:
+        if word in {"&&", ";"}:
+            parts.append(([], word))
+        elif word in _GROUPING or (word and set(word) <= set("();<>|&")):
+            return False
+        else:
+            parts[-1][0].append(word)
+    for index, (part, _) in enumerate(parts):
+        if part == wanted:
+            before = parts[:index]
+            after = parts[index + 1 :]
+            return all(len(p) == 2 and p[0] == "cd" for p, _ in before) and all(
+                joined == "&&" for _, joined in after
+            )
+    return False
+
+
+def _shell_trace(trace: dict[str, Any]) -> bool:
+    """False for a trace that names a tool other than a shell; a trace that names none
+    (a result whose start named it) is judged by its start."""
+    from gofer.subscriptions.tool_trace import SHELL_TOOLS
+
+    title = str(trace.get("title") or "").lower().replace(" ", "_")
+    return trace.get("category") == "shell" or not title or title in SHELL_TOOLS
+
+
 def _ran(command: str, traces: list[dict[str, Any]]) -> bool:
+    """Whether ``command`` itself ran in a shell and passed: a traced shell command with a
+    successful receipt whose exit proves it (``_proves``), not text inside another
+    command or the input of another tool."""
     from gofer.subscriptions.tool_trace import successful_receipt
 
-    wanted = " ".join(command.split())
-    starts = {
-        t.get("id"): " ".join(str(t.get("input") or t.get("detail") or "").split())
-        for t in traces
-        if t.get("phase") == "start"
-    }
+    wanted = _words(command)
+    if not wanted:
+        return False
+    starts: dict[Any, list[str]] = {}
+    other_tools: set[Any] = set()
     for trace in traces:
-        if not successful_receipt(trace):
+        if trace.get("phase") == "start":
+            if not _shell_trace(trace):
+                other_tools.add(trace.get("id"))
+                continue
+            starts.setdefault(trace.get("id"), []).extend(_commands(trace))
+    for trace in traces:
+        if not successful_receipt(trace) or not _shell_trace(trace):
             continue
-        text = " ".join(str(trace.get("input") or trace.get("detail") or "").split())
-        if wanted and (wanted in text or wanted in starts.get(trace.get("id"), "")):
+        if trace.get("id") and trace.get("id") in other_tools:
+            continue
+        texts = _commands(trace) + (starts.get(trace.get("id"), []) if trace.get("id") else [])
+        if any(_proves(text, wanted) for text in texts):
             return True
     return False
 
@@ -556,9 +656,9 @@ def check_evidence(
     """Keep only evidence Raticode could check; returns the request and what was dropped.
 
     A file must exist in the project, a quote's excerpt must appear in its file, a command
-    must have a successful receipt from this run, a commit must exist in the project's git
-    and a doc must be an https link or an existing file in the project. Raises ValueError
-    when a recommendation is left with no evidence.
+    must have run as itself in this run with a successful receipt (``_ran``), a commit
+    must exist in the project's git and a doc must be an https link or an existing file in
+    the project. Raises ValueError when a recommendation is left with no evidence.
     """
     if request.recommendation is None:
         return request, []
@@ -628,6 +728,34 @@ def stale_reason(item: dict[str, Any]) -> str:
     return ""
 
 
+def _new_entry(book: dict[str, Any], stamp: str, **fields: Any) -> dict[str, Any]:
+    """A new D-n entry: the keys every one has, with their usual values, updated by ``fields``.
+
+    The caller adds one to ``book["next_number"]`` once it keeps the entry.
+    """
+    return {
+        "id": f"D-{book['next_number']}",
+        "question": "",
+        "answer": "",
+        "recommended": "",
+        "why": "",
+        "evidence": [],
+        "alternatives": [],
+        "reversible": True,
+        "tried": "",
+        "status": "pending",
+        "decided_by": None,
+        "decided_at": None,
+        "source": {},
+        "asked_by": [],
+        "evidence_hashes": {},
+        "failures": 0,
+        "created_at": stamp,
+        "updated_at": stamp,
+        **fields,
+    }
+
+
 def _new_item(
     book: dict[str, Any],
     request: DecisionRequest,
@@ -639,38 +767,36 @@ def _new_item(
     plan: str | None = None,
 ) -> dict[str, Any]:
     stamp = now()
-    evidence = (
-        [e.model_dump() for e in request.recommendation.evidence] if request.recommendation else []
-    )
-    item: dict[str, Any] = {
-        "id": f"D-{book['next_number']}",
-        "project": project,
-        "topic": request.topic,
-        "question": _clean(request.question, 500),
-        "answer": request.recommendation.answer.strip() if request.recommendation else "",
-        "recommended": request.recommendation.answer.strip() if request.recommendation else "",
-        "why": _clean(request.recommendation.why, 300) if request.recommendation else "",
-        "evidence": evidence,
-        "alternatives": [a.model_dump() for a in request.alternatives],
-        "remember_as": "memory" if project is None else request.remember_as,
+    recommendation = request.recommendation
+    evidence = [e.model_dump() for e in recommendation.evidence] if recommendation else []
+    answer = recommendation.answer.strip() if recommendation else ""
+    item = _new_entry(
+        book,
+        stamp,
+        project=project,
+        topic=request.topic,
+        question=_clean(request.question, 500),
+        answer=answer,
+        recommended=answer,
+        why=_clean(recommendation.why, 300) if recommendation else "",
+        evidence=evidence,
+        alternatives=[a.model_dump() for a in request.alternatives],
+        remember_as="memory" if project is None else request.remember_as,
         **(
             {"record": request.record.model_dump() if request.record else {}}
             if project is not None and request.remember_as == "record"
             else {}
         ),
-        "reversible": request.reversible,
-        "tried": _clean(request.tried, 1000),
-        "status": status,
-        "decided_by": actor if status in IN_FORCE else None,
-        "decided_at": stamp if status in IN_FORCE else None,
-        "source": {k: v for k, v in source.items() if v},
-        "asked_by": [source["run_id"]] if source.get("run_id") else [],
-        "evidence_hashes": _evidence_hashes(evidence, project),
-        "failures": 0,
-        "created_at": stamp,
-        "updated_at": stamp,
+        reversible=request.reversible,
+        tried=_clean(request.tried, 1000),
+        status=status,
+        decided_by=actor if status in IN_FORCE else None,
+        decided_at=stamp if status in IN_FORCE else None,
+        source={k: v for k, v in source.items() if v},
+        asked_by=[source["run_id"]] if source.get("run_id") else [],
+        evidence_hashes=_evidence_hashes(evidence, project),
         **({"plan": plan} if plan else {}),
-    }
+    )
     book["next_number"] += 1
     _history(item, actor, "requested" if status == "pending" else status)
     book["items"].append(item)
@@ -817,33 +943,24 @@ def file_conflict(
         return "waiting", waiting
     stamp = now()
     records = [i for i in named if i.get("remember_as") == "record"]
-    item: dict[str, Any] = {
-        "id": f"D-{book['next_number']}",
-        "project": key,
-        "topic": topic,
-        "question": _clean(conflict.fix.question, 500)
+    item = _new_entry(
+        book,
+        stamp,
+        project=key,
+        topic=topic,
+        question=_clean(conflict.fix.question, 500)
         or "These decisions conflict: " + ", ".join(ids) + ". Replace them with one?",
-        "answer": conflict.fix.answer.strip(),
-        "recommended": conflict.fix.answer.strip(),
-        "why": _clean(conflict.fix.why or conflict.why, 300),
-        "evidence": [],
-        "alternatives": [],
-        "remember_as": "record" if records else named[0].get("remember_as", "fact"),
+        answer=conflict.fix.answer.strip(),
+        recommended=conflict.fix.answer.strip(),
+        why=_clean(conflict.fix.why or conflict.why, 300),
+        remember_as="record" if records else named[0].get("remember_as", "fact"),
         **({"record": dict(records[0].get("record") or {})} if records else {}),
-        "reversible": False,
-        "tried": "",
-        "conflict": _clean(conflict.why, 600),
-        "supersedes_all": ids,
-        "status": "pending",
-        "decided_by": None,
-        "decided_at": None,
-        "source": {k: v for k, v in source.items() if v},
-        "asked_by": [source["run_id"]] if source.get("run_id") else [],
-        "evidence_hashes": {},
-        "failures": 0,
-        "created_at": stamp,
-        "updated_at": stamp,
-    }
+        reversible=False,
+        conflict=_clean(conflict.why, 600),
+        supersedes_all=ids,
+        source={k: v for k, v in source.items() if v},
+        asked_by=[source["run_id"]] if source.get("run_id") else [],
+    )
     book["next_number"] += 1
     _history(item, "rem", "conflict found", ", ".join(ids))
     book["items"].append(item)
@@ -1184,30 +1301,21 @@ def change(
         )
         current = in_force(book, project, topic)
         stamp = now()
-        item: dict[str, Any] = {
-            "id": f"D-{book['next_number']}",
-            "project": project,
-            "topic": topic,
-            "question": question or answer[:500],
-            "answer": answer,
-            "recommended": "",
-            "why": _clean(payload.get("why"), 300),
-            "evidence": [],
-            "alternatives": [],
-            "remember_as": "record" if record else "fact" if project else "memory",
+        item = _new_entry(
+            book,
+            stamp,
+            project=project,
+            topic=topic,
+            question=question or answer[:500],
+            answer=answer,
+            why=_clean(payload.get("why"), 300),
+            remember_as="record" if record else "fact" if project else "memory",
             **({"record": _record_payload(payload, {})} if record else {}),
-            "reversible": True,
-            "tried": "",
-            "status": "confirmed",
-            "decided_by": "user",
-            "decided_at": stamp,
-            "source": {"via": how},
-            "asked_by": [],
-            "evidence_hashes": {},
-            "failures": 0,
-            "created_at": stamp,
-            "updated_at": stamp,
-        }
+            status="confirmed",
+            decided_by="user",
+            decided_at=stamp,
+            source={"via": how},
+        )
         book["next_number"] += 1
         _history(item, "user", "added", how)
         if current is not None:
@@ -1224,27 +1332,18 @@ def change(
         answer = str(payload.get("answer") or "").strip()[:1000]
         if not answer:
             raise DecisionRefused("invalid", "Write the new decision first.")
-        new: dict[str, Any] = {
+        new = _new_entry(
+            book,
+            stamp,
             **{k: v for k, v in item.items() if k in {"project", "topic", "remember_as"}},
-            "id": f"D-{book['next_number']}",
-            "question": _clean(payload.get("question"), 500) or item["question"],
-            "answer": answer,
-            "recommended": "",
-            "why": _clean(payload.get("why"), 300),
-            "evidence": [],
-            "alternatives": [],
-            "reversible": True,
-            "tried": "",
-            "status": "confirmed",
-            "decided_by": "user",
-            "decided_at": stamp,
-            "source": {"via": how},
-            "asked_by": [],
-            "evidence_hashes": {},
-            "failures": 0,
-            "created_at": stamp,
-            "updated_at": stamp,
-        }
+            question=_clean(payload.get("question"), 500) or item["question"],
+            answer=answer,
+            why=_clean(payload.get("why"), 300),
+            status="confirmed",
+            decided_by="user",
+            decided_at=stamp,
+            source={"via": how},
+        )
         if item.get("remember_as") == "record":
             new["record"] = _record_payload(payload, item.get("record") or {})
         book["next_number"] += 1
@@ -1429,38 +1528,26 @@ def _ask_again(
     )
     status: Status = "queued" if shown >= MAX_PENDING_PER_PROJECT else "pending"
     stamp = now()
-    item: dict[str, Any] = {
-        "id": f"D-{book['next_number']}",
-        "project": project,
-        "topic": current["topic"],
-        "question": current["question"],
-        "answer": "",
-        "recommended": "",
-        "why": "",
-        "evidence": [],
-        "alternatives": [],
-        "remember_as": current.get("remember_as", "fact"),
+    item = _new_entry(
+        book,
+        stamp,
+        project=project,
+        topic=current["topic"],
+        question=current["question"],
+        remember_as=current.get("remember_as", "fact"),
         **(
             {"record": dict(current.get("record") or {})}
             if current.get("remember_as") == "record"
             else {}
         ),
-        "reversible": current.get("reversible", True),
-        "tried": "",
-        "status": status,
-        "decided_by": None,
-        "decided_at": None,
-        "source": {"via": how},
-        "asked_by": [],
-        "evidence_hashes": {},
-        "failures": 0,
-        "created_at": stamp,
-        "updated_at": stamp,
-        "supersedes": current["id"],
-        "reopened": ASKED_AGAIN,
-        "asked_again": True,
-        "current_answer": str(current.get("answer") or "")[:1000],
-    }
+        reversible=current.get("reversible", True),
+        status=status,
+        source={"via": how},
+        supersedes=current["id"],
+        reopened=ASKED_AGAIN,
+        asked_again=True,
+        current_answer=str(current.get("answer") or "")[:1000],
+    )
     recommendation = offer.recommendation if offer is not None else None
     if offer is not None and recommendation is not None and offer.topic == current["topic"]:
         evidence = [e.model_dump() for e in recommendation.evidence]

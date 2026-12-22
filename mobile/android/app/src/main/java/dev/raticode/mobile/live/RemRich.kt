@@ -185,8 +185,9 @@ object RemRich {
         if (edit == null || !edit.replacing || home == null) return null
         if (edit.id == editableCancelledRequest(home.messages, home)) return EditNotice(EDITING_CANCELLED, true)
         if (!edit.unread || !home.editUnread) return null
-        val unread = home.messages.any { it.id == edit.id && waiting(it) }
-        return if (unread) EditNotice(EDITING_UNREAD, true) else EditNotice(ALREADY_READ, false)
+        val original = home.messages.find { it.id == edit.id }
+            ?: return EditNotice("This message was already edited or taken back. Stop editing to send a new message.", false)
+        return if (waiting(original)) EditNotice(EDITING_UNREAD, true) else EditNotice(ALREADY_READ, false)
     }
 
     /**

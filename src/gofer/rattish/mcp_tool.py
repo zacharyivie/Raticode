@@ -60,7 +60,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from gofer.core import credential_mask
+from gofer.core import agent_credentials, credential_mask
 from gofer.core.command_slots import scoped_launch
 from gofer.rattish import agent_sandbox, mcp_cache
 from gofer.utils.size_text import size_text
@@ -81,6 +81,8 @@ APPROVAL_ROLE = "mcp_server"
 # Inside the Linux sandbox the proxy is reached on this loopback port.
 SANDBOX_PROXY_PORT = 3128
 _SANDBOX_PROXY_DIR = "/tmp/.raticode-proxy"
+# The folder the sandbox empties for the server's temporary files.
+SANDBOX_TMP = "/tmp"
 _SANDBOX_PROXY_SOCKET = "proxy.sock"
 
 
@@ -452,7 +454,7 @@ RESOLVER_FOLDERS = ("/run/systemd/resolve", "/run/avahi-daemon", "/run/nscd")
 def _hidden_paths(data_dir: Path) -> list[Path]:
     from gofer.ui import claude_sandbox
 
-    paths = [Path(os.path.expanduser(item)) for item in claude_sandbox.SECRET_PATHS]
+    paths = [Path(os.path.expanduser(item)) for item in agent_credentials.secret_paths()]
     paths.extend(Path(item) for item in claude_sandbox.secrets_folders())
     paths.append(data_dir)
     found: list[Path] = []
@@ -472,17 +474,26 @@ def bwrap_command(
     cache: Path | None = None,
     cache_overlay: bool = False,
     read_only: list[Path] | None = None,
+    devices: list[Path] | None = None,
+    overlays: list[tuple[Path, Path, Path]] | None = None,
 ) -> list[str]:
     """The bubblewrap command line that runs ``command`` in the server's sandbox.
 
     ``cache`` is bound writable, or with ``cache_overlay`` mounted as an overlay whose
     writes go to a tmpfs that disappears when the server exits. ``read_only`` folders in
-    the hidden data folder are shown again for reading only.
+    the hidden data folder are shown again for reading only. ``devices`` are device nodes
+    bound into the otherwise empty private ``/dev`` (the emulator lane's ``/dev/kvm``).
+    Each of ``overlays`` is ``(folder, upper, work)``: ``folder`` is shown with its writes
+    going to ``upper`` (and overlayfs's ``work`` folder) instead, both on disk, and hidden
+    files inside it stay hidden.
     """
     argv = ["bwrap", "--die-with-parent", "--unshare-pid", "--unshare-ipc"]
     if settings.network != agent_sandbox.ANY_HOST:
         argv.append("--unshare-net")
-    argv += ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+    argv += ["--ro-bind", "/", "/", "--dev", "/dev"]
+    for device in devices or []:
+        argv += ["--dev-bind", str(device), str(device)]
+    argv += ["--proc", "/proc", "--tmpfs", SANDBOX_TMP]
     # A read-only mount still lets a program connect to the sockets in it: the session
     # and system buses, the agents and the display (the same list write-limited turns
     # cover); the resolver's socket answers name lookups, which carry data out of a
@@ -490,10 +501,29 @@ def bwrap_command(
     runtime = credential_mask.session_socket_folders()
     if settings.network != agent_sandbox.ANY_HOST:
         runtime.extend(Path(item) for item in RESOLVER_FOLDERS)
+    hidden = _hidden_paths(data_dir.resolve())
+    writable = [scratch.resolve()]
+    if cache is not None and not cache_overlay:
+        writable.append(cache.resolve())
+    if settings.working_dir is not None:
+        writable.insert(0, settings.working_dir.resolve())
+    # Each hidden file's folder is covered, so a file renamed into its place while the
+    # server runs stays hidden too (``credential_mask.folder_cover``). A file in a folder
+    # mounted later (the server's writable folders, an overlay, a folder shown again)
+    # keeps an empty file of its own.
+    later = [*(Path(item) for item in runtime), Path(SANDBOX_TMP)]
+    later += [folder for folder, _upper, _work in overlays or []]
+    later += [*(read_only or []), *([cache] if cache is not None and cache_overlay else [])]
+    cover = credential_mask.folder_cover(
+        [path for path in hidden if not path.is_dir()],
+        hidden=[path for path in hidden if path.is_dir()],
+        writable=writable,
+        emptied=later,
+    )
+    argv += cover.arguments
     for path in runtime:
         if path.is_dir():
             argv += ["--tmpfs", str(path)]
-    hidden = _hidden_paths(data_dir.resolve())
 
     def hide(paths: list[Path]) -> None:
         nonlocal argv
@@ -503,12 +533,7 @@ def bwrap_command(
             else:
                 argv += ["--ro-bind", "/dev/null", str(path)]
 
-    hide(hidden)
-    writable = [scratch.resolve()]
-    if cache is not None and not cache_overlay:
-        writable.append(cache.resolve())
-    if settings.working_dir is not None:
-        writable.insert(0, settings.working_dir.resolve())
+    hide([path for path in hidden if path not in cover.files])
     for path in writable:
         argv += ["--bind", str(path), str(path)]
     # A writable folder that holds a hidden one (a working folder of the home folder, say)
@@ -528,11 +553,17 @@ def bwrap_command(
     if cache is not None and cache_overlay:
         lower = str(cache.resolve())
         argv += ["--overlay-src", lower, "--tmp-overlay", lower]
+    for folder, upper, work in overlays or []:
+        shown = str(folder.resolve())
+        argv += ["--overlay-src", shown, "--overlay", str(upper), str(work), shown]
+        # The overlay shows the folder's real files again, hidden ones included.
+        hide([h for h in hidden if h != folder.resolve() and h.is_relative_to(folder.resolve())])
     for path in read_only or []:
         shown = str(path.resolve())
         argv += ["--ro-bind", shown, shown]
     if proxy_dir is not None:
         argv += ["--bind", str(proxy_dir), _SANDBOX_PROXY_DIR]
+    argv += cover.read_only_again()
     if settings.working_dir is not None:
         argv += ["--chdir", str(settings.working_dir.resolve())]
     argv.append("--")

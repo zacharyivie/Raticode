@@ -68,7 +68,7 @@ class AskRemTest {
 
     @Test fun secretLookingFilesGetNoWordsAndNoPath() {
         // Each alternative of the desktop's rule, in the desktop's own words where it has them.
-        for (path in listOf(".env", "config/.env.local", "auth.json", "id_rsa", "ssh/id_ed25519.pub", "server.key", "cert.PEM", "x.jks", "app.keystore",
+        for (path in listOf(".env", "config/.env.local", "auth.json", "id_rsa", "server.key", ".env.production.local", "cert.PEM", "x.jks", "app.keystore",
                 "db_password.txt", "API_KEY.txt", "api-key", "oauth_client.json", "my-token", "credentials.yml", "app-secrets.yaml", ".netrc", "_netrc",
                 ".npmrc", ".pypirc", ".pgpass", ".dockercfg", "kubeconfig", "infra/prod.tfstate", "infra/prod.tfstate.backup", ".git/config", ".docker/config.json", ".kube/config")) {
             assertTrue(path, AskRem.refused(path))
@@ -79,7 +79,10 @@ class AskRemTest {
     }
 
     @Test fun ordinaryFilesAreNotRefused() {
-        for (path in listOf("README.md", "src/main/App.kt", "config/app.yaml", "keyboard.kt", "environment.ts", "config", "git/config", "docs/identity.md"))
+        for (path in listOf("README.md", "src/main/App.kt", "config/app.yaml", "keyboard.kt", "environment.ts", "config", "git/config", "docs/identity.md",
+                // Templates and public keys, as on the desktop: no real values, nothing secret.
+                ".env.example", "config/.env.sample", ".env.local.example", ".env.template", ".env.tpl", "example.env", ".gitignore",
+                "ssh/id_ed25519.pub"))
             assertFalse(path, AskRem.refused(path))
     }
 

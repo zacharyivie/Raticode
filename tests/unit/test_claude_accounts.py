@@ -8,6 +8,7 @@ import os
 import stat
 import sys
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -80,13 +81,6 @@ def fake_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(provider_usage, "resolve_provider_executable", lambda _p: str(script))
     accounts._status_cache.clear()
     return script
-
-
-@pytest.fixture
-def data_dir(tmp_path: Path) -> Path:
-    path = tmp_path / "data"
-    path.mkdir()
-    return path
 
 
 def _sign_in_directly(data_dir: Path, name: str, email: str) -> Path:
@@ -171,6 +165,113 @@ def test_status_reads_only_claude_codes_own_status_output() -> None:
     )
     assert expired["state"] == accounts.NEEDS_SIGN_IN
     assert "expired" in expired["reason"]
+
+
+def test_a_sign_in_under_three_days_from_its_end_reads_as_ending_soon() -> None:
+    now = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
+
+    def status(days: float) -> dict[str, Any]:
+        ends = (now + timedelta(days=days)).isoformat().replace("+00:00", "Z")
+        return accounts.parse_status(
+            {"loggedIn": True, "email": "a@example.com", "loginExpiresAt": ends}, now=now
+        )
+
+    soon = status(2)
+    assert soon["state"] == accounts.SIGNED_IN
+    assert soon["login_expires_at"] == "2026-12-13T12:00:00Z"
+    assert soon["sign_in_ends_soon"] is True
+    assert status(20)["sign_in_ends_soon"] is False
+    # An ended sign-in needs a sign-in now; it isn't "ending".
+    assert status(-1)["sign_in_ends_soon"] is False
+    assert (
+        accounts.parse_status({"loggedIn": True, "email": "a@example.com"})["sign_in_ends_soon"]
+        is False
+    )
+
+
+def test_a_sign_in_end_with_no_zone_reads_as_utc() -> None:
+    now = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
+
+    def status(ends: str) -> dict[str, Any]:
+        return accounts.parse_status(
+            {"loggedIn": True, "email": "a@example.com", "loginExpiresAt": ends}, now=now
+        )
+
+    # Comparing a zone-less end with the aware clock raised TypeError before.
+    ended = status("2026-12-11T11:00:00")
+    assert ended["state"] == accounts.NEEDS_SIGN_IN
+    assert "expired" in ended["reason"]
+    soon = status("2026-12-12T12:00:00")
+    assert soon["state"] == accounts.SIGNED_IN
+    assert soon["sign_in_ends_soon"] is True
+    # Unreadable text is ignored, as before.
+    unreadable = status("not a date")
+    assert unreadable["state"] == accounts.SIGNED_IN
+    assert unreadable["sign_in_ends_soon"] is False
+
+
+def test_an_accounts_refresh_shows_and_notes_a_sign_in_that_ends_soon(
+    data_dir: Path, fake_claude: Path
+) -> None:
+    from gofer.core import provider_accounts
+
+    for name in ("work", "home"):
+        accounts.create_account(name, data_dir=data_dir)
+    soon = (datetime.now(UTC) + timedelta(days=2)).isoformat()
+    folder = _sign_in_directly(data_dir, "work", "work@example.com")
+    (folder / "fake-login.json").write_text(json.dumps({"email": "w@example.com", "expires": soon}))
+    _sign_in_directly(data_dir, "home", "home@example.com")
+
+    overview = accounts.accounts_overview(data_dir, refresh=True)
+    views = {view["name"]: view for view in overview["accounts"]}
+
+    assert views["work"]["sign_in_ends_soon"] is True
+    assert views["work"]["login_expires_at"] == soon
+    assert views["home"]["sign_in_ends_soon"] is False
+    assert provider_accounts.take_sign_in_ends() == {("claude_code", "work"): soon}
+    assert provider_accounts.take_sign_in_ends() == {}
+
+
+def test_the_default_sign_in_status_finds_an_npm_cli_outside_path(
+    data_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An nvm install: ``claude`` is ``#!/usr/bin/env node`` with node only beside it."""
+    from gofer.core import provider_accounts
+    from gofer.ui import rem_sign_ins
+
+    soon = (datetime.now(UTC) + timedelta(days=2)).isoformat()
+    signed_in = json.dumps({"loggedIn": True, "email": "a@example.com", "loginExpiresAt": soon})
+    folder = tmp_path / "nvm-bin"
+    folder.mkdir()
+    # The stand-in for node answers as signed in only when Raticode's credential
+    # variables didn't reach it, and only from the home folder: a CLI run from the
+    # backend's working folder would read that project's own settings.
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    interpreter = folder / "fake-node"
+    interpreter.write_text(
+        "#!/bin/sh\n"
+        'if [ -n "$GOFER_UI_API_TOKEN" ]; then echo \'{"loggedIn": false}\'; exit 0; fi\n'
+        f'if [ "$(pwd -P)" != "{home.resolve()}" ]; then\n'
+        "echo '{\"loggedIn\": false}'; exit 0; fi\n"
+        f"echo '{signed_in}'\n"
+    )
+    cli = folder / "claude"
+    cli.write_text("#!/usr/bin/env fake-node\n")
+    for script in (interpreter, cli):
+        script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("GOFER_UI_API_TOKEN", "secret")
+    monkeypatch.setattr(accounts, "_claude_executable", lambda: str(cli))
+
+    status = provider_accounts.default_status(accounts.ADAPTER)
+
+    assert status["state"] == provider_accounts.SIGNED_IN
+    assert status["login_expires_at"] == soon
+    assert provider_accounts.take_sign_in_ends() == {("claude_code", ""): soon}
+    # Rem's sign-in check for the default sign-in reads it the same way.
+    assert rem_sign_ins.signed_in_now("claude_code", "", data_dir) is True
 
 
 def test_two_folders_signed_in_to_the_same_account_get_a_warning(

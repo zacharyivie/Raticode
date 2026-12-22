@@ -33,16 +33,20 @@ import tempfile
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from gofer.core.provider_groups import ACCOUNT_ADAPTER_ORDER
+from gofer.utils.instants import stored_instant
 from gofer.utils.paths import get_data_dir
 from gofer.utils.process import (
     CREDENTIAL_ENV_VARS,
     UNSET_ENV,
+    build_subprocess_env,
+    env_with_executable_on_path,
     stop_process_tree,
     without_unset_env,
 )
@@ -67,6 +71,9 @@ SIGN_IN_SCRATCH = ".sign-in"
 NEEDS_SIGN_IN = "needs_sign_in"
 SIGNED_IN = "signed_in"
 UNAVAILABLE = "unavailable"
+# A sign-in that ends sooner than this shows its end date and gets one Rem notice, so
+# the user can renew it before overnight self-work fails on it.
+SIGN_IN_ENDING_SOON = timedelta(days=3)
 # Rem's per-provider setting: "" for the default sign-in, AUTO to choose by usage,
 # or one account's name.
 AUTO = "auto"
@@ -696,15 +703,75 @@ def remove_account(
 
 # --- status ---------------------------------------------------------------------------
 
+
+@dataclass
+class _AccountStatus:
+    # Only this account's CLI calls wait for one another. A refresh always runs
+    # its own check, even when an earlier read just filled the cache.
+    check_lock: threading.Lock = field(default_factory=threading.Lock)
+    cached: tuple[float, dict[str, Any]] | None = None
+    pending: dict[int, Future[dict[str, Any]]] = field(default_factory=dict)
+    quick: tuple[threading.Event, dict[str, Any]] | None = None
+
+    def recent(self) -> dict[str, Any] | None:
+        with _status_lock:
+            cached = self.cached
+        if cached and time.monotonic() - cached[0] < STATUS_TTL_SECONDS:
+            return dict(cached[1])
+        return None
+
+
 _status_lock = threading.Lock()
-_status_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_status_cache: dict[str, dict[Path, _AccountStatus]] = {}
+# All account lists share the limit, including simultaneous desktop and phone reads.
+_overview_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="account-list")
+
+
+def sign_in_ends_soon(expires_at: Any, *, now: datetime | None = None) -> bool:
+    """Whether a sign-in end date (ISO 8601) is still ahead but under SIGN_IN_ENDING_SOON."""
+    ends = stored_instant(expires_at) if isinstance(expires_at, str) else None
+    if ends is None:
+        return False
+    left = ends - (now or datetime.now(UTC))
+    return timedelta(0) < left < SIGN_IN_ENDING_SOON
+
+
+# Sign-ins a status check found ending soon, by (provider, account name or "" for the
+# default sign-in), with their end dates. RemHome takes them to post its notices.
+_sign_in_ends: dict[tuple[str, str], str] = {}
+_sign_in_ends_lock = threading.Lock()
+
+
+def note_sign_in_end(provider: str, account: str, expires_at: Any) -> None:
+    """Keep a sign-in that ends soon for Rem's notice; any other end date is ignored."""
+    if sign_in_ends_soon(expires_at):
+        with _sign_in_ends_lock:
+            _sign_in_ends[(provider, account)] = str(expires_at)
+
+
+def take_sign_in_ends() -> dict[tuple[str, str], str]:
+    """The sign-ins noted as ending soon since the last call, then forgets them."""
+    with _sign_in_ends_lock:
+        found = dict(_sign_in_ends)
+        _sign_in_ends.clear()
+    return found
 
 
 def _status_key(profile: ProviderProfile) -> str:
     return f"{profile.subscription}:{profile.account_id}"
 
 
+def _status_entry(profile: ProviderProfile, data_dir: Path | None) -> _AccountStatus:
+    folder = data_dir or get_data_dir()
+    with _status_lock:
+        entries = _status_cache.setdefault(_status_key(profile), {})
+        if folder not in entries:
+            entries[folder] = _AccountStatus()
+        return entries[folder]
+
+
 def forget_status(profile: ProviderProfile) -> None:
+    # Detach pending checks too so their results can't repopulate the cache.
     with _status_lock:
         _status_cache.pop(_status_key(profile), None)
 
@@ -726,11 +793,25 @@ def check_status(
 ) -> dict[str, Any]:
     """The account's sign-in state from its CLI's own status command."""
     adapter = require_adapter(profile.subscription)
-    key = _status_key(profile)
-    with _status_lock:
-        cached = _status_cache.get(key)
-    if cached and not refresh and time.monotonic() - cached[0] < STATUS_TTL_SECONDS:
-        return dict(cached[1])
+    entry = _status_entry(profile, data_dir)
+    if not refresh and (recent := entry.recent()) is not None:
+        return recent
+    with entry.check_lock:
+        # A list, quick check or direct read may have filled it while we waited.
+        if not refresh and (recent := entry.recent()) is not None:
+            return recent
+        status = _read_status(adapter, profile, data_dir, run)
+        with _status_lock:
+            entry.cached = (time.monotonic(), dict(status))
+        return status
+
+
+def _read_status(
+    adapter: AccountAdapter,
+    profile: ProviderProfile,
+    data_dir: Path | None,
+    run: Callable[..., Any],
+) -> dict[str, Any]:
     executable = status_executable(adapter, run)
     if executable is None:
         status: dict[str, Any] = {"state": UNAVAILABLE, "reason": adapter.missing_cli()}
@@ -762,8 +843,44 @@ def check_status(
                 "reason": f"{adapter.label} gave no sign-in status.",
             }
     status["checked_at"] = datetime.now(UTC).isoformat()
-    with _status_lock:
-        _status_cache[key] = (time.monotonic(), dict(status))
+    if status.get("state") == SIGNED_IN:
+        note_sign_in_end(profile.subscription, profile.name, status.get("login_expires_at"))
+    return status
+
+
+def default_status(
+    adapter: AccountAdapter, run: Callable[..., Any] = subprocess.run
+) -> dict[str, Any]:
+    """The default sign-in's state from the CLI's status command, or {} when it can't tell.
+
+    A CLI whose status needs its own folder (status_reader) isn't asked. The CLI's own
+    folder goes on PATH, so an npm CLI found outside PATH still finds the ``node`` beside
+    it, and the environment drops Raticode's credentials as every child's does. It runs in
+    the user's home folder, never the backend's working folder (the Raticode checkout in
+    development), so the CLI reads no project's own settings while it answers. A working
+    sign-in's end date is noted for Rem's ending-soon notice.
+    """
+    if adapter.status_reader is not None:
+        return {}
+    executable = status_executable(adapter, run)
+    if executable is None:
+        return {}
+    try:
+        completed = run(
+            [executable, *adapter.status_args],
+            env=env_with_executable_on_path(executable, build_subprocess_env()),
+            cwd=str(Path.home()),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=STATUS_TIMEOUT_SECONDS,
+            check=False,
+        )
+        status = adapter.read_status(str(completed.stdout or ""))
+    except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError):
+        return {}
+    if status.get("state") == SIGNED_IN:
+        note_sign_in_end(adapter.provider, "", status.get("login_expires_at"))
     return status
 
 
@@ -777,18 +894,13 @@ def account_status(
     return check_status(profile, data_dir=data_dir, refresh=refresh)
 
 
-def recent_status(profile: ProviderProfile) -> dict[str, Any] | None:
+def recent_status(profile: ProviderProfile, data_dir: Path | None = None) -> dict[str, Any] | None:
     """The account's last sign-in check when it is under STATUS_TTL_SECONDS old, else None."""
-    with _status_lock:
-        cached = _status_cache.get(_status_key(profile))
-    if cached and time.monotonic() - cached[0] < STATUS_TTL_SECONDS:
-        return dict(cached[1])
-    return None
+    return _status_entry(profile, data_dir).recent()
 
 
 # How long quick_status waits for a status check before calling the state unknown.
 QUICK_STATUS_TIMEOUT_SECONDS = 5.0
-_quick_checks: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
 
 
 def quick_status(
@@ -804,15 +916,15 @@ def quick_status(
     background, so its answer is the recent check the next call reuses, and a second
     call meanwhile waits on the same check instead of starting another.
     """
-    recent = recent_status(profile)
+    recent = recent_status(profile, data_dir)
     if recent is not None:
         return recent
-    key = _status_key(profile)
+    entry = _status_entry(profile, data_dir)
     with _status_lock:
-        running = _quick_checks.get(key)
+        running = entry.quick
         if running is None:
             running = (threading.Event(), {})
-            _quick_checks[key] = running
+            entry.quick = running
             start = True
         else:
             start = False
@@ -826,7 +938,7 @@ def quick_status(
                 pass
             finally:
                 with _status_lock:
-                    _quick_checks.pop(key, None)
+                    entry.quick = None
                 done.set()
 
         threading.Thread(target=check, name="account-status", daemon=True).start()
@@ -858,6 +970,8 @@ def account_view(
         "model": profile.model,
         **{key: value for key, value in status.items() if key != "identity"},
         "needs_sign_in": status.get("state") == NEEDS_SIGN_IN,
+        "sign_in_ends_soon": status.get("state") == SIGNED_IN
+        and sign_in_ends_soon(status.get("login_expires_at")),
         "phone_sign_in": adapter.phone_sign_in and bool(adapter.device_sign_in_args),
         "sign_in": sign_ins.state(profile.name, data_dir=data_dir, check=account_status),
         "last_reading": last_reading(profile, data_dir),
@@ -891,6 +1005,37 @@ def last_reading(profile: ProviderProfile, data_dir: Path | None = None) -> dict
     }
 
 
+def _overview_check(
+    profile: ProviderProfile,
+    data_dir: Path | None,
+    check: Callable[..., dict[str, Any]] | None,
+    refresh: bool,
+) -> dict[str, Any] | Future[dict[str, Any]]:
+    """Share pending reads of this account only when they use the same checker."""
+    entry = _status_entry(profile, data_dir)
+    if check is None:
+        # Cached accounts needn't queue behind slow checks for other accounts.
+        if not refresh and (recent := entry.recent()) is not None:
+            return recent
+        check = account_status
+    key = id(check)
+    with _status_lock:
+        pending = entry.pending.get(key)
+        if not refresh and pending is not None and not pending.done():
+            return pending
+        result = _overview_pool.submit(check, profile, data_dir=data_dir, refresh=refresh)
+        entry.pending[key] = result
+
+    def finished(done: Future[dict[str, Any]]) -> None:
+        with _status_lock:
+            # A refresh may have replaced this check before it finished.
+            if entry.pending.get(key) is done:
+                del entry.pending[key]
+
+    result.add_done_callback(finished)
+    return result
+
+
 def accounts_overview(
     data_dir: Path | None = None,
     *,
@@ -906,12 +1051,25 @@ def accounts_overview(
     """
     if provider is not None:
         require_adapter(provider)
-    check = check or account_status
     accounts = list_accounts(data_dir, provider)
-    statuses = {
-        name: check(profile, data_dir=data_dir, refresh=refresh)
+    checks = {
+        name: _overview_check(profile, data_dir, check, refresh)
         for name, profile in accounts.items()
     }
+    statuses = {
+        name: value.result() if isinstance(value, Future) else value
+        for name, value in checks.items()
+    }
+    return _accounts_view(accounts, statuses, data_dir, setup=setup)
+
+
+def _accounts_view(
+    accounts: dict[str, ProviderProfile],
+    statuses: dict[str, dict[str, Any]],
+    data_dir: Path | None,
+    *,
+    setup: bool = True,
+) -> dict[str, Any]:
     views = [
         account_view(profile, statuses[name], data_dir, setup=setup)
         for name, profile in accounts.items()
@@ -1469,7 +1627,12 @@ def account_action(
         copied = recopy_setup(name, data_dir=data_dir, setup_source=setup_from)
     else:
         remove_account(name, data_dir=data_dir)
-    overview = accounts_overview(data_dir, provider=provider)
+    # Account changes and sign-in follow-up stay on the caller in account order.
+    accounts = list_accounts(data_dir, provider)
+    statuses = {
+        name: account_status(profile, data_dir=data_dir) for name, profile in accounts.items()
+    }
+    overview = _accounts_view(accounts, statuses, data_dir)
     if started is not None:
         overview["started"] = started
     if copied is not None:

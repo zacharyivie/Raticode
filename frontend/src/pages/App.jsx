@@ -3,7 +3,8 @@ import { EMPTY_GRAPH_HISTORY, graphEditLabel, pushGraphHistoryEntry } from "../l
 import { textEditorSessions, flushCodeDrafts } from "../lib/codeEditorSessions.js";
 import { flushChatDrafts } from "../lib/chatDrafts.js";
 import { reportThemeContext } from "../lib/reportThemes.js";
-import { phoneLockNotice } from "../lib/phoneLocks.js";
+import { ComputerVoiceNotice } from "../components/ComputerVoice.jsx";
+import LockedDeviceNotice from "../components/LockedDeviceNotice.jsx";
 import { viewedBrowserMedia } from "../lib/browserTabs.js";
 import { mergeCodeOpenPaths, pathKey, samePath, pathValue, withPathValue, replacePathPrefix, pathMatchesChange } from "../lib/workspacePaths.js";
 import { linkInsideProject, openTerminalFileLink, TERMINAL_OPEN_FILE_EVENT } from "../lib/terminalLinks.js";
@@ -13,50 +14,58 @@ import { startPolling, shareCancellable } from "../lib/refresh.js";
 import { createRecentProjectValidator, startWorkspacePolling } from "../lib/projectRefresh.js";
 import { trackPointerDrag } from "../lib/paneResize.js";
 import { equalJson } from "../lib/jsonValue.js";
+import { readWorkflowDocumentCopy, readWorkflowListCopy, saveWorkflowDocumentCopy, saveWorkflowListCopy, workflowLoadStarting } from "../lib/workflowCopies.js";
 import { snapshotRemResources } from "../lib/remResources.js";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, Bot, ShieldAlert } from "lucide-react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazyView, preloadViewsWhenIdle, viewsToPreload } from "../lib/viewPreload.js";
+import { ViewSkeleton } from "../components/ViewSkeleton.jsx";
+import KanbanOutline from "../components/KanbanOutline.jsx";
+import { AlertCircle, Bot } from "lucide-react";
 import { autoLayoutWorkflow } from "../lib/workflowLayout.js";
 import { adoptRemProjects, connectRemHome, onRemOpenedProjects, setRemFilter, setRemHomeContext, showRemGroup } from "../lib/remHomeStore.js";
 import { openKanbanTicket, readBoardTickets } from "../lib/remKanban.js";
 import { setBackgroundNotices } from "../lib/backgroundNotices.js";
-const DagCanvas = lazy(() => import("../components/DagCanvas.jsx"));
-const RunPreviewDialog = lazy(() => import("../components/RunPreviewDialog.jsx"));
+const DagCanvas = lazyView(() => import("../components/DagCanvas.jsx"));
+const RunPreviewDialog = lazyView(() => import("../components/RunPreviewDialog.jsx"));
 import { CreateWorkflowDialog, ExportWorkflowDialog } from "../components/WorkflowDialogs.jsx";
 import { WorkflowSidebar } from "../components/WorkflowSidebar.jsx";
 import { EmptyWorkspace, WorkflowHealthPanel } from "../components/EmptyWorkspace.jsx";
 import { CompactPaneCover, GlobalToolbar, RemSidePane, TextZoomBar, TopBar } from "../components/AppChrome.jsx";
 import { AboutRaticodeDialog } from "../components/AboutRaticodeDialog.jsx";
+import { BackendRestartOverlay } from "../components/BackendRestartOverlay.jsx";
 import { Dialog } from "../components/Dialog.jsx";
 import { LifecycleDialog } from "../components/LifecycleDialog.jsx";
+import { namedBusyTerminals } from "../lib/terminalWorkspace.js";
 import { useConfirm } from "../components/ConfirmDialog.jsx";
+import { WorkflowImportReview } from "../components/WorkflowImportReview.jsx";
 import SavedInputsPrompt from "../components/SavedInputsPrompt.jsx";
 import { ConvertTomlWorkflowDialog } from "../components/LegacyTomlWorkflows.jsx";
 import { convertTomlWorkflow, legacyTomlFilesFromPayload } from "../lib/legacyToml.js";
 import BrowserMediaBar from "../components/BrowserMediaBar.jsx";
-const KanbanWorkspace = lazy(() => import("../components/KanbanWorkspace.jsx"));
-const SocialPostsWorkspace = lazy(() => import("../components/SocialPostsWorkspace.jsx"));
-const WorkflowRunsView = lazy(() => import("../components/WorkflowRunsView.jsx"));
-const WorkflowShortcutDialog = lazy(() => import("../components/WorkflowShortcutDialog.jsx"));
-const SecondBrainWorkspace = lazy(() => import("../components/SecondBrainWorkspace.jsx"));
-const RemHomeWorkspace = lazy(() => import("../components/RemHomeWorkspace.jsx"));
-const RemSettingsPane = lazy(() => import("../components/RemSettingsPane.jsx"));
-const RemConversations = lazy(() => import("../components/RemConversations.jsx"));
-const CodeWorkspace = lazy(() => import("../components/CodeWorkspace.jsx"));
-const BrowserWindowHost = lazy(() => import("../components/BrowserWindowHost.jsx"));
+const KanbanWorkspace = lazyView(() => import("../components/KanbanWorkspace.jsx"));
+const SocialPostsWorkspace = lazyView(() => import("../components/SocialPostsWorkspace.jsx"));
+const WorkflowRunsView = lazyView(() => import("../components/WorkflowRunsView.jsx"));
+const WorkflowShortcutDialog = lazyView(() => import("../components/WorkflowShortcutDialog.jsx"));
+const SecondBrainWorkspace = lazyView(() => import("../components/SecondBrainWorkspace.jsx"));
+const RemHomeWorkspace = lazyView(() => import("../components/RemHomeWorkspace.jsx"));
+const RemSettingsPane = lazyView(() => import("../components/RemSettingsPane.jsx"));
+const RemConversations = lazyView(() => import("../components/RemConversations.jsx"));
+const CodeWorkspace = lazyView(() => import("../components/CodeWorkspace.jsx"));
+const BrowserWindowHost = lazyView(() => import("../components/BrowserWindowHost.jsx"));
 import { applyCodeFilesystemChange } from "../lib/codeEditorSessions.js";
 import { resolveMarkdownFileLinkTarget, markdownFileLinkTarget } from "../lib/fileLinks.js";
 import { resolveDisplayPath } from "../lib/displayPaths.js";
-const SettingsPopover = lazy(() => import("../components/SettingsPopover.jsx"));
-const CommandPalette = lazy(() => import("../components/CommandPalette.jsx"));
-const WhatsNewDialog = lazy(() => import("../components/WhatsNewDialog.jsx"));
+const SettingsPopover = lazyView(() => import("../components/SettingsPopover.jsx"));
+const CommandPalette = lazyView(() => import("../components/CommandPalette.jsx"));
+const WhatsNewDialog = lazyView(() => import("../components/WhatsNewDialog.jsx"));
 import { commandSlotSettings, defaultSettingsSnapshot } from "../lib/settings.js";
+import { editorTakesReopenKey, reopenCodeTab } from "../lib/closedEditorTabs.js";
 import { VOICE_COMMAND_ID, requestVoiceDictation } from "../lib/voiceShortcut.js";
 import { windowTitle } from "../lib/windowTitle.js";
 import { EDITOR_CONTENT, WORKFLOW_RUNS_CONTENT, initialMainContent, pluginAvailable, pluginEnabled, pluginHasPane, resolveMainContent, resolvePluginActivity } from "../lib/plugins.js";
 import { ViewCrashBoundary } from "../components/AppCrashBoundary.jsx";
 import { createPortal } from "react-dom";
-import { createRemHost, RemSlot } from "../components/RemSlot.jsx";
+import { RemSlot } from "../components/RemSlot.jsx";
 import UnifiedBottomPanel from "../components/UnifiedBottomPanel.jsx";
 import { listedRattishWorkflows, useWorkflowRunRegistry } from "../lib/useWorkflowRunRegistry.js";
 import { nextTextZoom, useAppSettings } from "../lib/useAppSettings.js";
@@ -65,6 +74,7 @@ import { DOCUMENTATION_URL, TROUBLESHOOTING_URL, appDetails, openHelpLink, openR
 import { useWhatsNew } from "../lib/whatsNew.js";
 import { useDevicesAndDictation } from "../lib/useDevicesAndDictation.js";
 import { browserChromeOwnsShortcut, shownBrowserTakesShortcut, useBrowserTabs, withoutAgentBrowserTabs } from "../lib/useBrowserTabs.js";
+import { useRemPane } from "../lib/useRemPane.js";
 import { initialWorkflowParameters } from "../lib/workflowRunSetup.js";
 import { exactWorkflowRunStopPath, workflowRunProblems, workflowRunSummary } from "../lib/workflowRuns.js";
 import { askRemAboutDiagnostic, askRemAboutRunFailure, shownRunId } from "../lib/askRemAboutFailure.js";
@@ -72,17 +82,27 @@ import { pendingRunWorktreeCount, runWorktreeDeleteNote, workflowFolderLabel } f
 import { requestShortcutReview } from "../lib/workflowShortcuts.js";
 import { WORKFLOW_RUNS_EVENT, openWorkflowRuns, reviewRecord, runningRunsBeforeLifecycle } from "../lib/allWorkflowRuns.js";
 import { PALETTE_COMMAND_ID, QUICK_OPEN_COMMAND_ID, actionPaletteItems, keybindingPaletteItems, loadRecentIds, paletteGivesWay, quickOpenItems, rememberRecentId } from "../lib/commandPalette.js";
+import { clearSearchHistory, loadSearchHistory, stepSearchResults } from "../lib/searchHistory.js";
 import { PAUSED_TEXT, triggersApi } from "../lib/rattishTriggers.js";
-import { apiUrl } from "../lib/api.js";
+import { useTriggerOpens } from "../lib/useTriggerOpens.js";
+import { apiJson, apiUrl } from "../lib/api.js";
 import { emptyRunLog, runLogFromRun } from "../lib/runLogState.js";
 import { ChatPane } from "../components/ChatPane.jsx";
+import { prefetchSettingsReads } from "../lib/settingsReads.js";
 import { archiveAllConversations, chatThreadIndex, loadAllChatThreads, loadChatThread, reportArchiveError } from "../lib/chatThreads.js";
 import { assistantMarkdownSourcePath, mergeRecentProjects, projectNameFromPath } from "../lib/projects.js";
+import { openNewTerminal } from "../lib/workspaceLayout.js";
 import {
-  matchesCommand,
+  CHORD_COMMAND_IDS,
   matchesKeybinding,
   settingBinding,
 } from "../lib/settings.js";
+
+// The lazy views by name, for preloading them in the order viewsToPreload gives.
+const LAZY_VIEWS = {
+  BrowserWindowHost, CodeWorkspace, CommandPalette, DagCanvas, KanbanWorkspace, RemConversations, RemHomeWorkspace, RemSettingsPane,
+  RunPreviewDialog, SecondBrainWorkspace, SettingsPopover, SocialPostsWorkspace, WhatsNewDialog, WorkflowRunsView, WorkflowShortcutDialog,
+};
 
 const RETENTION_STORAGE_KEY = "gofer.retentionSettings";
 const RECENT_PROJECTS_STORAGE_KEY = "gofer.recentProjects";
@@ -95,6 +115,9 @@ const DEFAULT_RETENTION_SETTINGS = {
   keepLast: 100,
 };
 const RATTISH_ANALYSIS_DELAY_MS = 300;
+// What an API call says when the server's answer names no error of its own.
+const workflowApiFailure = status => `Workflow API returned ${status}`;
+const editorApiFailure = status => `Editor API returned ${status}`;
 
 export function prefersReducedMotion() {
   if (typeof document !== "undefined" && document.documentElement?.dataset?.reducedMotion) {
@@ -178,15 +201,13 @@ export async function discoverProjectWorkflows(projectRoot, { signal, onResolved
   const canonicalRoot = typeof trustedRoot === "string" && trustedRoot ? trustedRoot : normalizedRoot;
   const payload = await shareCancellable(`project-discovery:${pathKey(canonicalRoot)}`, async sharedSignal => {
     const projectGrantId = window.goferDesktop?.workspace?.pathGrantForApi?.(canonicalRoot) ?? "";
-    const response = await fetch(apiUrl("/projects/open"), {
-      signal: sharedSignal,
+    const result = await apiJson("/projects/open", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ projectGrantId: projectGrantId || undefined, projectRoot: canonicalRoot }),
+      body: { projectGrantId: projectGrantId || undefined, projectRoot: canonicalRoot },
+      signal: sharedSignal,
+      failure: status => `Project API returned ${status}`,
     });
-    const result = await response.json();
     sharedSignal.throwIfAborted();
-    if (!response.ok) throw new Error(result.error || `Project API returned ${response.status}`);
     return result;
   }, signal);
   signal?.throwIfAborted();
@@ -204,10 +225,12 @@ export default function App() {
   const [confirmAction, confirmDialog] = useConfirm();
   const [aboutOpen, setAboutOpen] = useState(false);
   const runGlobalMenuActionRef = useRef(null);
-  const { settings, setSettings, textZoom, setTextZoom, settingsOpen, setSettingsOpen, settingsCategory, setSettingsCategory, settingsBrowserSection, setSettingsBrowserSection, settingsReveal, setSettingsReveal, changeSetting, theme } = useAppSettings();
+  const { settings, setSettings, saveFailures, saveSettingsNow, textZoom, setTextZoom, settingsOpen, setSettingsOpen, settingsCategory, setSettingsCategory, settingsBrowserSection, setSettingsBrowserSection, settingsReveal, setSettingsReveal, changeSetting, theme } = useAppSettings();
   // Counts requests for a Settings category, so one names a category Settings already
   // shows after the user picked another one inside it.
   const [settingsCategoryRequest, setSettingsCategoryRequest] = useState(0);
+  // Settings' sections read their data as soon as it opens, while its code still loads.
+  useEffect(() => { if (settingsOpen) prefetchSettingsReads(); }, [settingsOpen]);
   const requestSettingsCategory = (category) => {
     setSettingsCategory(category);
     setSettingsCategoryRequest((count) => count + 1);
@@ -242,7 +265,10 @@ export default function App() {
   const runShortcutActionRef = useRef(null);
   // The editor tabs on screen; the media bar skips a tab the user is looking at.
   const [viewedCodePaths, setViewedCodePaths] = useState([]);
-  const [workflows, setWorkflows] = useState([]);
+  // The list the sidebar showed last time for this project, until the backend answers.
+  const [workflows, setWorkflows] = useState(() => readWorkflowListCopy(initialStudioSession.projectRoot) ?? []);
+  const workflowsRef = useRef(workflows);
+  workflowsRef.current = workflows;
   const [legacyTomlFiles, setLegacyTomlFiles] = useState([]);
   // The TOML file being converted to Rattish, and how its conversion went.
   const [tomlConversion, setTomlConversion] = useState(null);
@@ -295,6 +321,7 @@ export default function App() {
           ? "Recovery storage is unavailable. Keep this tab open and save workflow.rattish before restarting the app."
           : "Recovery storage could not be cleared. An older draft may appear after restarting the app.";
         const state = next ? { ...next, recoveryWarning } : next;
+        saveWorkflowDocumentCopy(state?.document);
         session.state.current = state;
         setRattishSessions(current => ({ ...current, [workflowId]: state }));
       },
@@ -333,6 +360,8 @@ export default function App() {
   // open carries its own filters, such as the time the user went away.
   const workflowRunsOpen = mainContent === WORKFLOW_RUNS_CONTENT;
   const [workflowRunsRequest, setWorkflowRunsRequest] = useState(null);
+  // A trigger that isn't starting, opened from Workflow runs or a desktop notice; a Posts notice opens Posts.
+  const { triggerFocus, clearTriggerFocus, openTriggerInStudio } = useTriggerOpens({ findOrOpenWorkflow, openWorkflowGraph, setTopBarNotice, openPosts: () => { setSidebarActivity("posts"); showMainContent("posts"); closeCompactPane(); } });
   useEffect(() => {
     const open = (event) => {
       const { since, status, workflow } = event?.detail || {};
@@ -361,15 +390,16 @@ export default function App() {
   useEffect(() => {
     setRemHomeContext(async () => {
       const workspace = window.goferDesktop?.workspace;
-      const projects = [];
-      for (const root of mergeRecentProjects(activeProjectRoot ? [activeProjectRoot] : [], recentProjectRoots)) {
-        // One unreadable or untrusted project is left out instead of stopping Rem.
+      // Every project is checked at once rather than one after another, in the same order.
+      // One unreadable or untrusted project is left out instead of stopping Rem.
+      const checked = await Promise.all(mergeRecentProjects(activeProjectRoot ? [activeProjectRoot] : [], recentProjectRoots).map(async root => {
         try {
-          if (workspace?.getPathInfo && !(await workspace.getPathInfo(root))?.isDirectory) continue;
+          if (workspace?.getPathInfo && !(await workspace.getPathInfo(root))?.isDirectory) return null;
           await workspace?.trustProjectRoot?.(root);
-        } catch { continue; }
-        projects.push({ root, name: projectNameFromPath(root), grantId: workspace?.pathGrantForApi?.(root) });
-      }
+        } catch { return null; }
+        return root;
+      }));
+      const projects = checked.filter(Boolean).map(root => ({ root, name: projectNameFromPath(root), grantId: workspace?.pathGrantForApi?.(root) }));
       const memory = settings.memory;
       const selection = snapshotRemResources(settings.assistant.resources);
       let brain = { enabled: memory.secondBrainEnabled, root: memory.secondBrainRoot, format: memory.secondBrainFormat, grantId: workspace?.pathGrantForApi?.(memory.secondBrainRoot) };
@@ -402,116 +432,16 @@ export default function App() {
   const [shortcutWorkflow, setShortcutWorkflow] = useState(null);
   const [activeCodeDocumentState, setActiveCodeDocumentState] = useState(null);
   const { compact, projectPaneVisible, setProjectPaneVisible, assistantPaneVisible, setAssistantPaneVisible, closeCompactPane } = useResponsivePanes(settings.layout);
-  const [assistantFocusRequest, setAssistantFocusRequest] = useState(0);
-  // With Rem's chat in the side pane, asking about code or opening a thread
-  // brings threads forward until the person goes back to Rem.
-  const [threadsRequested, setThreadsRequested] = useState(false);
-  // One Rem's settings, opened with the gear at the top of Rem's chat: they take the threads'
-  // place in the side pane while the Rem plugin is open, until the back arrow.
-  const [remSettingsOpen, setRemSettingsOpen] = useState(false);
-  useEffect(() => {
-    const openRem = () => { setRemSettingsOpen(false); setThreadsRequested(true); setAssistantPaneVisible(true); setAssistantFocusRequest(current => current + 1); };
-    const showThread = () => { setRemSettingsOpen(false); setThreadsRequested(true); setAssistantPaneVisible(true); };
-    const showTask = () => { setThreadsRequested(false); setAssistantPaneVisible(true); };
-    window.addEventListener("gofer:rem-context", openRem);
-    window.addEventListener("gofer:rem-open-thread", showThread);
-    window.addEventListener("gofer:rem-show-task", showTask);
-    return () => { window.removeEventListener("gofer:rem-context", openRem); window.removeEventListener("gofer:rem-open-thread", showThread); window.removeEventListener("gofer:rem-show-task", showTask); };
-  }, [setAssistantPaneVisible]);
-  // "Ask Rem about this" attaches files to Rem's chat when the Rem plugin is on,
-  // otherwise to the open thread in the Rem pane.
-  const remPluginOn = pluginEnabled(settings.plugins, "rem");
-  // Settings > Layout can show Rem's chat in the side pane in place of threads.
-  // Rem's chat is shown in one place at a time, so while it fills the main area
-  // (the Rem plugin) the side pane shows threads.
-  const remPaneLayout = settings.layout.assistantPaneContent === "rem" && remPluginOn;
-  const sidePaneShowsRem = remPaneLayout && !remHomeOpen && !threadsRequested;
-  // Rem's chat mounts the first time it is shown and then stays mounted, moving
-  // between the main area and the side pane without re-rendering its history.
-  const [remHost] = useState(() => (typeof document === "undefined" ? null : createRemHost()));
-  const [remMounted, setRemMounted] = useState(false);
-  if ((remHomeOpen || sidePaneShowsRem) && !remMounted) setRemMounted(true);
-  // An opened task shows in the Rem sidebar, so opening one from the chat brings
-  // that sidebar forward. "View in conversation" there shows Rem's chat if it is
-  // hidden: in the side pane with that layout, otherwise in the main area.
-  const remChatRef = useRef({});
-  remChatRef.current = { visible: remHomeOpen || sidePaneShowsRem, sidePane: remPaneLayout, showMain: () => showMainContent("rem") };
-  // The tray's Open what needs you (background-tray.cjs): Rem's home, with the side
-  // pane's task list on its Needs you group.
-  const openRemNeedsYouRef = useRef(null);
-  // The gear in Rem's chat, a Rem's row in Settings › Rem › Rems, the board's Self-work
-  // settings or the Providers page's self-work Change: the Rem plugin with that Rem's settings
-  // in the side pane. A Rem named here is picked for the chat and the side pane too, as
-  // clicking its picture does. With the Rem plugin off, self-work still runs, so the settings
-  // still open in the side pane, beside whatever the main area shows.
-  const openRemSettingsRef = useRef(null);
-  openRemSettingsRef.current = remId => {
-    if (typeof remId === "string" && remId) setRemFilter(remId);
-    setSettingsOpen(false);
-    if (remPluginOn) showMainContent("rem");
-    setRemSettingsOpen(true);
-    setAssistantPaneVisible(true);
-  };
-  useEffect(() => {
-    const open = event => openRemSettingsRef.current?.(event?.detail?.remId);
-    window.addEventListener("raticode:open-rem-settings", open);
-    return () => window.removeEventListener("raticode:open-rem-settings", open);
-  }, []);
-  // Leaving the Rem plugin puts the threads back. With the plugin off, the pane stays until
-  // its back arrow or a thread opens.
-  useEffect(() => { if (remPluginOn && !remHomeOpen) setRemSettingsOpen(false); }, [remHomeOpen, remPluginOn]);
-  const remSettingsShown = remSettingsOpen && (remHomeOpen || !remPluginOn);
-  // While the Rem plugin fills the main area, the side pane lists the conversation threads of
-  // its chat, until the person asks for Rem threads (opening a thread or the Rem threads
-  // button there) and again each time Rem is opened.
-  const sidePaneShowsConversations = remHomeOpen && remPluginOn && !threadsRequested && !remSettingsShown;
-  openRemNeedsYouRef.current = () => {
-    if (!remPluginOn) return;
-    setSettingsOpen(false);
-    setSidebarActivity("rem");
-    setProjectPaneVisible(true);
-    showMainContent("rem");
-    showRemGroup("attention");
-  };
-  useEffect(() => {
-    const showTask = () => { setSidebarActivity("rem"); setProjectPaneVisible(true); };
-    const showMessage = () => {
-      const rem = remChatRef.current;
-      if (rem.sidePane) { setThreadsRequested(false); setAssistantPaneVisible(true); return; }
-      if (!rem.visible) rem.showMain();
-    };
-    window.addEventListener("gofer:rem-task-sheet", showTask);
-    window.addEventListener("gofer:rem-show-message", showMessage);
-    return () => { window.removeEventListener("gofer:rem-task-sheet", showTask); window.removeEventListener("gofer:rem-show-message", showMessage); };
-  }, [setProjectPaneVisible, setAssistantPaneVisible]);
-  useEffect(() => {
-    const receive = event => {
-      const paths = event.detail?.paths || [];
-      // Files made in the app, such as selected log entries, arrive ready to attach.
-      const files = event.detail?.files || [];
-      const draft = event.detail?.draft || "";
-      if (!paths.length && !files.length) return;
-      // Asking from Settings (the Developer log) shows Rem instead of the popover.
-      setSettingsOpen(false);
-      if (!remPluginOn) {
-        setAssistantPaneVisible(true);
-        setAssistantFocusRequest(current => current + 1);
-        window.dispatchEvent(new CustomEvent("gofer:rem-thread-attach-files", { detail: { paths, files, draft } }));
-        return;
-      }
-      setSidebarActivity("rem");
-      setMainContent("rem");
-      setThreadsRequested(false);
-      void import("../lib/remComposer.js").then(({ attachPathsToRemComposer, attachFilesToRemComposer }) => {
-        if (files.length) attachFilesToRemComposer(files, draft);
-        if (paths.length) void attachPathsToRemComposer(paths);
-      });
-    };
-    window.addEventListener("gofer:rem-attach-files", receive);
-    return () => window.removeEventListener("gofer:rem-attach-files", receive);
-  }, [remPluginOn, setAssistantPaneVisible, setSettingsOpen]);
+  const { computerEnabled, computerStartRef, computerNotice, setComputerNotice, computerWakeToolbar, setComputerWakeState, remChatProps, assistantFocusRequest, setAssistantFocusRequest, threadsRequested, setThreadsRequested, setRemSettingsOpen, remHost, remMounted, setRemMounted, openRemNeedsYouRef, remPluginOn, remPaneLayout, sidePaneShowsRem, remSettingsShown, sidePaneShowsConversations } = useRemPane({ settings, setSettingsCategory, setSettingsReveal, remHomeOpen, showMainContent, setMainContent, setSidebarActivity, setAssistantPaneVisible, setProjectPaneVisible, setSettingsOpen, setRemFilter, showRemGroup });
+  // Each view's code loads while the app is idle after its first paint, one view at a time and
+  // only for plugins that are on, so opening a view shows it at once without a loading step
+  // for its code.
+  const preloadNames = viewsToPreload(id => pluginEnabled(settings.plugins, id)).join(",");
+  useEffect(() => preloadViewsWhenIdle(preloadNames.split(",").map(name => LAZY_VIEWS[name])), [preloadNames]);
   const [dataDir, setDataDir] = useState("");
-  const [loadState, setLoadState] = useState({ loading: true, error: "" });
+  // checking: a list is on screen while the backend is asked for a new one.
+  const [loadState, setLoadState] = useState(() => (readWorkflowListCopy(initialStudioSession.projectRoot)
+    ? { loading: false, checking: true, error: "" } : { loading: true, checking: false, error: "" }));
   const [doctorState, setDoctorState] = useState({
     loading: true,
     error: "",
@@ -529,6 +459,8 @@ export default function App() {
   });
   // Password inputs a Rattish run didn't save, asked for again before Resume or Run again.
   const [savedInputsPrompt, setSavedInputsPrompt] = useState(null);
+  // Add to tests: the run the Tests panel reads into a new case ({workflowId, runId}).
+  const [testsCaseFromRun, setTestsCaseFromRun] = useState(null);
   const [runPreview, setRunPreview] = useState(null);
   const [retentionSettings, setRetentionSettings] = useState(loadRetentionSettings);
   const [retentionWarning, setRetentionWarning] = useState(null);
@@ -614,14 +546,11 @@ export default function App() {
     projectRoot: activeProjectRoot,
   });
   useEffect(() => { document.title = shownTitle; }, [shownTitle]);
-  // Rem's chat looks the same in the main area and in the side pane.
   const remHomeProps = {
+    ...remChatProps,
     onOpenLink: href => void openMarkdownFileLink(href),
-    // target, when given, is { selectors } for the Settings › Rem control to show.
-    onOpenSettings: (target) => { setSettingsCategory("assistant"); setSettingsReveal(Array.isArray(target?.selectors) ? target.selectors : null); setSettingsOpen(true); },
-    remProvider: { provider: settings.assistant.provider, chatProvider: settings.assistant.chatProvider },
+    onChangeSetting: changeSetting,
     projectOptions: mergeRecentProjects(activeProjectRoot ? [activeProjectRoot] : [], recentProjectRoots),
-    avatar: { enabled: settings.assistant.avatarEnabled, animated: settings.assistant.avatarAnimated, reducedMotion: settings.appearance.reducedMotion },
   };
 
   changeStudioViewRef.current = changeStudioView;
@@ -769,15 +698,19 @@ export default function App() {
       if (action === "project.open") void openProjectFolderRef.current?.();
       if (action === "browser.open") openIntegratedBrowserRef.current?.(undefined, { newTab: true });
       if (action === "browser.reopenClosedTab") reopenClosedBrowserTabRef.current?.();
+      if (action === "editor.reopenClosedTab") { setMainContent(EDITOR_CONTENT); void rattishEditorRef.current?.reopenClosedTab?.(); }
       if (action === "view.graph") changeStudioViewRef.current?.("graph");
       if (action === "view.code") changeStudioViewRef.current?.("code");
       if (action === "view.toggleProjectPane") setProjectPaneVisible((current) => !current);
       if (action === "view.toggleAssistantPane") setAssistantPaneVisible((current) => !current);
       if (action === "view.reloadWindow") window.location.reload();
       // Dictate into the chat box in use, or show Rem and dictate there.
+      if (action === "voice.computer" && computerEnabled) computerStartRef.current?.();
       if (action === VOICE_COMMAND_ID) void requestVoiceDictation({ reveal: () => setAssistantPaneVisible(true) });
-      if (action === "terminal.new") window.dispatchEvent(new CustomEvent("gofer:new-terminal"));
+      if (action === "terminal.new") openNewTerminal();
       if (action === "panel.toggle") window.dispatchEvent(new CustomEvent("gofer:toggle-bottom-panel"));
+      if (action === "search.nextResult") stepSearchResults(1);
+      if (action === "search.previousResult") stepSearchResults(-1);
       if (action === "workflow.run" && activeWorkflow && !runState.running
         && (workflowTabs[activeCodePath]?.workflowId === activeWorkflow.id || activeCodePath === activeWorkflow.sourcePath)) {
         void runWorkflowNowRef.current?.(activeWorkflow);
@@ -791,7 +724,10 @@ export default function App() {
     function handleApplicationShortcut(event) {
       if (settingsOpen) return;
       // Ctrl+L and other standard browser keys belong to a focused browser.
-      if (browserChromeOwnsShortcut(event)) return;
+      if (browserChromeOwnsShortcut(event)) {
+        clearChordPending();
+        return;
+      }
       // The composer owns Enter, including Ctrl+Enter for background threads.
       // Run workflow defaults to the same keys on Windows and Linux.
       if (event.key === "Enter" && event.target?.tagName === "TEXTAREA"
@@ -801,32 +737,19 @@ export default function App() {
       }
       const pending = chordPendingRef.current;
       if (pending) {
+        // Ctrl can be released and pressed again between the two combinations.
+        if (event.repeat || ["Control", "Alt", "Meta", "Shift"].includes(event.key)) return;
         clearChordPending();
-        if (matchesKeybinding(event, pending.secondSegment)) {
-          event.preventDefault();
-          event.stopPropagation();
-          runShortcutAction(pending.commandId);
+        const match = pending.candidates.find(({ second }) => matchesKeybinding(event, second));
+        if (match) {
+          runMatchedShortcut(event, match.commandId);
           return;
         }
         // Not the expected second key: fall through and evaluate this keydown normally.
       }
-      let action = "";
-      for (const commandId of [
-        PALETTE_COMMAND_ID,
-        QUICK_OPEN_COMMAND_ID,
-        "settings.open",
-        "file.open",
-        "project.open",
-        "browser.open",
-        "browser.reopenClosedTab",
-        "view.graph",
-        "view.code",
-        "view.toggleProjectPane",
-        "view.toggleAssistantPane",
-        "view.reloadWindow",
-        "workflow.run",
-        VOICE_COMMAND_ID,
-      ]) {
+      const candidates = [];
+      for (const commandId of CHORD_COMMAND_IDS) {
+        if (commandId === "voice.computer" && !computerEnabled) continue;
         const paletteKey = commandId === PALETTE_COMMAND_ID || commandId === QUICK_OPEN_COMMAND_ID;
         // While the palette is open, only its own keys act. Its keys give way to a
         // focused terminal or code editor, which keep them.
@@ -834,38 +757,33 @@ export default function App() {
         // Ctrl+R is the shell's reverse search and the code editor's own key, and a web
         // tab on show reloads only its page with it.
         if (commandId === "view.reloadWindow" && (paletteGivesWay(event.target) || shownBrowserTakesShortcut(event))) continue;
-        const segments = settingBinding(settings, commandId).split(" ").filter(Boolean);
-        if (segments.length > 1) {
-          if (matchesKeybinding(event, segments[0])) {
-            event.preventDefault();
-            event.stopPropagation();
-            chordPendingRef.current = {
-              commandId,
-              secondSegment: segments[1],
-              timeoutId: window.setTimeout(clearChordPending, 1500),
-            };
-            return;
-          }
-          continue;
-        }
-        if (matchesCommand(event, settings, commandId)) {
-          action = commandId;
-          break;
+        if (commandId === "browser.reopenClosedTab" && editorTakesReopenKey(event, settings, editorContentOpen)) continue;
+        const [first, second] = settingBinding(settings, commandId).split(/\s+/);
+        if (!matchesKeybinding(event, first)) continue;
+        if (second) candidates.push({ commandId, second });
+        else if (!candidates.length) {
+          runMatchedShortcut(event, commandId);
+          return;
         }
       }
-      if (!action) return;
+      if (candidates.length) {
+        event.preventDefault();
+        event.stopPropagation();
+        chordPendingRef.current = { candidates, timeoutId: window.setTimeout(clearChordPending, 1500) };
+      }
+    }
+    function runMatchedShortcut(event, action) {
       event.preventDefault();
       event.stopPropagation();
-      if (action === VOICE_COMMAND_ID) {
-        pressDictationShortcut(event);
-        return;
-      }
-      runShortcutAction(action);
+      if (action === VOICE_COMMAND_ID) pressDictationShortcut(event);
+      else runShortcutAction(action);
     }
     // In Hold to talk, dictation listens until the shortcut is let go: any of its keys
     // coming up, or the window losing focus. In Press to start and stop, letting go does nothing.
     function pressDictationShortcut(down) {
       void requestVoiceDictation({ kind: "press", reveal: () => setAssistantPaneVisible(true) });
+      // A release also cancels a press waiting for the chat box to appear.
+      if (settings.devices.dictationMode !== "hold") return;
       const keys = new Set([down.code, "Control", "Alt", "AltGraph", "Meta", "Shift"]);
       const release = () => {
         window.removeEventListener("keyup", keyUp, true);
@@ -925,7 +843,7 @@ export default function App() {
       unsubscribeTerminalEditor?.();
       window.removeEventListener("keydown", handleApplicationShortcut, true);
     };
-  }, [activeWorkflow, activeCodePath, activeWorkspaceRef, workflowTabs, runState.running, settings, settingsOpen, setAssistantPaneVisible, setProjectPaneVisible, openIntegratedBrowserRef, reopenClosedBrowserTabRef, setSettingsOpen, setTextZoom]);
+  }, [computerEnabled, activeWorkflow, activeCodePath, activeWorkspaceRef, workflowTabs, runState.running, settings, settingsOpen, setAssistantPaneVisible, setProjectPaneVisible, openIntegratedBrowserRef, reopenClosedBrowserTabRef, setSettingsOpen, setTextZoom, openRemNeedsYouRef, editorContentOpen]);
 
   useEffect(() => () => {
     for (const session of documentSessionsRef.current.values()) {
@@ -959,18 +877,20 @@ export default function App() {
     for (const target of targets) {
       const session = documentSession(target.id);
       if (session.rattishEditorStateRef.current) continue;
-      session.setRattishEditorState({ document: null, loading: true, error: "", saving: false });
-      fetch(apiUrl(`/workflows/${encodeURIComponent(target.id)}/document`))
-        .then(async response => {
-          const payload = await response.json();
-          if (!response.ok) throw new Error(payload.error || `Editor API returned ${response.status}`);
+      // The graph drawn last time, shown read-only until the backend's document arrives.
+      // Nothing edits it: the editors see no document until then. A workflow with
+      // unsaved edits waits for the document, since its saved graph isn't what it shows.
+      const cachedDocument = loadWorkflowDraft(target.sourcePath) ? undefined : readWorkflowDocumentCopy(target.id);
+      session.setRattishEditorState({ document: null, cachedDocument, loading: true, error: "", saving: false });
+      apiJson(`/workflows/${encodeURIComponent(target.id)}/document`, { failure: editorApiFailure })
+        .then(payload => {
           const draft = loadWorkflowDraft(target.sourcePath);
           const document = draft && draft.source !== payload.document.source
             ? { ...payload.document, source: draft.source, savedSource: payload.document.source, savedRevision: draft.savedRevision, dirty: true, runnable: false }
             : payload.document;
           session.setRattishEditorState({ document, error: "", loading: false, saving: false });
           if (document.dirty) scheduleRattishAnalysisRef.current(document.source, target.sourcePath);
-        }).catch(error => session.setRattishEditorState({ document: null, error: error.message, loading: false, saving: false }));
+        }).catch(error => session.setRattishEditorState(current => ({ document: null, cachedDocument: current?.cachedDocument, error: error.message, loading: false, saving: false })));
     }
   }, [activeWorkflowId, workflows, codeOpenPaths, workflowTabs, documentSession, graphHistoryChanged]);
 
@@ -1011,10 +931,11 @@ export default function App() {
 
   const initializedGraphRef = useRef(Boolean(initialEditorSession));
   useEffect(() => {
-    if (initializedGraphRef.current || loadState.loading) return;
+    // Waits for the backend's list, so a workflow kept only in the saved copy isn't opened.
+    if (initializedGraphRef.current || loadState.loading || loadState.checking) return;
     initializedGraphRef.current = true;
     if ((initialStudioSession.view || settings.general.defaultView) === "graph" && activeWorkflow) openWorkflowGraph(activeWorkflow, { background: true });
-  }, [loadState.loading, activeWorkflow, initialStudioSession.view, settings.general.defaultView]);
+  }, [loadState.loading, loadState.checking, activeWorkflow, initialStudioSession.view, settings.general.defaultView]);
 
   useEffect(() => {
     const tab = workflowTabs[activeCodePath];
@@ -1271,11 +1192,7 @@ export default function App() {
     const { rattishEditorStateRef, setRattishEditorState } = documentSession(activeWorkflow?.id);
     if (activeWorkflow?.sourceFormat !== "rattish") return;
     try {
-      const response = await fetch(
-        apiUrl(`/workflows/${encodeURIComponent(activeWorkflow.id)}/document`),
-      );
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.error || `Editor API returned ${response.status}`);
+      const payload = await apiJson(`/workflows/${encodeURIComponent(activeWorkflow.id)}/document`, { failure: editorApiFailure });
       const nextState = { document: payload.document, error: "", loading: false, saving: false };
       rattishEditorStateRef.current = nextState;
       setRattishEditorState(nextState);
@@ -1334,11 +1251,7 @@ export default function App() {
     const activeWorkflow = workflows.find(item => samePath(item.sourcePath, sourcePath)) ?? workflows.find(item => item.id === activeWorkflowId);
     const { rattishEditorStateRef, setRattishEditorState } = documentSession(activeWorkflow?.id);
     if (activeWorkflow?.sourceFormat !== "rattish") return null;
-    const response = await fetch(
-      apiUrl(`/workflows/${encodeURIComponent(activeWorkflow.id)}/document`),
-    );
-    const payload = await response.json();
-    if (!response.ok) throw new Error(payload.error || `Editor API returned ${response.status}`);
+    const payload = await apiJson(`/workflows/${encodeURIComponent(activeWorkflow.id)}/document`, { failure: editorApiFailure });
     const currentState = rattishEditorStateRef.current;
     if (currentState?.document?.source === savedSource) {
       const nextState = { document: payload.document, error: "", loading: false, saving: false };
@@ -1815,9 +1728,7 @@ export default function App() {
     silent = false,
   } = {}) => {
     if (pathKey(projectRoot) !== pathKey(activeProjectRootRef.current)) return;
-    if (!silent) {
-      setLoadState({ loading: true, error: "" });
-    }
+    setLoadState(state => workflowLoadStarting(state, { silent, listShown: workflowsRef.current.length > 0 }));
     const requestId = ++workflowLoadRequestRef.current;
     const projectGeneration = projectOpenRequestRef.current;
     const previous = workflowLoadAbortRef.current;
@@ -1833,17 +1744,16 @@ export default function App() {
         await discovery;
       }
       controller.signal.throwIfAborted();
-      const payload = await shareCancellable("workflow-list", async signal => {
-        const response = await fetch(apiUrl("/workflows"), { signal });
-        if (!response.ok) throw new Error(`Workflow API returned ${response.status}`);
-        return response.json();
-      }, controller.signal);
+      const payload = await shareCancellable(
+        "workflow-list", signal => apiJson("/workflows", { signal, failure: workflowApiFailure }), controller.signal,
+      );
       if (pathKey(projectRoot) !== pathKey(activeProjectRootRef.current) || projectGeneration !== projectOpenRequestRef.current || requestId !== workflowLoadRequestRef.current) return;
       const payloadDataDir = payload.dataDir ?? "";
       setLegacyTomlFiles(legacyTomlFilesFromPayload(payload));
       const nextWorkflows = listedRattishWorkflows(payload)
         .filter((workflow) => !deletedWorkflowIdsRef.current.has(workflow.id))
         .map((workflow) => summarizeWorkflow(workflow, payloadDataDir));
+      saveWorkflowListCopy(projectRoot, nextWorkflows);
       setWorkflows((current) => {
         const refreshedWorkflows = nextWorkflows.map((workflow) => {
           const localWorkflow = current.find((candidate) => candidate.id === workflow.id);
@@ -1868,11 +1778,12 @@ export default function App() {
         if (projectWorkflow) return projectWorkflow.id;
         return nextWorkflows[0]?.id;
       });
-      setLoadState({ loading: false, error: (payload.errors ?? []).map(item => `${item.path}: ${item.message}`).join("\n") });
+      setLoadState({ loading: false, checking: false, error: (payload.errors ?? []).map(item => `${item.path}: ${item.message}`).join("\n") });
     } catch (error) {
       if (controller.signal.aborted || pathKey(projectRoot) !== pathKey(activeProjectRootRef.current) || projectGeneration !== projectOpenRequestRef.current || requestId !== workflowLoadRequestRef.current) return;
       setLoadState({
         loading: false,
+        checking: false,
         error: error instanceof Error ? error.message : "Unable to load workflows",
       });
     }
@@ -1883,11 +1794,7 @@ export default function App() {
       setDoctorState((current) => ({ ...current, loading: true, error: "" }));
     }
     try {
-      const response = await fetch(apiUrl("/doctor"));
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload.error || `Doctor API returned ${response.status}`);
-      }
+      const payload = await apiJson("/doctor", { failure: status => `Doctor API returned ${status}` });
       setDoctorState({
         loading: false,
         error: "",
@@ -1937,13 +1844,7 @@ export default function App() {
   const loadRetentionSettingsForWorkflow = useCallback(async (workflowId) => {
     if (!workflowId) return;
     try {
-      const response = await fetch(
-        apiUrl(`/workflows/${encodeURIComponent(workflowId)}/retention`),
-      );
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload.error || `Workflow API returned ${response.status}`);
-      }
+      const payload = await apiJson(`/workflows/${encodeURIComponent(workflowId)}/retention`, { failure: workflowApiFailure });
       if (payload.settings) {
         setRetentionSettings(payload.settings);
         window.localStorage?.setItem(RETENTION_STORAGE_KEY, JSON.stringify(payload.settings));
@@ -1960,18 +1861,11 @@ export default function App() {
     window.localStorage?.setItem(RETENTION_STORAGE_KEY, JSON.stringify(nextSettings));
     if (!workflowId) return;
     try {
-      const response = await fetch(
-        apiUrl(`/workflows/${encodeURIComponent(workflowId)}/retention`),
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(nextSettings),
-        },
-      );
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload.error || `Workflow API returned ${response.status}`);
-      }
+      const payload = await apiJson(`/workflows/${encodeURIComponent(workflowId)}/retention`, {
+        method: "POST",
+        body: nextSettings,
+        failure: workflowApiFailure,
+      });
       if (payload.settings) {
         setRetentionSettings(payload.settings);
         window.localStorage?.setItem(RETENTION_STORAGE_KEY, JSON.stringify(payload.settings));
@@ -1987,13 +1881,15 @@ export default function App() {
   }, []);
 
   // Quit, Restart to update and backend restarts ask first about unsaved files and
-  // workflow runs still going. A down or slow backend leaves only the files rule.
+  // workflow runs still going. A down or slow backend leaves only the files rule. Quit and
+  // Restart to update also name the terminals still running a program (request.terminals).
   useEffect(() => window.goferDesktop?.onPrepareLifecycle?.(async request => {
     flushChatDrafts();
     const runs = await runningRunsBeforeLifecycle() ?? [];
     const dirty = [...textEditorSessions].filter(([, session]) => session.content !== session.savedContent);
-    if (!dirty.length && !runs.length) return true;
-    return new Promise(resolve => setLifecyclePrompt({ ...request, paths: dirty.map(([path]) => path), runs, resolve }));
+    const terminals = namedBusyTerminals(request.terminals);
+    if (!dirty.length && !runs.length && !terminals.length) return true;
+    return new Promise(resolve => setLifecyclePrompt({ ...request, paths: dirty.map(([path]) => path), runs, terminals, resolve }));
   }), []);
 
   const { updateNotice, updateState, checkForUpdates, applyUpdate } = useAppUpdates({ settings, setTopBarNotice });
@@ -2020,13 +1916,16 @@ export default function App() {
       setLogState((current) => ({ ...current, loading: true, error: "" }));
     }
     try {
-      const response = await fetch(workflowLogUrls(workflowId).latest);
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload.error || `Workflow API returned ${response.status}`);
-      }
+      // The log's ETag names its content, so an unchanged log skips comparing its outputs.
+      let revision = "";
+      const payload = await apiJson(workflowLogPaths(workflowId).latest, {
+        failure: workflowApiFailure,
+        fetchImpl: (url, init) => fetch(url, init).then(response => {
+          revision = response.headers?.get("ETag") || "";
+          return response;
+        }),
+      });
       if (requestId !== logRequestRef.current) return;
-      const revision = response.headers?.get("ETag") || "";
       const nextText = payload.log?.logText ?? "";
       const nextPath = payload.log?.logPath ?? null;
       const nextNodeOutputs = payload.log?.nodeOutputs ?? null;
@@ -2083,13 +1982,7 @@ export default function App() {
     if (pinnedRunRef.current && pinnedRunRef.current.workflowId !== workflowId) return;
     const requestId = ++logListRequestRef.current;
     try {
-      const response = await fetch(
-        apiUrl(`/workflows/${encodeURIComponent(workflowId)}/logs?limit=100`),
-      );
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload.error || `Workflow API returned ${response.status}`);
-      }
+      const payload = await apiJson(`/workflows/${encodeURIComponent(workflowId)}/logs?limit=100`, { failure: workflowApiFailure });
       if (requestId !== logListRequestRef.current) return;
       // Runs started by the API, CLI or Rem reach the toolbar Stop on this faster poll.
       const knownRunIds = new Set(runRegistryRecordsRef.current
@@ -2128,13 +2021,7 @@ export default function App() {
       }));
     }
     try {
-      const response = await fetch(
-        workflowLogUrls(workflowId, runId, { details: !silent }).selected,
-      );
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload.error || `Workflow API returned ${response.status}`);
-      }
+      const payload = await apiJson(workflowLogPaths(workflowId, runId, { details: !silent }).selected, { failure: workflowApiFailure });
       if (requestId !== logRequestRef.current) return;
       setLogState((current) => ({
         ...current,
@@ -2179,13 +2066,7 @@ export default function App() {
       setApprovalState((current) => ({ ...current, loading: true, error: "" }));
     }
     try {
-      const response = await fetch(
-        apiUrl(`/workflows/${encodeURIComponent(workflowId)}/approvals`),
-      );
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload.error || `Workflow API returned ${response.status}`);
-      }
+      const payload = await apiJson(`/workflows/${encodeURIComponent(workflowId)}/approvals`, { failure: workflowApiFailure });
       if (requestId !== approvalRequestRef.current) return;
       setApprovalState({
         approvals: payload.approvals ?? [],
@@ -2328,11 +2209,7 @@ export default function App() {
         triggerContext,
         parameters,
       });
-      const response = await fetch(runRequest.url, runRequest.options);
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload.error || `Workflow API returned ${response.status}`);
-      }
+      const payload = await apiJson(runRequest.path, { method: "POST", body: runRequest.body, failure: workflowApiFailure });
       setRunState({ running: false, workflowId: workflow.id, error: "", result: payload.run });
       if (["running", "queued"].includes(payload.run?.status)) {
         recordWorkflowRun(workflow, payload.run);
@@ -2365,22 +2242,16 @@ export default function App() {
     const choice = answer.choice ?? null;
     const reply = answer.reply ?? "";
     try {
-      const response = await fetch(
-        apiUrl(
-          `/workflows/${encodeURIComponent(workflow.id)}/approvals/${encodeURIComponent(
-            approval.runId,
-          )}/${encodeURIComponent(approval.nodeId)}/${decision === "approved" ? "approve" : "reject"}`,
-        ),
+      const payload = await apiJson(
+        `/workflows/${encodeURIComponent(workflow.id)}/approvals/${encodeURIComponent(
+          approval.runId,
+        )}/${encodeURIComponent(approval.nodeId)}/${decision === "approved" ? "approve" : "reject"}`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(choice ? { by, notes, choice, reply } : { by, notes, reply }),
+          body: choice ? { by, notes, choice, reply } : { by, notes, reply },
+          failure: workflowApiFailure,
         },
       );
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload.error || `Workflow API returned ${response.status}`);
-      }
       setTopBarNotice({
         type: "success",
         message: choice
@@ -2418,16 +2289,10 @@ export default function App() {
     if (!workflowId || !runId) return;
 
     try {
-      const response = await fetch(
-        apiUrl(
-          `/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/stop`,
-        ),
-        { method: "POST" },
+      const payload = await apiJson(
+        `/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/stop`,
+        { method: "POST", failure: workflowApiFailure },
       );
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload.error || `Workflow API returned ${response.status}`);
-      }
       setTopBarNotice({
         type: payload.stopped ? "success" : "error",
         message: payload.stopped ? "Stopping workflow run..." : payload.message || "No active run",
@@ -2464,11 +2329,7 @@ export default function App() {
     setRunState({ running: true, workflowId, error: "", result: null, resumingRunId: runId });
     try {
       const request = workflowRerunRequest(workflowId, runId, inputs);
-      const response = await fetch(request.url, request.options);
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload.error || `Workflow API returned ${response.status}`);
-      }
+      const payload = await apiJson(request.path, { method: "POST", body: request.body, failure: workflowApiFailure });
       setRunState({ running: false, workflowId, error: "", result: payload.run });
       recordWorkflowRun(workflows.find((workflow) => workflow.id === workflowId) ?? { id: workflowId }, payload.run);
       void runRegistry.refresh();
@@ -2479,6 +2340,13 @@ export default function App() {
       setRunState({ running: false, workflowId, error: message, result: null });
       loadRunLogs(workflowId, { silent: true });
     }
+  }
+
+  // Add to tests opens the Tests panel with a new case read from the run; nothing is saved yet.
+  function addRunToTests(workflowId, runId) {
+    if (!workflowId || !runId) return;
+    setTestsCaseFromRun({ workflowId, runId });
+    window.dispatchEvent(new CustomEvent("gofer:toggle-bottom-panel", { detail: { tab: "tests", open: true } }));
   }
 
   // Run from here: reuse the newest fitting run's results for the unchanged steps
@@ -2514,11 +2382,7 @@ export default function App() {
         parameters: inputs,
         reuseRunId: plan.reuseRunId,
       });
-      const response = await fetch(request.url, request.options);
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload.error || `Workflow API returned ${response.status}`);
-      }
+      const payload = await apiJson(request.path, { method: "POST", body: request.body, failure: workflowApiFailure });
       if (pinnedRunRef.current?.workflowId === workflowId) {
         pinnedRunRef.current = null;
         setPinnedRun(null);
@@ -2552,11 +2416,7 @@ export default function App() {
     setLogState((current) => ({ ...current, loading: true, error: "" }));
     try {
       const request = workflowResumeRequest(workflowId, runId, resume ? { background: true, inputs } : options);
-      const response = await fetch(request.url, request.options);
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload.error || `Workflow API returned ${response.status}`);
-      }
+      const payload = await apiJson(request.path, { method: "POST", body: request.body, failure: workflowApiFailure });
       if (["running", "queued"].includes(payload.run?.status)) {
         setRunState({ running: false, workflowId, error: "", result: payload.run });
         recordWorkflowRun(workflows.find((workflow) => workflow.id === workflowId) ?? { id: workflowId }, payload.run);
@@ -2583,23 +2443,16 @@ export default function App() {
     if (!workflowId) return;
     const dryRun = options.dryRun !== false;
     try {
-      const response = await fetch(
-        apiUrl(`/workflows/${encodeURIComponent(workflowId)}/logs/prune`),
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            dryRun,
-            keepLast: options.keepLast ?? retentionSettings.keepLast,
-            keepDays: options.keepDays ?? retentionSettings.keepDays,
-            keepFailedDays: options.keepFailedDays ?? retentionSettings.keepFailedDays,
-          }),
+      const payload = await apiJson(`/workflows/${encodeURIComponent(workflowId)}/logs/prune`, {
+        method: "POST",
+        body: {
+          dryRun,
+          keepLast: options.keepLast ?? retentionSettings.keepLast,
+          keepDays: options.keepDays ?? retentionSettings.keepDays,
+          keepFailedDays: options.keepFailedDays ?? retentionSettings.keepFailedDays,
         },
-      );
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload.error || `Workflow API returned ${response.status}`);
-      }
+        failure: workflowApiFailure,
+      });
       const count = payload.runs?.length ?? 0;
       setTopBarNotice({
         type: dryRun ? "info" : "success",
@@ -2643,23 +2496,17 @@ export default function App() {
   async function createWorkflow(name, options = {}) {
     setCreateState({ saving: true, error: "" });
     try {
-      const response = await fetch(apiUrl("/workflows"), {
+      const payload = await apiJson("/workflows", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
+        body: {
           name,
           starter: options.starter || undefined,
           provider: options.provider || undefined,
           projectRoot: options.projectRoot,
           projectGrantId: options.projectGrantId || undefined,
-        }),
+        },
+        failure: workflowApiFailure,
       });
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload.error || `Workflow API returned ${response.status}`);
-      }
 
       const nextWorkflow = summarizeWorkflow(payload.workflow, dataDir);
       deletedWorkflowIdsRef.current.delete(nextWorkflow.id);
@@ -2681,10 +2528,8 @@ export default function App() {
       const session = documentSession(workflow.id);
       let document = session.rattishEditorStateRef.current?.document;
       if (!document) {
-        const response = await fetch(apiUrl(`/workflows/${encodeURIComponent(workflow.id)}/document`));
-        const payload = await response.json();
-        if (!response.ok) throw new Error(payload.error || `Editor API returned ${response.status}`);
-        document = session.rattishEditorStateRef.current?.document;
+        const payload = await apiJson(`/workflows/${encodeURIComponent(workflow.id)}/document`, { failure: editorApiFailure });
+        document =session.rattishEditorStateRef.current?.document;
         if (!document) {
           const draft = loadWorkflowDraft(workflow.sourcePath);
           document = draft ? { ...payload.document, source: draft.source, savedRevision: draft.savedRevision, savedSource: draft.savedSource, dirty: true } : payload.document;
@@ -2747,31 +2592,20 @@ export default function App() {
           grantId: window.goferDesktop?.workspace?.pathGrantForApi?.(bundlePath) || undefined,
         }
         : { bundleContent: await fileToBase64(file), filename: file.name };
-      const previewResponse = await fetch(apiUrl("/rattish/workflows/import/preview"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(bundleRequest),
+      const previewPayload = await apiJson("/rattish/workflows/import/preview", {
+        method: "POST", body: bundleRequest, failure: workflowApiFailure,
       });
-      const previewPayload = await previewResponse.json();
-      if (!previewResponse.ok) {
-        throw new Error(previewPayload.error || `Workflow API returned ${previewResponse.status}`);
-      }
       const preview = previewPayload.bundle;
       if (!await confirmAction({
         message: `Import "${preview.workflowName}" into ${projectNameFromPath(projectRoot)}?\n\n`
           + `${preview.files.length} workflow file${preview.files.length === 1 ? "" : "s"} will be added under .raticode.`,
+        details: preview.review ? <WorkflowImportReview review={preview.review} /> : null,
         confirmLabel: "Import workflow",
       })) return false;
       const projectGrantId = window.goferDesktop?.workspace?.pathGrantForApi?.(projectRoot) || undefined;
-      const importResponse = await fetch(apiUrl("/rattish/workflows/import"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...bundleRequest, projectRoot, projectGrantId }),
+      const importPayload = await apiJson("/rattish/workflows/import", {
+        method: "POST", body: { ...bundleRequest, projectRoot, projectGrantId }, failure: workflowApiFailure,
       });
-      const importPayload = await importResponse.json();
-      if (!importResponse.ok) {
-        throw new Error(importPayload.error || `Workflow API returned ${importResponse.status}`);
-      }
       const imported = summarizeWorkflow(importPayload.workflow, dataDir);
       deletedWorkflowIdsRef.current.delete(imported.id);
       setWorkflows((current) => [
@@ -2858,23 +2692,11 @@ export default function App() {
         await discoverProjectWorkflows(workflow.projectRoot);
       }
       const outputPath = workflowBundlePath(directory, workflow);
-      const response = await fetch(
-        apiUrl(workflowExportEndpoint(workflow)),
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            outputPath,
-            grantId: exportDialog.grantId || undefined,
-          }),
-        },
-      );
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload.error || `Workflow API returned ${response.status}`);
-      }
+      const payload = await apiJson(workflowExportEndpoint(workflow), {
+        method: "POST",
+        body: { outputPath, grantId: exportDialog.grantId || undefined },
+        failure: workflowApiFailure,
+      });
       setExportDialog({ directory: "", error: "", grantId: "", saving: false, workflow: null });
       setTopBarNotice({ type: "success", message: `Exported bundle to ${payload.bundlePath}` });
     } catch (error) {
@@ -2913,18 +2735,7 @@ export default function App() {
         activeWorkflow?.id === workflow.id ? emptyRunLog() : current,
       );
 
-      const response = await fetch(
-        apiUrl(
-          `/workflows/${encodeURIComponent(workflow.id)}`,
-        ),
-        {
-          method: "DELETE",
-        },
-      );
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload.error || `Workflow API returned ${response.status}`);
-      }
+      const payload = await apiJson(`/workflows/${encodeURIComponent(workflow.id)}`, { method: "DELETE", failure: workflowApiFailure });
 
       closeCodeFiles([workflow.sourcePath, ...Object.entries(workflowTabs).filter(([, tab]) => tab.workflowId === workflow.id).map(([path]) => path)]);
       saveWorkflowDraft(workflow.sourcePath, { dirty: false });
@@ -2981,20 +2792,9 @@ export default function App() {
         if (!renamedDocument || renamedDocument.error) return;
       }
 
-      const response = await fetch(
-        apiUrl(`/workflows/${encodeURIComponent(workflow.id)}/rename`),
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({ name: nextName.trim() }),
-        },
-      );
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload.error || `Workflow API returned ${response.status}`);
-      }
+      const payload = await apiJson(`/workflows/${encodeURIComponent(workflow.id)}/rename`, {
+        method: "POST", body: { name: nextName.trim() }, failure: workflowApiFailure,
+      });
 
       const renamed = summarizeWorkflow(payload.workflow, dataDir);
       deletedWorkflowIdsRef.current.delete(renamed.id);
@@ -3019,20 +2819,9 @@ export default function App() {
     if (!workflow) return;
 
     try {
-      const response = await fetch(
-        apiUrl(`/workflows/${encodeURIComponent(workflow.id)}/duplicate`),
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({}),
-        },
-      );
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload.error || `Workflow API returned ${response.status}`);
-      }
+      const payload = await apiJson(`/workflows/${encodeURIComponent(workflow.id)}/duplicate`, {
+        method: "POST", body: {}, failure: workflowApiFailure,
+      });
 
       const duplicated = summarizeWorkflow(payload.workflow, dataDir);
       deletedWorkflowIdsRef.current.delete(duplicated.id);
@@ -3119,12 +2908,16 @@ export default function App() {
   }));
 
   reviewWorkflowRunRef.current = reviewWorkflowRun;
+  // A workflow by ID, opening its project first when it isn't open.
+  async function findOrOpenWorkflow(workflowId, projectPath) {
+    const open = workflows.find(item => item.id === workflowId);
+    if (open || !projectPath) return open;
+    const payload = await openProjectAtPath(projectPath);
+    return payload?.discovered?.find(item => item.id === workflowId);
+  }
+
   async function reviewWorkflowRun(record) {
-    let target = workflows.find(item => item.id === record.workflowId);
-    if (!target && record.projectPath) {
-      const payload = await openProjectAtPath(record.projectPath);
-      target = payload?.discovered?.find(item => item.id === record.workflowId);
-    }
+    const target = await findOrOpenWorkflow(record.workflowId, record.projectPath);
     if (!target) { setTopBarNotice({ type: "error", message: "This workflow is unavailable. Reopen its project to review the run." }); return; }
     openWorkflowGraph(target);
     if (record.status === "submitting") return;
@@ -3170,6 +2963,8 @@ export default function App() {
     const state = rattishSessions[tab.workflowId];
     if (!target) return <div className="p-6" role="status">This workflow is unavailable. Open its project or refresh workflow discovery.<button type="button" onClick={() => loadWorkflows({ discoverProject: true, projectRoot: tab.projectRoot })}>Retry</button></div>;
     const document = state?.document;
+    // Until the document arrives, the graph drawn last time stands in, read-only.
+    const graphDocument = document ?? (rattishGraphIsValid(state?.cachedDocument) ? state.cachedDocument : null);
     const reviewingRun = pinnedRun?.workflowId === target.id;
     const snapshot = reviewingRun && logState.workflowId === target.id && logState.selectedRunId === pinnedRun.runId ? logState.graphSnapshot : null;
     const currentSourceMatchesRun = Boolean(
@@ -3186,12 +2981,16 @@ export default function App() {
         <span>{snapshot ? `Run snapshot · ${pinnedRun.runId}` : "This run has no saved graph snapshot. The current graph is shown without historical node status."}</span>
         <button type="button" className="ml-auto rounded px-2 py-1 text-brand hover:bg-slate-100" onClick={() => setPinnedRun(null)}>Current graph</button>
       </div> : <WorkflowHealthPanel doctorState={doctorState} workflow={target} />}
-      {state?.loading ? <div className="p-4" role="status">Loading workflow…</div> : null}
+      {state?.loading ? (graphDocument
+        ? <div className="px-4 py-1.5 text-xs text-muted" role="status">Updating the graph… You can edit it once it's up to date.</div>
+        : <div className="p-4" role="status">Loading workflow…</div>) : null}
       {state?.error ? <div className="p-3 text-red-700" role="alert">{state.error}<button type="button" onClick={() => reloadActiveRattishDocument(target.sourcePath, target)}>Retry</button></div> : null}
-      <ViewCrashBoundary name="Workflow graph" resetKey={visible}><Suspense fallback={<p role="status" className="p-4 text-sm">Loading graph...</p>}><DagCanvas
+      <ViewCrashBoundary name="Workflow graph" resetKey={visible}><Suspense fallback={<ViewSkeleton label="Loading the graph" shape="lines" />}><DagCanvas
         dataDir={dataDir} settings={settings}
-        workflow={snapshot ? autoLayoutWorkflow({ ...target, ...snapshot }) : rattishGraphWorkflow(target, document)} rattishDocument={snapshot ? null : document}
+        workflow={snapshot ? autoLayoutWorkflow({ ...target, ...snapshot }) : rattishGraphWorkflow(target, graphDocument)} rattishDocument={snapshot ? null : document}
         active={active}
+        triggerFocus={triggerFocus?.workflowId === target.id ? triggerFocus : null}
+        onTriggerFocusDone={clearTriggerFocus}
         readOnly={reviewingRun || !rattishGraphIsValid(document)}
         toolbarTarget={toolbarTarget}
         canvasOverlay={document && !rattishGraphIsValid(document) && !reviewingRun ? (
@@ -3221,6 +3020,7 @@ export default function App() {
         onStopRunLog={(runId) => stopWorkflowRunLog(target.id, runId)}
         onResumeRunLog={(runId, options) => resumeWorkflowRunLog(target.id, runId, options)}
         onRerunRunLog={(runId) => rerunWorkflowRunLog(target.id, runId)}
+        onAddRunToTestsLog={target.sourceFormat === "rattish" ? (runId) => addRunToTests(target.id, runId) : undefined}
         onRunFromNode={(nodeId) => runWorkflowFromNode(target, nodeId)}
         onSettingChange={changeSetting} onImportWorkflow={importWorkflow}
         onExportWorkflow={() => exportWorkflow(target)} onRunWorkflow={() => runWorkflowNow(target)}
@@ -3408,7 +3208,9 @@ export default function App() {
     const codeOpen = mainContent === EDITOR_CONTENT && studioView === "code" && Boolean(activeCodePath) && !workflowTabs[activeCodePath];
     const graphShown = graphShownNow();
     const graphHistory = graphShown ? documentSession(activeWorkflow.id).graphHistoryRef.current : EMPTY_GRAPH_HISTORY;
-    const keyed = keybindingPaletteItems(settings).map((item) => {
+    const searchHasResults = stepSearchResults(0);
+    const searchHistoryEmpty = !loadSearchHistory().length;
+    const keyed = keybindingPaletteItems(settings).filter(item => computerEnabled || item.commandId !== "voice.computer").map((item) => {
       const { commandId, scope } = item;
       if (commandId === "workflow.run") {
         return runnable.workflow
@@ -3420,10 +3222,14 @@ export default function App() {
         return { ...item, disabled: true, disabledReason: reason, detail: "In any app" };
       }
       if (scope === "terminal") return { ...item, disabled: true, disabledReason: "Press it in a terminal.", detail: "In a terminal" };
+      if (commandId === "editor.reopenClosedTab" && !rattishEditorRef.current?.closedTabCount?.()) return { ...item, disabled: true, disabledReason: "No closed tabs to reopen." };
       if (["file.save", "file.close", "editor.find"].includes(commandId) && !codeOpen) {
         return { ...item, disabled: true, disabledReason: "Open a file in the code editor first." };
       }
       if (scope === "graph" && !graphShown) return { ...item, disabled: true, disabledReason: "Show a workflow's graph first." };
+      if ((commandId === "search.nextResult" || commandId === "search.previousResult") && !searchHasResults) {
+        return { ...item, disabled: true, disabledReason: "Search has no results." };
+      }
       if (commandId === "graph.undo" || commandId === "graph.redo") {
         const entry = graphHistory[commandId === "graph.undo" ? "undo" : "redo"].at(-1);
         const verb = commandId === "graph.undo" ? "Undo" : "Redo";
@@ -3435,7 +3241,9 @@ export default function App() {
       !item.pluginId || pluginAvailable(settings.plugins, item.pluginId)
     )).map((item) => (item.pluginId && !pluginEnabled(settings.plugins, item.pluginId)
       ? { ...item, disabled: true, disabledReason: "It's hidden. Show it again in Settings > Plugins." }
-      : item));
+      : item.actionId === "search.clearHistory" && searchHistoryEmpty
+        ? { ...item, disabled: true, disabledReason: "There are no earlier searches to clear." }
+        : item));
     return [...keyed, ...actions];
   }
 
@@ -3474,6 +3282,11 @@ export default function App() {
     const action = item.actionId;
     if (action === "workflow.new") { setCreateState({ saving: false, error: "" }); setCreateDialogOpen(true); return; }
     if (action === "workflow.allRuns") { openWorkflowRuns(); return; }
+    if (action === "search.clearHistory") {
+      clearSearchHistory();
+      setTopBarNotice({ type: "info", message: "Cleared the Search box's earlier searches." });
+      return;
+    }
     if (action === "triggers.pause" || action === "triggers.resume") {
       const paused = action === "triggers.pause";
       void triggersApi.setPaused(paused).then(() => {
@@ -3570,7 +3383,7 @@ export default function App() {
           }}>Save</button>
         </div>
       </Dialog> : null}
-      <GlobalToolbar
+      <GlobalToolbar {...computerWakeToolbar}
         projectError={projectError}
         activeCodeDocument={activeCodeDocumentState}
         activeCodePath={activeCodePath}
@@ -3593,6 +3406,7 @@ export default function App() {
         onToggleTheme={() => changeSetting("appearance.theme", theme === "dark" ? "light" : "dark")}
         onMenuAction={runGlobalMenuAction}
       />
+      {computerNotice ? <ComputerVoiceNotice {...computerNotice} /> : null}
       <div className="studio-panes relative flex h-full min-h-0 min-w-0 flex-1 overflow-hidden" data-project-side={settings.layout.projectPaneSide} data-assistant-side={settings.layout.assistantPaneSide} data-compact-pane={compactPane || undefined}>
       <CompactPaneCover
         pane={compactPane}
@@ -3608,6 +3422,7 @@ export default function App() {
         mainProjectRoot={Object.entries(lastWorktreeByProject).find(([, root]) => samePath(root, activeProjectRoot))?.[0] || activeProjectRoot}
         activeWorkflowId={activeWorkflow?.id}
         loading={loadState.loading}
+        checking={Boolean(loadState.checking)}
         openingProjectRoot={openingProjectRoot}
         runRecords={runRegistry.records}
         runStatesById={runStatesById}
@@ -3673,13 +3488,7 @@ export default function App() {
 
       <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-x border-line bg-[#f9fbfd]">
             <BrowserMediaBar viewedTabs={[...viewedCodePaths, ...viewedBrowserMedia(viewedBrowserPaths, browserTabs)]} />
-            {phoneLocks.length ? (
-              <div role="alert" aria-label="Locked phone" className="flex shrink-0 items-center gap-2 border-b border-red-300 bg-red-50 px-3 py-1.5 text-xs text-ink dark:bg-red-950 dark:text-red-100">
-                <ShieldAlert aria-hidden="true" className="shrink-0 text-red-700 dark:text-red-300" size={14} />
-                <span className="min-w-0 flex-1">{phoneLockNotice(phoneLocks)}</span>
-                <button className="rounded-md bg-brand-solid px-2.5 py-1 font-semibold text-on-brand hover:opacity-90" type="button" onClick={() => { setSettingsCategory("devices"); setSettingsOpen(true); }}>Review</button>
-              </div>
-            ) : null}
+            <LockedDeviceNotice locks={phoneLocks} onReview={() => { setSettingsCategory("devices"); setSettingsOpen(true); }} />
             {!browserContentOpen && hiddenBrowserApproval ? (
               <div role="alert" className="flex shrink-0 items-center gap-2 border-b border-amber-300 bg-amber-50 px-3 py-1.5 text-xs text-ink dark:bg-amber-950 dark:text-amber-100">
                 <Bot aria-hidden="true" className="shrink-0 text-amber-800" size={14} />
@@ -3692,10 +3501,10 @@ export default function App() {
                 <strong>Draft recovery: </strong>{rattishEditorState.recoveryWarning}
               </div>
             ) : null}
-        {secondBrainOpen ? <ViewCrashBoundary name="Second Brain"><Suspense fallback={<p role="status" className="p-4 text-sm text-muted">Loading Second Brain...</p>}><SecondBrainWorkspace assistant={settings.assistant} memorySettings={settings.memory} onClose={showEditorContent} /></Suspense></ViewCrashBoundary> : null}
-        {kanbanOpen ? <ViewCrashBoundary name="Kanban"><Suspense fallback={<p role="status" className="p-4 text-sm text-muted">Loading the board...</p>}><KanbanWorkspace /></Suspense></ViewCrashBoundary> : null}
-        {postsOpen ? <ViewCrashBoundary name="Posts"><Suspense fallback={<p role="status" className="p-4 text-sm text-muted">Loading posts...</p>}><SocialPostsWorkspace /></Suspense></ViewCrashBoundary> : null}
-        {workflowRunsOpen ? <ViewCrashBoundary name="Workflow runs"><Suspense fallback={<p role="status" className="p-4 text-sm text-muted">Loading workflow runs...</p>}><WorkflowRunsView request={workflowRunsRequest} onAskRem={run => askRemAboutRunFailure({ workflowId: run.workflowId, runId: run.id })} onOpenRun={run => void reviewWorkflowRun(reviewRecord(run))} onClose={showEditorContent} /></Suspense></ViewCrashBoundary> : null}
+        {secondBrainOpen ? <ViewCrashBoundary name="Second Brain"><Suspense fallback={<ViewSkeleton label="Loading Second Brain" shape="split" />}><SecondBrainWorkspace assistant={settings.assistant} memorySettings={settings.memory} onClose={showEditorContent} /></Suspense></ViewCrashBoundary> : null}
+        {kanbanOpen ? <ViewCrashBoundary name="Kanban"><Suspense fallback={<KanbanOutline />}><KanbanWorkspace /></Suspense></ViewCrashBoundary> : null}
+        {postsOpen ? <ViewCrashBoundary name="Posts"><Suspense fallback={<ViewSkeleton label="Loading posts" shape="rows" />}><SocialPostsWorkspace /></Suspense></ViewCrashBoundary> : null}
+        {workflowRunsOpen ? <ViewCrashBoundary name="Workflow runs"><Suspense fallback={<ViewSkeleton label="Loading workflow runs" shape="rows" />}><WorkflowRunsView request={workflowRunsRequest} onAskRem={run => askRemAboutRunFailure({ workflowId: run.workflowId, runId: run.id })} onOpenRun={run => void reviewWorkflowRun(reviewRecord(run))} onOpenTrigger={item => void openTriggerInStudio(item)} onClose={showEditorContent} /></Suspense></ViewCrashBoundary> : null}
         {remHomeOpen ? <RemSlot host={remHost} /> : null}
         <div className={`${editorContentOpen ? "flex" : "hidden"} min-h-0 flex-1 flex-col`}>
             {!workflowTabs[activeCodePath] && (activeCodePath || sidebarActivity !== "workflows") && topBarNotice?.message ? (
@@ -3704,7 +3513,7 @@ export default function App() {
               </div>
             ) : null}
             <ViewCrashBoundary name="Editor" resetKey={editorContentOpen}>
-            <Suspense fallback={<p role="status" className="p-4 text-sm text-muted">Loading editor...</p>}>
+            <Suspense fallback={<ViewSkeleton label="Loading the editor" shape="split" />}>
             <CodeWorkspace
               active={editorContentOpen}
               activePath={activeCodePath}
@@ -3716,7 +3525,7 @@ export default function App() {
               previewPath={previewCodePath}
               recentPaths={recentCodePaths}
               emptyContent={sidebarActivity === "workflows" ? <EmptyWorkspace
-                error={loadState.error} loading={loadState.loading} notice={topBarNotice} projectRoot={activeProjectRoot}
+                checking={Boolean(loadState.checking)} error={loadState.error} loading={loadState.loading} notice={topBarNotice} projectRoot={activeProjectRoot}
                 onCreate={() => { setCreateState({ saving: false, error: "" }); setCreateDialogOpen(true); }}
                 onImport={importWorkflow} onOpenAssistant={() => { setAssistantPaneVisible(true); setAssistantFocusRequest(value => value + 1); }}
                 onOpenProject={() => void openProjectFolder()} onOpenSettings={() => setSettingsOpen(true)}
@@ -3740,6 +3549,7 @@ export default function App() {
               onAskRemAboutPage={askRemAboutPage}
               onClosePath={closeCodeFile}
               onClosePaths={closeCodeFiles}
+              onReopenClosedTab={record => reopenCodeTab(record, { workflows, showEditor: showEditorContent, setWorkflowTabs, setCodeOpenPaths, setActiveCodePath, setActiveWorkflowId, setCodeEditorOpened, setStudioView })}
               saveBeforeClosePaths={[...terminalEditorRequestsRef.current.keys()]}
               onDocumentStateChange={(nextState, path) => {
                 const target = workflows.find(item => samePath(item.sourcePath, path)) ?? codeWorkspaceWorkflow;
@@ -3778,7 +3588,7 @@ export default function App() {
             to a window of its own (BrowserWindowHost). */}
         <div className={`${browserContentOpen ? "flex" : "hidden"} min-h-0 flex-1 flex-col`}>
             <ViewCrashBoundary name="Browser" resetKey={browserContentOpen}>
-            <Suspense fallback={<p role="status" className="p-4 text-sm text-muted">Loading browser...</p>}>
+            <Suspense fallback={<ViewSkeleton label="Loading the browser" shape="lines" />}>
             <BrowserWindowHost onPoppedOutChange={setBrowserPoppedOut}>
             <CodeWorkspace
               ref={browserWorkspaceRef}
@@ -3821,6 +3631,7 @@ export default function App() {
             // Use this model edits the step like the graph editor, so the graph stays
             // valid and triggers ask for approval again.
             onUseModel: (mutations) => mutateActiveRattish(mutations),
+            caseFromRun: testsCaseFromRun,
           }}
           runsProps={{ records: visibleRunRecords, projectPath: activeProjectRoot, onAskRem: (record) => askRemAboutRunFailure({ workflowId: record.workflowId, runId: record.runId }), onReview: reviewWorkflowRun, onStop: runRegistry.stop, onRefresh: runRegistry.refresh, loading: runRegistry.loading, connectionError: runRegistry.error }}
           changesProps={{
@@ -3896,12 +3707,15 @@ export default function App() {
       ) : null}
 
       {settingsOpen ? (
-        <Suspense fallback={<p role="status">Loading settings...</p>}>
+        <Suspense fallback={<div className="fixed right-3 top-[58px] z-[120] flex h-[min(650px,calc(100vh-72px))] w-[min(780px,calc(100vw-24px))] overflow-clip rounded-xl border border-line bg-white shadow-panel">
+          <ViewSkeleton label="Loading settings" shape="split" /></div>}>
         <SettingsPopover
           initialCategory={settingsCategory}
           categoryRequest={settingsCategoryRequest}
           initialBrowserSection={settingsBrowserSection}
           initialReveal={settingsReveal}
+          saveFailures={saveFailures}
+          onSave={saveSettingsNow}
           dataDir={dataDir}
           open
           settings={settings}
@@ -3930,8 +3744,8 @@ export default function App() {
           onResizeStart={(event) => startPaneResize(event, { max: 520, min: 300, width: chatPaneWidth, onResize: (width) => changeSetting("layout.assistantPaneWidth", width) })}
           onResizeKeyDown={(event) => handlePaneResizeKeyDown(event, { defaultValue: 380, max: 520, min: 300, onResize: (width) => changeSetting("layout.assistantPaneWidth", width), width: chatPaneWidth })}
         >
-          <ViewCrashBoundary name="Rem settings"><Suspense fallback={<p role="status" className="p-4 text-sm text-muted">Loading Rem settings...</p>}>
-            <RemSettingsPane onBack={() => setRemSettingsOpen(false)} onAddRem={() => remHomeProps.onOpenSettings({ selectors: ["#settings-rems-add", "#settings-rems"] })} />
+          <ViewCrashBoundary name="Rem settings"><Suspense fallback={<ViewSkeleton label="Loading Rem settings" shape="rows" />}>
+            <RemSettingsPane chatEnabled={remPluginOn} onBack={() => setRemSettingsOpen(false)} onAddRem={() => remHomeProps.onOpenSettings({ selectors: ["#settings-rems-add", "#settings-rems"] })} />
           </Suspense></ViewCrashBoundary>
         </RemSidePane> : null}
       {sidePaneShowsConversations && assistantPaneVisible ? <RemSidePane
@@ -3939,7 +3753,7 @@ export default function App() {
           onResizeStart={(event) => startPaneResize(event, { max: 520, min: 300, width: chatPaneWidth, onResize: (width) => changeSetting("layout.assistantPaneWidth", width) })}
           onResizeKeyDown={(event) => handlePaneResizeKeyDown(event, { defaultValue: 380, max: 520, min: 300, onResize: (width) => changeSetting("layout.assistantPaneWidth", width), width: chatPaneWidth })}
         >
-          <ViewCrashBoundary name="Conversations"><Suspense fallback={<p role="status" className="p-4 text-sm text-muted">Loading conversations...</p>}>
+          <ViewCrashBoundary name="Conversations"><Suspense fallback={<ViewSkeleton label="Loading conversations" shape="rows" />}>
             <RemConversations onShowThreads={() => setThreadsRequested(true)} onOpenLink={remHomeProps.onOpenLink} />
           </Suspense></ViewCrashBoundary>
         </RemSidePane> : null}
@@ -3949,6 +3763,9 @@ export default function App() {
         <ChatPane
           onShowRem={remPaneLayout && !remHomeOpen && threadsRequested ? () => setThreadsRequested(false) : undefined}
           onShowConversations={remHomeOpen && remPluginOn && threadsRequested ? () => setThreadsRequested(false) : undefined}
+          computerStartRef={computerEnabled ? computerStartRef : null}
+          onComputerProviderProblem={() => remChatProps.onOpenSettings({ selectors: ['[data-setting-row="computerProvider"] select'] })}
+          onComputerNotice={setComputerNotice} onComputerWakeState={setComputerWakeState}
           composerFocusRequest={assistantFocusRequest}
           memorySettings={settings.memory}
           agentBrowser={settings.browser.agentBrowser}
@@ -3994,7 +3811,7 @@ export default function App() {
         </ViewCrashBoundary>
       </div>
       </div>
-      {remMounted && remPluginOn && remHost ? createPortal(<ViewCrashBoundary name="Rem" resetKey={remHomeOpen}><Suspense fallback={<p role="status" className="p-4 text-sm text-muted">Loading Rem...</p>}><RemHomeWorkspace {...remHomeProps} /></Suspense></ViewCrashBoundary>, remHost) : null}
+      {remMounted && remPluginOn && remHost ? createPortal(<ViewCrashBoundary name="Rem" resetKey={remHomeOpen}><Suspense fallback={<ViewSkeleton label="Loading Rem" shape="chat" />}><RemHomeWorkspace {...remHomeProps} /></Suspense></ViewCrashBoundary>, remHost) : null}
       {runPreview ? (
         <Suspense fallback={null}><RunPreviewDialog
           plan={runPreview.plan}
@@ -4060,6 +3877,7 @@ export default function App() {
       <TextZoomBar value={textZoom} />
       {confirmDialog}
       {aboutOpen ? <AboutRaticodeDialog onClose={() => setAboutOpen(false)} /> : null}
+      <BackendRestartOverlay />
       {whatsNewDialog ? <Suspense fallback={null}><WhatsNewDialog since={whatsNewDialog.since} version={whatsNewDialog.version} onClose={closeWhatsNew} /></Suspense> : null}
     </main>
   );
@@ -4269,16 +4087,7 @@ export function workflowPlanRequest(workflowId, triggerContext = {}, parameters 
   if (Object.keys(parameters ?? {}).length > 0) {
     body.inputs = parameters;
   }
-  return {
-    url: apiUrl(`/workflows/${encodeURIComponent(workflowId)}/plan`),
-    options: {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(body),
-    },
-  };
+  return postRequest(`/workflows/${encodeURIComponent(workflowId)}/plan`, body);
 }
 
 export function workflowRunRequest(
@@ -4294,16 +4103,7 @@ export function workflowRunRequest(
   if (Object.keys(parameters ?? {}).length > 0) {
     body.inputs = parameters;
   }
-  return {
-    url: apiUrl(`/workflows/${encodeURIComponent(workflowId)}/run`),
-    options: {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(body),
-    },
-  };
+  return postRequest(`/workflows/${encodeURIComponent(workflowId)}/run`, body);
 }
 
 export function runFromNotice(plan = {}) {
@@ -4343,16 +4143,7 @@ export function savedInputValues(values, specs = {}) {
 }
 
 export function workflowRerunRequest(workflowId, runId, inputs = {}) {
-  return {
-    url: apiUrl(`/rattish/runs/${encodeURIComponent(runId)}/rerun`),
-    options: {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ workflowId, background: true, inputs }),
-    },
-  };
+  return postRequest(`/rattish/runs/${encodeURIComponent(runId)}/rerun`, { workflowId, background: true, inputs });
 }
 
 export function workflowResumeRequest(
@@ -4360,35 +4151,32 @@ export function workflowResumeRequest(
   runId,
   { background, force = false, fromNode = null, onlyNode = null, skipCache = false, triggerContext = {}, inputs = {} } = {},
 ) {
-  return {
-    url: apiUrl(
-      `/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/resume`,
-    ),
-    options: {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(
-        background
-          ? { background, ...(Object.keys(inputs ?? {}).length ? { inputs } : {}) }
-          : { force, fromNode, onlyNode, skipCache, triggerContext },
-      ),
-    },
-  };
+  return postRequest(
+    `/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/resume`,
+    background
+      ? { background, ...(Object.keys(inputs ?? {}).length ? { inputs } : {}) }
+      : { force, fromNode, onlyNode, skipCache, triggerContext },
+  );
 }
 
-// `details` adds node outputs and run events to a selected run's log.
-export function workflowLogUrls(workflowId, runId = null, { details = false } = {}) {
+// API paths of a workflow's newest log and, given a run, that run's log. `details` adds
+// node outputs and run events to a selected run's log.
+export function workflowLogPaths(workflowId, runId = null, { details = false } = {}) {
   const encodedWorkflowId = encodeURIComponent(workflowId);
   const selectedParams = new URLSearchParams({ details: details ? "1" : "0" });
   return {
-    latest: apiUrl(`/workflows/${encodedWorkflowId}/logs/latest`),
-    selected: runId
-      ? `${apiUrl(
-          `/workflows/${encodedWorkflowId}/logs/${encodeURIComponent(runId)}`,
-        )}?${selectedParams}`
-      : null,
+    latest: `/workflows/${encodedWorkflowId}/logs/latest`,
+    selected: runId ? `/workflows/${encodedWorkflowId}/logs/${encodeURIComponent(runId)}?${selectedParams}` : null,
+  };
+}
+
+// A JSON POST to the API: its path and body for apiJson, and its url and options for fetch.
+function postRequest(path, body) {
+  return {
+    path,
+    body,
+    url: apiUrl(path),
+    options: { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
   };
 }
 

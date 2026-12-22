@@ -52,7 +52,9 @@ jobs:
       - name: Check starter workflows and their test sets
         run: uv run --locked pytest tests/integration/test_starter_workflows.py -v -s -p no:cacheprovider
 
-      - name: Audit all locked Python platform dependencies
+      # Also fails when GeckoView or Electron misses a security release that
+      # shipped over a day ago (scripts/engine_releases.py), or a feed is unreadable.
+      - name: Audit locked Python dependencies and browser engine releases
         run: uv run --locked python scripts/audit-dependencies.py
 
       - name: Verify package versions agree

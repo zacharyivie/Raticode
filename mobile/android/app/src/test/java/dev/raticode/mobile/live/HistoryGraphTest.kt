@@ -121,6 +121,8 @@ class HistoryGraphTest {
         val graph = SourceControl.parseHistory(JSONObject(javaClass.getResource("/desktop/source-control-history.json")!!.readText()))
         assertEquals(listOf(UnavailableRef("refs/heads/task-branch", "task-branch", "local")), graph.unavailable)
         assertEquals(listOf("Show history while a worker is busy", "First commit"), graph.commits.map { it.subject })
+        // The Rem whose task made a commit, from the desktop's records; blank for a commit with none.
+        assertEquals(listOf("", "Cody"), graph.commits.map { it.rem })
         assertEquals("1 branch isn't shown yet: task-branch. Its newest commit is still with a worker.", SourceControl.unavailableNote(graph.unavailable))
         // The desktop's gitHistoryGraph.test.mjs cases, word for word.
         fun refs(vararg pairs: Pair<String, String>) = pairs.map { (name, type) -> UnavailableRef("refs/x/$name", name, type) }

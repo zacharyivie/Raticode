@@ -182,7 +182,7 @@ private fun SourceGate(client: LiveClient, key: String, loading: String, content
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 LinearProgressIndicator(Modifier.fillMaxWidth()); Note("Checking what your desktop supports…")
             }
-        else -> DesktopGate(client, key, loading, content)
+        else -> DesktopGate(client, key, loading, content = content)
     }
 }
 
@@ -492,6 +492,7 @@ private fun HistoryRow(row: HistoryGraph.Row, refs: Map<String, SourceRef>, grap
     val detached = c.isHead && labels.none { it.current }
     val spoken = buildString {
         append(c.subject); append(", by ${c.author}, ${whenText(c.at, past = true)}, commit ${c.short}")
+        if (c.rem.isNotBlank()) append(", made by ${c.rem}'s task")
         SourceControl.commitStats(c)?.let { append(", ${it.label}") }
         if (labels.isNotEmpty()) append(", " + labels.joinToString { (if (it.type == "tag") "tag " else "branch ") + it.name + if (it.current) " (current)" else "" })
         if (c.isHead) append(", checked out")
@@ -502,7 +503,9 @@ private fun HistoryRow(row: HistoryGraph.Row, refs: Map<String, SourceRef>, grap
             verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(c.subject.ifBlank { "(no message)" }, style = MaterialTheme.typography.bodyMedium, fontWeight = if (c.isHead) FontWeight.SemiBold else FontWeight.Normal,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
-            if (labels.isNotEmpty() || detached) FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            if (labels.isNotEmpty() || detached || c.rem.isNotBlank()) FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                // The Rem whose task made it, as the desktop's history row shows it.
+                if (c.rem.isNotBlank()) Box(Modifier.testTag("commitRem")) { Pill(c.rem, Tone.PLAIN, small = true, mark = "@") }
                 if (detached) Pill("HEAD", Tone.LOCAL, small = true, mark = "◉")
                 labels.forEach { ref ->
                     val tone = when (ref.type) { "remote" -> Tone.REMOTE; "tag" -> Tone.TAG; else -> Tone.LOCAL }

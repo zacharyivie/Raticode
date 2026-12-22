@@ -138,6 +138,23 @@ class UrllibHttpClient:
                 # Paths and headers can contain credentials even without a
                 # declared secret reference, and callers persist error messages.
                 raise http.client.InvalidURL("Invalid HTTP request URL path") from None
+            except ssl.SSLCertVerificationError as exc:
+                # TLS errors subclass ValueError, so they must be caught before it.
+                # OpenSSL's reason names the check that failed and never the
+                # request's path or headers.
+                # (errno, message) keeps str() to the message alone.
+                reason = getattr(exc, "verify_message", None) or getattr(exc, "reason", None)
+                raise ssl.SSLCertVerificationError(
+                    exc.errno,
+                    "The server's HTTPS certificate couldn't be verified"
+                    + (f": {reason}" if reason else ""),
+                ) from None
+            except ssl.SSLError as exc:
+                reason = getattr(exc, "reason", None)
+                raise ssl.SSLError(
+                    exc.errno,
+                    "The HTTPS connection to the server failed" + (f": {reason}" if reason else ""),
+                ) from None
             except ValueError:
                 # Also covers invalid methods, header names/values and encoding.
                 raise ValueError("Invalid HTTP request method, headers or encoding") from None

@@ -1,5 +1,27 @@
 package dev.raticode.mobile.ui
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -69,11 +91,13 @@ internal fun MessageAttachments(files: List<RemFile>, messageId: String? = null)
 /**
  * Files a Rem message or a worker's reply links to, grouped like attachments. Linked pictures download by themselves
  * through the same checks as a tapped link, so they show as thumbnails and open as one set; other files, and pictures
- * the computer won't send, open the usual sheet when tapped.
+ * the computer won't send, open the usual sheet when tapped. [compact], as Rem's conversations show files, lists them
+ * as small chips that fetch nothing until tapped, with Show previews to see them as tiles and Hide previews to fold
+ * them back.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun LinkedFileTiles(files: List<RemLinkedFile>, source: LinkSource?) {
+internal fun LinkedFileTiles(files: List<RemLinkedFile>, source: LinkSource?, compact: Boolean = false) {
     val links = LocalChatLinks.current
     val host = LocalAttachments.current
     val copies = host?.linkCopies?.invoke().orEmpty()
@@ -85,6 +109,27 @@ internal fun LinkedFileTiles(files: List<RemLinkedFile>, source: LinkSource?) {
     }
     var viewing by remember(files) { mutableStateOf<String?>(null) }
     val openLink = { file: RemLinkedFile -> if (source != null) links?.open(file.link, source) }
+    var previews by rememberSaveable(files.map { it.link.destination }) { mutableStateOf(false) }
+    // Previews show more than a chip only for pictures and videos.
+    val toggle: @Composable () -> Unit = {
+        if (compact && groups.pictures.isNotEmpty()) TextButton(onClick = { previews = !previews }, contentPadding = PaddingValues(horizontal = 8.dp),
+            modifier = Modifier.heightIn(min = 40.dp).testTag("remFilePreviews").semantics { stateDescription = if (previews) "Expanded" else "Collapsed" }) {
+            Icon(if (previews) ThreadIcons.ChevronUp else ThreadIcons.Image, null, Modifier.size(14.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(if (previews) "Hide previews" else "Show previews", style = MaterialTheme.typography.labelMedium)
+        }
+    }
+    if (compact && !previews) {
+        FlowRow(Modifier.testTag("remLinkedFiles"), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp),
+            itemVerticalAlignment = Alignment.CenterVertically) {
+            files.forEach { file ->
+                LinkedFileChip(file) { if (pictures.any { it.key == file.link.destination }) viewing = file.link.destination else openLink(file) }
+            }
+            toggle()
+        }
+        viewing?.let { key -> if (host != null) PictureSetViewer(host, pictures, key) { viewing = null } }
+        return
+    }
     Column(Modifier.testTag("remLinkedFiles"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (groups.pictures.isNotEmpty()) FlowRow(Modifier.testTag("attachmentGrid"), horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -100,8 +145,25 @@ internal fun LinkedFileTiles(files: List<RemLinkedFile>, source: LinkSource?) {
                     onOpen = { openLink(file) }, wide = true)
             }
         }
+        toggle()
     }
     viewing?.let { key -> if (host != null) PictureSetViewer(host, pictures, key) { viewing = null } }
+}
+
+/** One linked file as a small chip: its file type's badge and its name. Tapping it opens the file as a tile would. */
+@Composable
+private fun LinkedFileChip(file: RemLinkedFile, onOpen: () -> Unit) {
+    val ink = LocalContentColor.current
+    val meta = "${FileKinds.label(file.name)} · ${fileBytes(file.size)}"
+    Surface(shape = RoundedCornerShape(8.dp), color = ink.copy(alpha = .07f), border = BorderStroke(1.dp, ink.copy(alpha = .22f)),
+        modifier = Modifier.testTag("remFileChip")) {
+        Row(Modifier.heightIn(min = 40.dp).clickable(onClickLabel = "Preview", role = Role.Button, onClick = onOpen)
+            .semantics { contentDescription = "${file.name}, $meta" }.padding(start = 4.dp, end = 10.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            KindIcon(file.name, Modifier.size(26.dp).clip(RoundedCornerShape(5.dp)))
+            Text(file.name, Modifier.widthIn(max = 180.dp), style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
 }
 
 /** A linked picture or video in the grid: fetched without a tap where the computer allows it, then its thumbnail. */

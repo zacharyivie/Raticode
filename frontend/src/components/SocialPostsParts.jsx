@@ -2,6 +2,7 @@ import { useId, useState } from "react";
 import { AlertTriangle, CheckCircle2, CircleSlash, Eye, EyeOff, Minus, Plus, RefreshCw, X } from "lucide-react";
 import { ACCOUNT_STATUS } from "../lib/socialPlatforms.js";
 import { normalizeDomain } from "../lib/socialApi.js";
+import { clamp } from "../lib/numbers.js";
 
 // Small building blocks shared by the Posts board, editor and Accounts page.
 
@@ -47,14 +48,13 @@ export function Switch({ label, description, checked, disabled, onChange }) {
 export function Stepper({ label, value, min = 0, max = 10_000, step = 1, unit, disabled, onCommit }) {
   const [draft, setDraft] = useState(null);
   const id = useId();
-  const clamp = number => Math.min(max, Math.max(min, number));
   const commit = () => {
     if (draft == null) return;
     const number = Number.parseInt(draft, 10);
     setDraft(null);
-    if (Number.isFinite(number) && clamp(number) !== value) onCommit(clamp(number));
+    if (Number.isFinite(number) && clamp(number, min, max) !== value) onCommit(clamp(number, min, max));
   };
-  const bump = delta => { setDraft(null); const next = clamp((Number(value) || 0) + delta); if (next !== value) onCommit(next); };
+  const bump = delta => { setDraft(null); const next = clamp((Number(value) || 0) + delta, min, max); if (next !== value) onCommit(next); };
   return <div className="sp-stepper">
     <label htmlFor={id}>{label}</label>
     <div className="sp-stepper-box">

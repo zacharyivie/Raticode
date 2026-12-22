@@ -54,9 +54,11 @@ from gofer.rattish.trigger_defaults import DEFAULT_DEBOUNCE_SECONDS as DEFAULT_D
 from gofer.rattish.trigger_defaults import DEFAULT_MAX_RUN_SECONDS as DEFAULT_MAX_RUN_SECONDS
 from gofer.rattish.trigger_defaults import DEFAULT_MISSED as DEFAULT_MISSED
 from gofer.rattish.trigger_defaults import DEFAULT_OVERLAP as DEFAULT_OVERLAP
-from gofer.rattish.trigger_defaults import MAX_RUN_SECONDS_CEILING, format_run_time
+from gofer.rattish.trigger_defaults import MAX_RUN_SECONDS_CEILING
 from gofer.rattish.workspaces import list_registered_workflows
 from gofer.utils.cron_times import next_cron_time
+from gofer.utils.duration_text import format_run_time
+from gofer.utils.list_text import and_list
 
 TriggerKind = Literal["cron", "file", "webhook"]
 TRIGGER_KINDS: tuple[str, ...] = ("cron", "file", "webhook")
@@ -593,7 +595,7 @@ def _cron_days_words(field: str) -> str | None:
     if not days:
         return None
     short = [_DAY_WORDS[day][:3] for day in days]
-    return f"Every {', '.join(short[:-1])} and {short[-1]}"
+    return f"Every {and_list(short)}"
 
 
 def describe_cron(expression: str) -> str:

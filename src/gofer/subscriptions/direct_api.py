@@ -208,7 +208,7 @@ class DirectApiSubscription(Subscription):
 
 class OpenAiApiSubscription(DirectApiSubscription):
     subscription_name = "openai_api"
-    default_model = "gpt-5-mini"
+    default_model = "gpt-6.1-terra"
 
     def _request(
         self,
@@ -278,11 +278,17 @@ class AnthropicApiSubscription(DirectApiSubscription):
             "messages": [{"role": "user", "content": prompt}],
         }
         body.update(_safe_provider_options(settings.provider_options))
+        preview = (
+            body["model"] == "claude-opus-5"
+            and body.get("speed") == "fast"
+            and bool(settings.speed_models())
+        )
         return HttpRequest(
             method="POST",
             url=f"{base_url}/messages",
             headers={
                 "x-api-key": api_key,
+                **({"anthropic-beta": "fast-mode-2026-02-01"} if preview else {}),
                 "anthropic-version": str(
                     settings.provider_options.get("anthropic_version") or "2023-06-01"
                 ),

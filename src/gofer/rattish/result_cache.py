@@ -44,6 +44,7 @@ from typing import Any
 from gofer.rattish.contracts import canonical_json_bytes, json_fingerprint
 from gofer.rattish.workflow_id import WORKFLOW_ID_PATTERN, validate_workflow_id
 from gofer.utils.atomic_output import atomic_binary_output, mkdir_without_links
+from gofer.utils.regular_files import read_regular
 
 CACHE_FOLDER = "rattish-cache"
 CACHEABLE_NODE_TYPES = frozenset({"common-llm-task", "jev"})
@@ -238,19 +239,10 @@ class ResultCache:
         now: datetime | None = None,
     ) -> CachedResult | None:
         """The saved answer for this key, if it is younger than ``duration_seconds``."""
-        path = self._entry_path(workflow_id, key)
-        try:
-            descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        except OSError:
-            return None
-        try:
-            with os.fdopen(descriptor, "rb") as handle:
-                if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                    return None
-                raw = handle.read(MAX_ENTRY_BYTES + 1)
-        except OSError:
-            return None
-        if len(raw) > MAX_ENTRY_BYTES:
+        # The data folder may be one a turn can write: a link or FIFO named like an
+        # entry is a miss, never followed or waited on.
+        raw = read_regular(self._entry_path(workflow_id, key), MAX_ENTRY_BYTES)
+        if raw is None or len(raw) > MAX_ENTRY_BYTES:
             return None
         try:
             document = json.loads(raw)

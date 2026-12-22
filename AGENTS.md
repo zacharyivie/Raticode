@@ -143,6 +143,12 @@ npm run test:serial   # everything in one process
   that `benchmarks/README.md` doesn't name by file name prints with
   `(benchmark benchmarks/README.md doesn't name)`. Point the import at the code
   that replaced it or delete the file; describe a kept benchmark in the README.
+- It also fails on copied functions: a function, method or nested function in
+  `src/gofer` of five or more lines (docstring left out) whose parameters and
+  body match another one's, by AST with the docstring dropped, prints with
+  `(same body as <file>:<line>)`. Give the code one home and call it from both
+  places. A pair kept on purpose goes in the script's `SAME_BODY_KEPT` with a
+  reason, not in the allowlist file.
 - Commit messages carry no `Co-Authored-By` line for an AI tool and no
   "Generated with ..." line, even when your tool adds one by default.
   `scripts/check-commit-messages.py` fails on them; amend or reword those

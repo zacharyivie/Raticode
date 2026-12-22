@@ -10,7 +10,7 @@ import shutil
 import stat
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -388,11 +388,46 @@ def list_registered_workflows(
 ) -> tuple[RegisteredWorkflow, ...]:
     registry_root = (registry_dir or get_data_dir()).expanduser().resolve()
     document = _read_registry(registry_root)
-    workflows = [_registered_workflow(item) for item in document["workflows"]]
-    workflows = [
-        workflow for workflow in workflows if _registered_workflow_is_in_workspace(workflow)
-    ]
+    workflows = []
+    # Many registrations share a project; its folder is resolved once per listing. The
+    # link checks on each workflow's own folder and file still run for every entry.
+    project_roots: dict[Path, Path] = {}
+    for item in document["workflows"]:
+        workflow = _registered_workflow(item)
+        project = workflow.project_root
+        if project not in project_roots:
+            project_roots[project] = project.expanduser().resolve()
+        if _registered_workflow_is_in_workspace(
+            workflow, resolved_project_root=project_roots[project]
+        ):
+            workflows.append(workflow)
     return tuple(sorted(workflows, key=lambda item: (str(item.project_root), item.workflow_id)))
+
+
+@dataclass(frozen=True, slots=True)
+class RegistrySnapshot:
+    """One listing of the registry, shared by the compiles of a single request.
+
+    Opening a project compiles every workflow it found, and each compile looks its
+    source up in the registry several times. Reading the registry once and passing
+    this along keeps that to one read. Take a new one per request, so a registration
+    whose folder became a link since is refused again.
+    """
+
+    workflows: tuple[RegisteredWorkflow, ...]
+    by_entrypoint: Mapping[Path, RegisteredWorkflow]
+
+    @classmethod
+    def read(cls, registry_dir: Path | None = None) -> RegistrySnapshot:
+        workflows = list_registered_workflows(registry_dir=registry_dir)
+        by_entrypoint: dict[Path, RegisteredWorkflow] = {}
+        for workflow in workflows:
+            # The first match wins, as in a lookup over the sorted listing.
+            by_entrypoint.setdefault(workflow.entrypoint.expanduser().resolve(), workflow)
+        return cls(workflows, by_entrypoint)
+
+    def find(self, workflow_id: str) -> RegisteredWorkflow:
+        return _find_registered_workflow(self.workflows, workflow_id)
 
 
 def find_registered_workflow(
@@ -400,12 +435,26 @@ def find_registered_workflow(
     *,
     registry_dir: Path | None = None,
 ) -> RegisteredWorkflow:
+    # Only the entries with this ID get the link checks; they still run on every call,
+    # so a registration whose folder became a link since is refused.
+    registry_root = (registry_dir or get_data_dir()).expanduser().resolve()
     canonical = workflow_id.lower()
-    matches = [
-        workflow
-        for workflow in list_registered_workflows(registry_dir=registry_dir)
-        if workflow.workflow_id.lower() == canonical
+    entries = [
+        _registered_workflow(item)
+        for item in _read_registry(registry_root)["workflows"]
+        if str(item["id"]).lower() == canonical
     ]
+    candidates = tuple(
+        workflow for workflow in entries if _registered_workflow_is_in_workspace(workflow)
+    )
+    return _find_registered_workflow(candidates, workflow_id)
+
+
+def _find_registered_workflow(
+    workflows: tuple[RegisteredWorkflow, ...], workflow_id: str
+) -> RegisteredWorkflow:
+    canonical = workflow_id.lower()
+    matches = [workflow for workflow in workflows if workflow.workflow_id.lower() == canonical]
     if not matches:
         raise RattishWorkspaceError(f"Registered workflow not found: {workflow_id}")
     if len(matches) > 1:
@@ -737,13 +786,20 @@ def _registered_workflow(item: dict[str, Any]) -> RegisteredWorkflow:
     )
 
 
-def _registered_workflow_is_in_workspace(workflow: RegisteredWorkflow) -> bool:
+def _registered_workflow_is_in_workspace(
+    workflow: RegisteredWorkflow, *, resolved_project_root: Path | None = None
+) -> bool:
     """Whether a registration still points at a workflow this project may list and run.
 
     Either .raticode/<name>/workflow.rattish, or a workflow.rattish found elsewhere in the
     project, reached without any link and outside the folders discovery skips.
+    resolved_project_root is the project folder already resolved by the caller.
     """
-    project_root = workflow.project_root.expanduser().resolve()
+    project_root = (
+        resolved_project_root
+        if resolved_project_root is not None
+        else workflow.project_root.expanduser().resolve()
+    )
     workflow_root = workflow.workflow_root.expanduser().resolve()
     entrypoint = workflow.entrypoint.expanduser().resolve()
     if (

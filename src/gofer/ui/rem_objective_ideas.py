@@ -199,7 +199,8 @@ def _read(root: Path, relative: str) -> str:
 
 def _git(root: Path, *args: str) -> str:
     try:
-        result = run_repository_git(root, *args, timeout=GIT_TIMEOUT_SECONDS)
+        # Never fetch a missing object through the folder's own promisor remote.
+        result = run_repository_git(root, *args, timeout=GIT_TIMEOUT_SECONDS, lazy_fetch=False)
     except (OSError, subprocess.SubprocessError):
         return ""
     return result.stdout if result.returncode == 0 else ""

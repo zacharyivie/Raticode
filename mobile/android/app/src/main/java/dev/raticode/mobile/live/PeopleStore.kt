@@ -5,20 +5,12 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.ContactsContract.CommonDataKinds.Phone
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
-import android.util.AtomicFile
 import androidx.activity.result.contract.ActivityResultContract
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import java.io.File
-import java.security.KeyStore
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
 
 /**
  * People the user picked for Rem's call and text cards, kept on this phone only. The list is encrypted with a key held by
@@ -27,10 +19,7 @@ import javax.crypto.spec.GCMParameterSpec
  * data do.
  */
 object PeopleStore {
-    private const val KEY = "raticode.people.v1"
-    private const val AAD = "people-v1"
-    private const val MAX_BYTES = 256 * 1024
-    private var file: AtomicFile? = null
+    private var file: SealedFile? = null
 
     /** The saved people, newest first. Compose screens redraw when it changes. */
     var people by mutableStateOf<List<SavedPerson>>(emptyList()); private set
@@ -44,11 +33,11 @@ object PeopleStore {
 
     @Synchronized fun load(context: Context) {
         if (file != null) return
-        val atomic = AtomicFile(File(context.applicationContext.noBackupFilesDir, "people-v1.bin"))
-        file = atomic
-        people = runCatching { read(atomic) }.getOrElse {
+        val sealed = SealedFile(File(context.applicationContext.noBackupFilesDir, "people-v1.bin"), "raticode.people.v1", "people-v1", 256 * 1024)
+        file = sealed
+        people = runCatching { read(sealed) }.getOrElse {
             // The key is gone (a restored or reset phone) or the file is damaged: start again rather than guess.
-            atomic.delete(); emptyList()
+            sealed.delete(); emptyList()
         }
     }
 
@@ -77,37 +66,15 @@ object PeopleStore {
         return null
     }
 
-    private fun secret(): SecretKey {
-        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (store.getKey(KEY, null) as? SecretKey)?.let { return it }
-        return KeyGenerator.getInstance("AES", "AndroidKeyStore").apply {
-            init(KeyGenParameterSpec.Builder(KEY, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                .setKeySize(256).setBlockModes("GCM").setEncryptionPaddings("NoPadding").build())
-        }.generateKey()
-    }
-
-    private fun read(atomic: AtomicFile): List<SavedPerson> {
-        if (!atomic.baseFile.exists() && !File(atomic.baseFile.path + ".bak").exists()) return emptyList()
-        val bytes = atomic.readFully()
-        require(bytes.size in 29..MAX_BYTES && bytes[0] == 1.toByte())
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, secret(), GCMParameterSpec(128, bytes.copyOfRange(1, 13)))
-        cipher.updateAAD(AAD.toByteArray())
-        val plain = cipher.doFinal(bytes, 13, bytes.size - 13)
+    private fun read(sealed: SealedFile): List<SavedPerson> {
+        val plain = sealed.read() ?: return emptyList()
         return try { PhonePeople.decode(String(plain, Charsets.UTF_8)) } finally { plain.fill(0) }
     }
 
-    private fun write(atomic: AtomicFile, people: List<SavedPerson>) {
-        if (people.isEmpty()) { atomic.delete(); return }
+    private fun write(sealed: SealedFile, people: List<SavedPerson>) {
+        if (people.isEmpty()) { sealed.write(null); return }
         val plain = PhonePeople.encode(people).toByteArray()
-        try {
-            require(plain.size <= MAX_BYTES - 29)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, secret()); cipher.updateAAD(AAD.toByteArray())
-            val bytes = byteArrayOf(1) + cipher.iv + cipher.doFinal(plain)
-            val out = atomic.startWrite()
-            try { out.write(bytes); atomic.finishWrite(out) } catch (error: Exception) { atomic.failWrite(out); throw error }
-        } finally { plain.fill(0) }
+        try { sealed.write(plain) } finally { plain.fill(0) }
     }
 
     const val NOT_CHOSEN = "No contact chosen."

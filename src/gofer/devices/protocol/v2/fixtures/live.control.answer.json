@@ -1,0 +1,9 @@
+{
+  "version": 2,
+  "type": "live.control",
+  "id": "7a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+  "control": "answer",
+  "approval_id": "a12",
+  "value": "allow",
+  "session": "voice-1734647000000"
+}

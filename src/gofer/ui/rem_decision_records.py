@@ -268,7 +268,6 @@ def render(item: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-_FRONT = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", re.S)
 _HEADING = re.compile(r"^##\s+(.+?)\s*$", re.M)
 _TITLE = re.compile(r"^#\s+(?:\d+\.\s*)?(.+?)\s*$", re.M)
 
@@ -287,25 +286,89 @@ def _front_value(raw: str) -> Any:
     return raw.strip("\"'")
 
 
+def _block_item(line: str) -> str | None:
+    """The text of a YAML block-list line (``- item``, indented or not), else None."""
+    stripped = line.strip()
+    if stripped == "-":
+        return ""
+    if stripped[:2] in {"- ", "-\t"}:
+        return stripped[2:]
+    return None
+
+
+def _space_end(text: str, start: int) -> int:
+    end = start
+    while end < len(text) and text[end].isspace():
+        end += 1
+    return end
+
+
+def _closing_fence_end(text: str, at: int) -> int | None:
+    """Where a closing ``\\n---`` fence at ``at`` ends, after trailing space and its line
+    break (or the end of the text); None when other text follows on that line."""
+    spaces = _space_end(text, at + 4)
+    if spaces == len(text):
+        return spaces
+    newline = text.rfind("\n", at + 4, spaces)
+    return newline + 1 if newline >= 0 else None
+
+
+def _front_matter(text: str) -> tuple[str, int] | None:
+    """The front matter between the opening and closing ``---`` lines, and where the body
+    starts. Same answers as ``\\A---\\s*\\n(.*?)\\n---\\s*(?:\\n|\\Z)`` with re.S, in one pass:
+    that regex took quadratic time on an opening fence followed by thousands of blank lines
+    with no closing one (a 64 KB committed record held the backend for 17 s)."""
+    if not text.startswith("---"):
+        return None
+    spaces = _space_end(text, 3)
+    last = text.rfind("\n", 3, spaces)
+    if last < 0:
+        return None
+    start = last + 1
+    at = text.find("\n---", start)
+    while at >= 0:
+        end = _closing_fence_end(text, at)
+        if end is not None:
+            return text[start:at], end
+        at = text.find("\n---", at + 1)
+    # Only a fence that starts on the opening run's own last line break is left, which the
+    # regex reaches by giving that line break to the front matter's first line instead.
+    if text.startswith("\n---", last):
+        earlier = text.rfind("\n", 3, last)
+        end = _closing_fence_end(text, last)
+        if earlier >= 0 and end is not None:
+            return text[earlier + 1 : last], end
+    return None
+
+
 def parse(text: str) -> dict[str, Any]:
-    """Read a record: MADR front matter, or a Nygard record with a ``## Status`` section."""
+    """Read a record: MADR front matter, or a Nygard record with a ``## Status`` section.
+
+    A front-matter list is inline (``forbids: ["*.toml"]``) or a YAML block list: a key
+    with no value followed by ``- item`` lines, indented or at the key's own column.
+    """
     front: dict[str, Any] = {}
     body = text
-    found = _FRONT.match(text)
+    found = _front_matter(text)
     if found:
-        body = text[found.end() :]
-        current = ""
-        for line in found.group(1).splitlines():
-            if re.match(r"^\s+-\s+", line) and current:
-                front.setdefault(current, [])
-                if isinstance(front[current], list):
-                    front[current].append(line.strip()[1:].strip().strip("\"'"))
+        matter, end = found
+        body = text[end:]
+        block = ""  # The key with an empty value whose ``- item`` lines come next.
+        for line in matter.splitlines():
+            item = _block_item(line)
+            if item is not None:
+                value = _front_value(item.split(" #", 1)[0]) if block else None
+                if isinstance(value, str):
+                    if front[block] is None:
+                        front[block] = []
+                    front[block].append(value)
                 continue
             key, sep, value = line.partition(":")
             if not sep or line.startswith((" ", "\t")):
                 continue
-            current = key.strip().lower()
-            front[current] = _front_value(value.split(" #", 1)[0])
+            key = key.strip().lower()
+            front[key] = _front_value(value.split(" #", 1)[0])
+            block = key if front[key] is None else ""
     sections: dict[str, str] = {}
     marks = list(_HEADING.finditer(body))
     for index, mark in enumerate(marks):

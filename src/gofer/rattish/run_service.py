@@ -101,6 +101,7 @@ from gofer.rattish.workflow_runtime import (
 )
 from gofer.subscriptions.base import Subscription
 from gofer.utils.atomic_output import atomic_binary_output, unlink_without_links
+from gofer.utils.instants import stored_instant
 from gofer.utils.paths import get_data_dir
 from gofer.utils.pids import process_start_token as pids_start_token
 from gofer.utils.pids import windows_process_state as _windows_process_state
@@ -1738,15 +1739,8 @@ def live_run(source_path: Path, *, data_dir: Path | None = None, recent: int = 8
             continue
         if not isinstance(document, dict) or effective_run_status(document) != "running":
             continue
-        started: datetime | None = None
         raw = document.get("started_at")
-        if isinstance(raw, str):
-            try:
-                started = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-            except ValueError:
-                started = None
-            if started is not None and started.tzinfo is None:
-                started = started.replace(tzinfo=UTC)
+        started = stored_instant(raw) if isinstance(raw, str) else None
         # Newest first, so each later match started earlier.
         found = LiveRun(str(document.get("run_id") or record.stem), started)
     return found

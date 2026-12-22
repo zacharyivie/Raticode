@@ -25,17 +25,25 @@
 .rem-side-group ul { margin: 0; padding: 0; list-style: none; }
 .rem-side-group-head { display: flex; align-items: center; gap: 4px; }
 .rem-side-group-head .rem-side-group-heading { flex: 1; min-width: 0; }
-.rem-side-dismiss-all { display: inline-flex; flex: none; align-items: center; gap: 4px; height: 22px; padding: 0 7px; border: 1px solid rgb(var(--color-line)); border-radius: 6px; color: rgb(var(--color-muted)); font-size: 11px; font-weight: 500; white-space: nowrap; }
-.rem-side-dismiss-all:hover:not(:disabled) { color: rgb(var(--color-ink)); background: rgb(var(--color-ink) / .06); }
+.rem-side-dismiss-all, .rem-side-group-action { display: inline-flex; flex: none; align-items: center; gap: 4px; height: 22px; padding: 0 7px; border: 1px solid rgb(var(--color-line)); border-radius: 6px; color: rgb(var(--color-muted)); font-size: 11px; font-weight: 500; white-space: nowrap; }
+.rem-side-dismiss-all:hover:not(:disabled), .rem-side-group-action:hover:not(:disabled) { color: rgb(var(--color-ink)); background: rgb(var(--color-ink) / .06); }
 .rem-side-notice { display: flex; align-items: flex-start; gap: 6px; margin: 0 8px 6px; padding: 6px 4px 6px 9px; border: 1px solid color-mix(in srgb, var(--rem-danger) 45%, transparent); border-radius: 8px; background: color-mix(in srgb, var(--rem-danger) 12%, transparent); color: var(--rem-danger); font-size: 11.5px; line-height: 1.35; overflow-wrap: anywhere; }
 .rem-side-notice span { flex: 1; min-width: 0; }
 .rem-side-notice button { display: grid; flex: none; place-items: center; width: 20px; height: 20px; border-radius: 5px; }
 .rem-side-notice button:hover { background: rgb(var(--color-ink) / .08); }
 .rem-side-dismiss-all small { font-size: 10px; font-variant-numeric: tabular-nums; }
+/* Show more under Done and Archived tasks, which list a page at a time. */
+.rem-side-more { display: block; width: 100%; height: 28px; padding: 0 10px; border-radius: 6px; color: rgb(var(--color-muted)); font-size: 11.5px; font-weight: 500; text-align: left; }
+.rem-side-more:hover:not(:disabled) { color: rgb(var(--color-ink)); background: rgb(var(--color-ink) / .06); }
+.rem-side-more:disabled { cursor: progress; }
+.rem-side-hint[data-error] { color: var(--rem-danger); }
 
-/* Start/Stop self-work under Rem's name: tinted with the brand while off, quiet while on. */
+/* Start/Stop self-work under Rem's name: tinted with the brand while off, quiet while on.
+   In a narrow side pane the state and the Rem's badge move to a second line, whole,
+   instead of the label breaking word by word out of the button. */
 .rem-self-work { display: grid; gap: 3px; margin: -2px 14px 8px; }
-.rem-self-work-toggle { display: flex; align-items: center; gap: 7px; width: 100%; height: 30px; padding: 0 10px; border: 1px solid rgb(var(--color-brand) / .35); border-radius: 8px; background: rgb(var(--color-brand) / .1); color: rgb(var(--color-brand)); font-size: 12px; font-weight: 600; text-align: left; }
+.rem-self-work-toggle > span, .rem-self-work-mode { white-space: nowrap; }
+.rem-self-work-toggle { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 7px; width: 100%; min-height: 30px; padding: 5px 10px; border: 1px solid rgb(var(--color-brand) / .35); border-radius: 8px; background: rgb(var(--color-brand) / .1); color: rgb(var(--color-brand)); font-size: 12px; font-weight: 600; text-align: left; }
 .rem-self-work-toggle:hover:not(:disabled) { background: rgb(var(--color-brand) / .18); }
 .rem-self-work-toggle:disabled { opacity: .6; cursor: progress; }
 .rem-self-work[data-on] .rem-self-work-toggle { border-color: rgb(var(--color-line)); background: transparent; color: rgb(var(--color-ink)); }
@@ -214,7 +222,11 @@
 .rem-memory-list { display: grid; gap: 8px; margin: 0 0 14px; padding: 0; list-style: none; }
 .rem-memory-list li { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--rem-line); border-radius: 8px; font-size: 13px; line-height: 1.5; }
 .rem-memory-list small { color: var(--rem-muted); font-size: 11.5px; }
-.rem-memory-list li > div { display: flex; gap: 8px; }
+.rem-memory-list li > div { display: flex; flex-wrap: wrap; gap: 8px; }
+.rem-memory-conflict { display: grid; gap: 4px; overflow-wrap: anywhere; }
+.rem-memory-conflict strong { color: var(--rem-accent); }
+.rem-memory-conflict b { margin-top: 4px; font-size: 12px; }
+.rem-memory-conflict span { white-space: pre-wrap; }
 .rem-memory-list textarea { width: 100%; padding: 6px 8px; border: 1px solid var(--rem-line); border-radius: 6px; background: var(--rem-raised); color: var(--rem-ink); font: inherit; resize: vertical; }
 .rem-clear-confirm .rem-memory-error { color: var(--rem-danger); }
 .rem-memory-mode { display: grid; gap: 6px; margin: 0 0 12px; padding: 0; border: 0; }
@@ -240,9 +252,10 @@
 .rem-memory-tag, .rem-memory-end { display: inline-block; max-width: 220px; margin-right: 6px; padding: 0 7px; overflow: hidden; border: 1px solid var(--rem-line); border-radius: 999px; color: var(--rem-ink); text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 .rem-memory-note { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 8px; margin-top: 8px; padding: 6px 10px; border: 1px dashed var(--rem-line); border-radius: 8px; color: var(--rem-muted); font-size: 12px; line-height: 1.45; }
 .rem-memory-note > svg { flex: none; margin-top: 2px; }
-.rem-memory-note ul { flex: 1; min-width: 0; margin: 0; padding: 0; list-style: none; overflow-wrap: anywhere; }
+.rem-memory-note > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.rem-memory-note ul { margin: 0; padding: 0; list-style: none; }
 .rem-memory-note button { display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; border: 1px solid var(--rem-line); border-radius: 6px; background: transparent; color: var(--rem-ink); font: inherit; cursor: pointer; }
-.rem-memory-note[data-undone] ul { text-decoration: line-through; }
+.rem-memory-note strong { color: var(--rem-ink); font-weight: 600; }
 .rem-memory-note p { flex-basis: 100%; margin: 0; color: var(--rem-danger); }
 .rem-face { display: grid; place-items: center; width: 28px; height: 28px; flex-shrink: 0; border-radius: 50%; background: var(--rem-sage); color: var(--rem-sage-ink); }
 .rem-face-space { width: 28px; flex-shrink: 0; }
@@ -254,9 +267,36 @@
 .rem-home-notice span { flex: 1; }
 .rem-home-notice button { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 6px; }
 .rem-home-notice button:hover { background: rgb(var(--color-ink) / .06); }
+/* A Rem's settings: the fallback standing in now, and why its self-work stopped. */
+.rem-fallback-active { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 8px; background: var(--rem-attention-soft); color: var(--rem-attention); font-size: 12px; }
+.rem-fallback-active span { flex: 1 1 14rem; }
+.rem-fallback-active .rem-fallback-stop { flex-shrink: 0; height: 26px; padding: 0 10px; border: 1px solid currentColor; border-radius: 7px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.rem-fallback-stopped { padding: 8px 10px; border-radius: 8px; background: var(--rem-attention-soft); color: var(--rem-attention); font-size: 12px; }
+/* "Stop using fallback model": a labelled button, not the notice's square close button. */
+.rem-home-notice .rem-fallback-stop { flex-shrink: 0; width: auto; height: 26px; padding: 0 10px; border: 1px solid currentColor; border-radius: 7px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+/* A stopped Rem: its sentence, then Try again now (filled, the main way out) and Set fallback
+   providers, which wrap under the sentence when the chat is narrow. */
+.rem-stopped-banner { flex-wrap: wrap; row-gap: 6px; }
+.rem-stopped-banner > span { flex: 1 1 18rem; }
+.rem-stopped-error { display: block; margin-top: 4px; font-weight: 600; }
+.rem-stopped-actions { display: flex; flex-shrink: 0; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+.rem-home-notice .rem-stopped-retry { width: auto; height: 26px; padding: 0 10px; border: 1px solid var(--rem-attention); border-radius: 7px; background: var(--rem-attention); color: var(--rem-bg); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.rem-home-notice .rem-stopped-retry:hover { background: color-mix(in srgb, var(--rem-attention) 86%, black); }
+.rem-home-notice .rem-stopped-retry:disabled { opacity: .6; cursor: default; }
 
 .rem-home-main { position: relative; display: flex; flex: 1; min-height: 0; }
 .rem-convo { position: relative; display: flex; flex: 1; min-width: 0; flex-direction: column; }
+/* The chat, and a conversation opened in full over it (ConversationView): the chat stays as it
+   was underneath, so Back finds it where you left it. */
+.rem-chat-area { position: relative; display: flex; flex: 1; min-height: 0; flex-direction: column; }
+.rem-conversation-view { position: absolute; inset: 0; z-index: 20; display: flex; flex-direction: column; background: var(--rem-bg); }
+.rem-conversation-view-head { display: flex; align-items: center; gap: 8px; flex-shrink: 0; height: 44px; padding: 0 14px 0 8px; border-bottom: 1px solid var(--rem-soft-line); }
+.rem-conversation-back { display: grid; place-items: center; width: 30px; height: 30px; flex-shrink: 0; border-radius: 7px; color: var(--rem-muted); }
+.rem-conversation-back:hover { background: color-mix(in srgb, var(--rem-ink) 8%, transparent); color: var(--rem-ink); }
+.rem-conversation-view-head h2 { flex: 1; min-width: 0; margin: 0; font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rem-conversation-view-count { flex-shrink: 0; color: var(--rem-muted); font-size: 12px; }
+/* A conversation's first message opens it in full when its bubble or text is clicked. */
+.rem-msg[data-opens] :is(.rem-bubble, .rem-msg-body) { cursor: pointer; }
 .rem-drop { position: absolute; inset: 8px; z-index: 30; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; border: 2px dashed var(--rem-accent); border-radius: 14px; background: color-mix(in srgb, var(--rem-raised) 94%, transparent); color: var(--rem-accent); font-size: 12px; font-weight: 600; pointer-events: none; }
 .rem-bubble-files [data-attachment-kind] { border-color: color-mix(in srgb, var(--rem-bubble-ink) 22%, transparent); background: color-mix(in srgb, var(--rem-bubble-ink) 7%, transparent); color: var(--rem-bubble-ink); white-space: normal; }
 .rem-bubble-files .attachment-name { color: inherit; }
@@ -317,17 +357,16 @@
 @media (prefers-reduced-motion: reduce) { .rem-typing i { animation: none; opacity: .6; } }
 
 /* A live card for work Rem started from the conversation. */
-.rem-work { --tone: var(--rem-muted); --tone-soft: var(--rem-panel); display: flex; align-items: center; gap: 10px; margin-top: 8px; max-width: 520px; padding: 8px 8px 8px 12px; border: 1px solid var(--rem-soft-line); border-radius: 12px; background: var(--rem-raised); }
+/* A task's card in a conversation: one line, its glyph, title and state, then its links.
+   The arrow at the end opens the run's steps below (rem-work-steps); tickets wrap below too. */
+.rem-work { --tone: var(--rem-muted); --tone-soft: var(--rem-panel); display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; margin-top: 6px; max-width: 560px; padding: 3px 4px 3px 6px; border: 1px solid var(--rem-soft-line); border-radius: 10px; background: var(--rem-raised); }
 .rem-work[data-tone=active] { --tone: var(--rem-accent); --tone-soft: var(--rem-accent-soft); }
 .rem-work[data-tone=success] { --tone: var(--rem-success); --tone-soft: var(--rem-success-soft); }
 .rem-work[data-tone=attention] { --tone: var(--rem-attention); --tone-soft: var(--rem-attention-soft); }
 .rem-work[data-tone=danger] { --tone: var(--rem-danger); --tone-soft: var(--rem-danger-soft); }
-.rem-work:is(:has(.rem-work-tickets), :has(.rem-work-result)) { flex-wrap: wrap; }
-.rem-work-tickets { flex-basis: 100%; min-width: 0; padding: 6px 0 2px 40px; border-top: 1px dashed var(--rem-soft-line); margin-top: 2px; }
-/* Go to result: the last row of a start card once its task has posted its result below. */
-.rem-work-result { flex-basis: 100%; order: 4; display: flex; padding: 4px 0 0 32px; border-top: 1px dashed var(--rem-soft-line); margin-top: 2px; }
-.rem-work-result button { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 9px; border-radius: 7px; color: var(--rem-accent); font-size: 12px; font-weight: 500; white-space: nowrap; }
-.rem-work-result button:hover { background: var(--rem-accent-soft); }
+.rem-work-tickets { flex-basis: 100%; min-width: 0; padding: 4px 0 2px 30px; border-top: 1px dashed var(--rem-soft-line); }
+.rem-work-steps { flex-basis: 100%; min-width: 0; padding: 2px 4px 4px 30px; }
+.rem-work-steps .rem-progress { margin: 0; }
 .rem-sw-verified { margin: 6px 0 0; padding: 4px 6px; font-size: 12.5px; font-weight: 600; color: var(--rem-ink); font-variant-numeric: tabular-nums; }
 .rem-sw-stats-card { display: grid; gap: 6px; max-width: 560px; }
 .rem-sw-headline { margin: 0; font-size: 13px; line-height: 1.4; color: var(--rem-ink); }
@@ -342,6 +381,7 @@
 .rem-sw-tasks { margin: 6px 0 0; font-size: 12.5px; }
 .rem-sw-tasks > summary { width: fit-content; padding: 2px 6px; border-radius: 6px; color: var(--rem-muted); cursor: pointer; }
 .rem-sw-tasks > summary:hover { color: var(--rem-ink); }
+.rem-sw-tasks > summary span { color: var(--rem-attention); }
 .rem-sw-tasks > summary:focus-visible { outline: 2px solid var(--rem-accent); outline-offset: 1px; }
 .rem-sw-report { display: grid; gap: 2px; margin: 6px 0 0; padding: 0; list-style: none; font-size: 12.5px; }
 .rem-sw-report button, .rem-sw-report-row { display: flex; align-items: baseline; gap: 8px; width: 100%; min-width: 0; padding: 3px 6px; border: 0; border-radius: 6px; background: none; color: var(--rem-ink); font: inherit; text-align: left; }
@@ -355,13 +395,15 @@
 .rem-sw-report li[data-tone=attention] small { color: var(--rem-attention); }
 .rem-sw-report li[data-tone=danger] small { color: var(--rem-danger); }
 .rem-work-glyph { display: grid; place-items: center; width: 30px; height: 30px; flex-shrink: 0; border-radius: 9px; background: var(--tone-soft); color: var(--tone); }
-.rem-work-main { display: block; flex: 1; min-width: 0; padding: 2px 4px; border-radius: 6px; text-align: left; }
+.rem-work > .rem-work-glyph { width: 22px; height: 22px; border-radius: 7px; }
+.rem-work-main { display: flex; flex: 1; align-items: baseline; gap: 8px; min-width: 0; padding: 2px 4px; border-radius: 6px; text-align: left; }
 .rem-work-main:not(:disabled):hover strong { text-decoration: underline; text-underline-offset: 2px; }
-.rem-work-main strong { display: block; font-size: 13px; font-weight: 600; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rem-work-main small { display: block; font-size: 11.5px; color: var(--rem-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rem-work-main strong { display: block; flex: 0 1 auto; min-width: 0; font-size: 13px; font-weight: 600; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rem-work-main small { display: block; flex: 1 1 0; min-width: 4.5em; font-size: 11.5px; color: var(--rem-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rem-work[data-tone=attention] small, .rem-work[data-tone=danger] small { color: var(--tone); }
 .rem-work-links { display: flex; gap: 2px; flex-shrink: 0; }
-.rem-work-links button { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 9px; border-radius: 7px; color: var(--rem-accent); font-size: 12px; font-weight: 500; white-space: nowrap; }
+.rem-work-links button { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px; border-radius: 7px; color: var(--rem-accent); font-size: 12px; font-weight: 500; white-space: nowrap; }
+.rem-work-links .rem-work-steps-toggle { padding: 0 5px; color: var(--rem-muted); }
 .rem-work-links button:hover { background: var(--rem-accent-soft); }
 .rem-work-pending { padding: 0 8px; font-size: 11.5px; color: var(--rem-muted); }
 @container rem-home (max-width: 560px) { .rem-work-links button > span { display: none; } }
@@ -410,6 +452,8 @@
 .rem-quiet-button { margin-top: 10px; }
 .rem-provider-problem { display: flex; flex-direction: column; align-items: center; gap: 2px; max-width: 440px; margin-top: 14px; padding: 12px 16px; border: 1px solid var(--rem-line); border-radius: 12px; background: var(--rem-raised); }
 .rem-welcome .rem-provider-problem p { color: var(--rem-ink); }
+.rem-provider-problem-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 10px; }
+.rem-provider-problem-actions .rem-quiet-button { margin-top: 0; }
 
 .rem-composer { flex-shrink: 0; width: min(680px, 100%); margin: 0 auto; padding: 4px 20px 18px; }
 
@@ -521,7 +565,7 @@
 .rem-types button[aria-checked=true] { border-color: var(--rem-accent); background: var(--rem-accent-soft); color: var(--rem-accent); box-shadow: inset 0 0 0 1px var(--rem-accent); }
 .rem-static-type { display: inline-flex; align-items: center; gap: 7px; margin: 0; font-size: 13px; }
 .rem-schedule { display: grid; gap: 9px; }
-.rem-segments { display: grid; grid-template-columns: repeat(4, 1fr); padding: 3px; border-radius: 10px; background: rgb(var(--color-ink) / .06); }
+.rem-segments { display: grid; grid-template-columns: repeat(5, 1fr); padding: 3px; border-radius: 10px; background: rgb(var(--color-ink) / .06); }
 .rem-segments button { height: 28px; border-radius: 7px; color: var(--rem-muted); font-size: 12px; font-weight: 500; }
 .rem-segments button[aria-checked=true] { background: var(--rem-raised); color: var(--rem-ink); box-shadow: 0 1px 2px rgb(15 23 42 / .12); }
 .rem-weekdays { display: flex; gap: 4px; }
@@ -532,6 +576,8 @@
 .rem-inline-field > span { width: 34px; }
 .rem-inline-field input[type=time] { height: 32px; padding: 0 8px; border: 1px solid var(--rem-line); border-radius: 8px; background: var(--rem-raised) !important; color: var(--rem-ink); }
 .rem-inline-field input:not([type=time]) { flex: 1; }
+.rem-repeat { display: grid; grid-template-columns: auto minmax(78px, 1fr) minmax(100px, 1fr); align-items: center; gap: 8px; font-size: 12px; color: var(--rem-muted); }
+.rem-repeat input { min-width: 0; }
 .rem-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 /* Start after: the tasks a one-time task waits for, and where each one stands. */
 .rem-after-list, .rem-waits-for { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; margin: 0; padding: 0; list-style: none; }
@@ -561,6 +607,11 @@
 .rem-criteria-add button:disabled { opacity: .4; }
 
 .rem-sheet-footer { flex-shrink: 0; padding: 10px 12px 12px; border-top: 1px solid var(--rem-soft-line); }
+.rem-sheet-conflict { margin-bottom: 10px; padding: 10px 12px; border-radius: 8px; background: var(--rem-attention-soft); color: var(--rem-ink); overflow-wrap: anywhere; }
+.rem-sheet-conflict strong { color: var(--rem-attention); font-weight: 600; }
+.rem-sheet-conflict p { margin: 6px 0 2px; font-size: 12px; color: var(--rem-muted); }
+.rem-sheet-saved { max-height: min(16vh, 9em); overflow-y: auto; white-space: pre-wrap; margin-bottom: 8px; }
+.rem-sheet-conflict .rem-button { background: var(--rem-raised); }
 .rem-sheet-steer { display: flex; align-items: center; gap: 6px; margin: 0 0 10px; font-size: 12px; color: var(--rem-accent); }
 .rem-sheet-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .rem-spacer { flex: 1; }
@@ -581,11 +632,17 @@
 @container rem-side-task (max-width: 300px) {
   .rem-types { grid-template-columns: 1fr; }
   .rem-types button { flex-direction: row; justify-content: flex-start; padding: 7px 10px; }
-  .rem-segments { grid-template-columns: repeat(2, 1fr); }
+  .rem-segments { grid-template-columns: repeat(6, 1fr); }
+  .rem-segments button { grid-column: span 2; }
+  .rem-segments button:nth-last-child(-n+2) { grid-column: span 3; }
   .rem-weekdays { flex-wrap: wrap; }
   .rem-weekdays button { flex: 1 0 calc(25% - 4px); }
   .rem-status { padding: 10px; }
   .rem-status-line small { margin-left: 0; white-space: normal; }
+}
+@container rem-side-task (max-width: 270px) {
+  .rem-repeat { grid-template-columns: auto minmax(0, 1fr); }
+  .rem-repeat select { grid-column: 1 / -1; }
 }
 
 /* Task history links point back to immutable conversation messages. */
@@ -683,10 +740,20 @@ span.rem-strip-item:hover { background: transparent; color: var(--rem-muted); }
 .rem-strip-name { max-width: 72px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rem-strip-add { display: grid; place-items: center; width: 30px; height: 30px; margin-left: 2px; border: 1px dashed var(--rem-line); border-radius: 50%; background: transparent; color: var(--rem-muted); cursor: pointer; }
 .rem-strip-add:hover { border-style: solid; color: var(--rem-ink); }
-.rem-strip-showing { margin: 0 0 0 auto; color: var(--rem-muted); font-size: 11.5px; white-space: nowrap; }
-.rem-strip-showing button { padding: 0; border: 0; background: none; color: var(--rem-accent); font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.rem-strip-showing { margin: 0 0 0 auto; color: var(--rem-muted); font-size: 11.5px; max-width: 100%; overflow-wrap: anywhere; }
+.rem-updating { display: inline-flex; align-items: center; gap: 6px; margin: 0 0 0 auto; color: var(--rem-muted); font-size: 11.5px; white-space: nowrap; }
+.rem-strip-showing + .rem-updating { margin-left: 0; }
+.rem-strip-showing button { max-width: 100%; padding: 0; border: 0; background: none; color: var(--rem-accent); font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
 .rem-msg-author { display: block; margin-bottom: 1px; color: var(--rem-ink); font-size: 12px; font-weight: 600; line-height: 1.3; }
-.rem-msg-routed { margin: 2px 4px 0; color: var(--rem-muted); font-size: 10.5px; line-height: 1.3; text-align: right; letter-spacing: .01em; }
+.rem-msg-routed { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; column-gap: 6px; margin: 2px 4px 0; color: var(--rem-muted); font-size: 10.5px; line-height: 1.3; text-align: right; letter-spacing: .01em; }
+/* Send to… beside the routed line: a small text button in the accent colour, its menu the
+   chat's usual one, opening under it at the right edge. */
+.rem-send-to .rem-menu-trigger { display: inline-flex; gap: 2px; width: auto; height: 20px; padding: 0 5px; border-radius: 5px; color: var(--rem-accent); font-size: 10.5px; font-weight: 600; letter-spacing: 0; }
+.rem-send-to .rem-menu-trigger:hover, .rem-send-to .rem-menu-trigger[aria-expanded=true] { background: var(--rem-accent-soft); color: var(--rem-accent); }
+.rem-send-to .rem-menu { min-width: 160px; text-align: left; letter-spacing: 0; }
+/* A row's content-visibility clips what paints outside it: while Send to… is open, its row paints
+   whole and above the rows after it. */
+.rem-stream .rem-msg:has(.rem-send-to[data-open]) { content-visibility: visible; position: relative; z-index: 5; }
 .rem-filter-empty { margin: 24px auto; color: var(--rem-muted); font-size: 12.5px; text-align: center; }
 .rem-mentions { display: grid; gap: 1px; width: min(260px, 100%); margin: 0 0 6px; padding: 4px; border: 1px solid var(--rem-line); border-radius: 10px; background: var(--rem-raised); box-shadow: 0 6px 20px rgb(0 0 0 / .08); list-style: none; }
 .rem-mentions li { display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-radius: 6px; color: var(--rem-ink); font-size: 12.5px; cursor: pointer; }
@@ -707,6 +774,16 @@ span.rem-strip-item:hover { background: transparent; color: var(--rem-muted); }
   --rem-raised: rgb(var(--color-ink) / .07);
   --rem-accent: rgb(var(--color-brand));
   --rem-accent-soft: rgb(var(--color-brand) / .14);
+}
+/* The settings pane sits outside .rem-home, so its fallback and stopped boxes take their
+   tones from the app palette, which already follows light and dark. */
+.rem-settings-pane {
+  --rem-success: rgb(var(--color-success));
+  --rem-success-soft: rgb(var(--color-success-soft));
+  --rem-attention: rgb(var(--color-warning));
+  --rem-attention-soft: rgb(var(--color-warning-soft));
+  --rem-danger: rgb(var(--color-danger));
+  --rem-danger-soft: rgb(var(--color-danger-soft));
 }
 .rem-side-strip { flex-shrink: 0; flex-wrap: wrap; gap: 2px; padding: 8px 8px 4px; border-bottom: 1px solid var(--rem-soft-line); }
 .rem-side-strip .rem-strip-item { min-width: 46px; padding: 4px 4px 3px; }
@@ -735,20 +812,49 @@ span.rem-strip-item:hover { background: transparent; color: var(--rem-muted); }
 /* A message with replies, as a Teams channel shows a post: what its replies carry now, then
    "3 replies", which opens them below, set in under the message. */
 .rem-reply-group { display: flex; flex-direction: column; gap: 4px; }
+/* "Self-work · Improve UX quality" above a self-work thread's first message, lined up with
+   its text; it opens the conversation. The message under it keeps close. */
+.rem-thread-objective { display: inline-flex; align-self: flex-start; align-items: center; gap: 5px; max-width: calc(100% - 32px); margin: 10px 0 0 32px; padding: 1px 6px; border-radius: 6px; color: var(--rem-muted); font-size: 11.5px; font-weight: 600; line-height: 1.5; letter-spacing: .01em; text-align: left; }
+.rem-thread-objective span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rem-thread-objective svg { flex-shrink: 0; color: var(--rem-accent); }
+.rem-thread-objective:hover { background: var(--rem-accent-soft); color: var(--rem-accent); }
+.rem-thread-objective + .rem-msg[data-first], .rem-stream .rem-thread-objective + .rem-msg[data-first] { margin-top: 0; }
 .rem-reply-summary { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin: 2px 0 2px 38px; }
 .rem-reply-group:has(> .rem-msg[data-role=user]:first-child) .rem-reply-summary { align-items: flex-end; margin-left: 0; }
-.rem-reply-tasks { display: flex; flex-direction: column; gap: 2px; width: min(520px, 100%); margin: 0; padding: 0; list-style: none; }
-.rem-reply-task { --tone: var(--rem-muted); display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px; padding: 4px 10px 4px 6px; border: 1px solid var(--rem-soft-line); border-radius: 10px; background: var(--rem-raised); text-align: left; }
+/* Under your own message, its tasks, files and the row under them line up on one left edge,
+   the column's right edge under the message's. */
+.rem-reply-group:has(> .rem-msg[data-role=user]:first-child) .rem-reply-summary:has(> .rem-reply-tasks, > .rem-reply-files) { align-self: flex-end; align-items: flex-start; width: min(520px, 100%); }
+/* The newest few tasks under a conversation's first message: one box, a short row each. */
+.rem-reply-tasks { display: flex; flex-direction: column; width: min(520px, 100%); margin: 0; padding: 0; overflow: hidden; border: 1px solid var(--rem-soft-line); border-radius: 10px; background: var(--rem-raised); list-style: none; }
+.rem-reply-tasks > li + li { border-top: 1px solid var(--rem-soft-line); }
+.rem-reply-task { --tone: var(--rem-muted); display: flex; align-items: center; gap: 8px; width: 100%; min-height: 28px; padding: 2px 10px 2px 4px; text-align: left; }
 .rem-reply-tasks > li[data-tone=active] .rem-reply-task { --tone: var(--rem-accent); }
 .rem-reply-tasks > li[data-tone=success] .rem-reply-task { --tone: var(--rem-success); }
 .rem-reply-tasks > li[data-tone=attention] .rem-reply-task { --tone: var(--rem-attention); }
 .rem-reply-tasks > li[data-tone=danger] .rem-reply-task { --tone: var(--rem-danger); }
-.rem-reply-task:hover:not(:disabled) { border-color: var(--tone); }
+.rem-reply-task:hover:not(:disabled) { background: rgb(var(--color-ink) / .05); }
+.rem-reply-task:hover:not(:disabled) strong { text-decoration: underline; text-underline-offset: 2px; }
 .rem-reply-task strong { flex: 1; min-width: 0; overflow: hidden; font-size: 12.5px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .rem-reply-task small { flex-shrink: 0; color: var(--tone); font-size: 11.5px; }
 .rem-reply-files { width: min(520px, 100%); }
 .rem-reply-toggle { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: 8px; color: var(--rem-accent); font-size: 12.5px; font-weight: 600; }
 .rem-reply-toggle:hover { background: var(--rem-accent-soft); }
+/* "7 more tasks" under the first few: opens the conversation for the rest. Its words line up
+   with the tasks' left edge. */
+.rem-reply-summary > .rem-reply-more { height: 24px; margin: -2px 0 0 -6px; padding: 0 6px; border-radius: 6px; font-size: 12px; font-weight: 500; }
+/* One row under the files: Show previews, 4 more files, then a thin rule, N replies and Open
+   conversation. Small even gaps, the first one's words on the files' left edge, wrapping on a
+   narrow chat. */
+.rem-reply-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; margin-left: -6px; }
+.rem-reply-actions > .rem-reply-toggle { height: 24px; gap: 5px; padding: 0 6px; border-radius: 6px; font-size: 12px; }
+.rem-reply-actions > .rem-reply-previews, .rem-reply-actions > .rem-reply-more { font-weight: 500; }
+.rem-reply-sep { width: 1px; height: 12px; margin: 0 4px; background: var(--rem-muted); opacity: .35; }
+.rem-reply-group:has(> .rem-msg[data-role=user]:first-child) .rem-reply-actions { justify-content: flex-end; margin: 0 -6px 0 0; }
+.rem-reply-group:has(> .rem-msg[data-role=user]:first-child) .rem-reply-summary:has(> .rem-reply-tasks, > .rem-reply-files) .rem-reply-actions { justify-content: flex-start; margin: 0 0 0 -6px; }
+.rem-reply-open { color: var(--rem-muted); font-weight: 500; }
+.rem-reply-open:hover { color: var(--rem-accent); }
+/* View 3 older replies, above the newest few, lined up with the replies' text. */
+.rem-replies > .rem-reply-older { align-self: flex-start; margin: 0 0 2px 28px; }
 /* An unread conversation thread's dot, as the Conversations pane's. */
 .rem-reply-new { display: block; flex-shrink: 0; width: 8px; height: 8px; border-radius: 50%; background: var(--rem-accent); }
 .rem-replies { display: flex; flex-direction: column; gap: 4px; margin: 2px 0 6px 38px; padding-left: 12px; border-left: 2px solid var(--rem-soft-line); }
@@ -818,12 +924,15 @@ span.rem-strip-item:hover { background: transparent; color: var(--rem-muted); }
 .rem-conversation-menu { opacity: 0; margin-right: 4px; align-self: flex-start; margin-top: 6px; }
 .rem-conversation-row:hover .rem-conversation-menu, .rem-conversation-row:focus-within .rem-conversation-menu, .rem-conversation-menu[data-open] { opacity: 1; }
 @media (hover: none) { .rem-conversation-menu { opacity: 1; } }
-.rem-conversation-row[data-renaming] { display: block; padding: 8px 10px; --row-bg: color-mix(in srgb, var(--rem-ink) 5%, var(--rem-panel)); }
+.rem-conversation-row[data-renaming] { display: block; min-width: 0; padding: 8px 10px; --row-bg: color-mix(in srgb, var(--rem-ink) 5%, var(--rem-panel)); }
 .rem-conversation-rename { display: flex; gap: 6px; }
 .rem-conversation-rename input { flex: 1; min-width: 0; height: 30px; padding: 0 8px; border: 1px solid var(--rem-line); border-radius: 7px; background: var(--rem-raised); color: inherit; font-size: 12.5px; }
 .rem-conversation-rename input:focus { border-color: var(--rem-accent); }
 .rem-conversation-rename button { height: 30px; padding: 0 12px; border-radius: 7px; background: rgb(var(--color-brand-solid)); color: rgb(var(--color-on-brand)); font-size: 12px; font-weight: 500; }
-.rem-conversation-rename-hint { margin: 5px 0 0; font-size: 11px; color: var(--rem-muted); }
+.rem-conversation-rename button[type=button] { display: grid; place-items: center; width: 28px; padding: 0; color: var(--rem-muted); background: transparent; }
+.rem-conversation-rename button[type=button]:hover { color: var(--rem-ink); background: var(--rem-panel); }
+.rem-conversation-rename-hint { margin: 6px 0 0; font-size: 12px; line-height: 1.4; color: var(--rem-muted); overflow-wrap: anywhere; }
+.rem-conversation-rename-hint[role=alert] { color: var(--rem-ink); }
 .rem-conversation-more { width: 100%; margin-top: 4px; padding: 8px 11px; border-radius: 8px; text-align: left; font-size: 12px; color: var(--rem-muted); }
 .rem-conversation-more:hover { background: color-mix(in srgb, var(--rem-ink) 5%, transparent); color: var(--rem-ink); }
 /* One thread, opened: each message on its own, yours on a soft bubble tint. */

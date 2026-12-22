@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { collapsedConversationGroups, conversationThreadMessages, filterConversationThreads, groupConversationThreads, mineConversationsOnly, needsThreadLoad, saveMineConversationsOnly, threadHasRem, threadIsMine, threadPeople, threadsReadInChat, toggleConversationGroup, windowAttentive } from "./remConversations.js";
+import { replyGroups } from "./remHome.js";
+import { collapsedConversationGroups, conversationThreadMessages, filterConversationThreads, groupConversationThreads, mineConversationsOnly, needsThreadLoad, saveMineConversationsOnly, selfWorkLine, threadHasRem, threadIsMine, threadPeople, threadsReadInChat, toggleConversationGroup, windowAttentive } from "./remConversations.js";
 
 test("conversation threads list pinned, then unread, then read, newest activity first", () => {
   const groups = groupConversationThreads([
@@ -150,17 +151,35 @@ test("a listed thread names who started it and stacks every Rem that wrote in it
 
 test("reading a thread's replies in the chat marks it read once per new message, and a mark as unread sticks until the next", () => {
   const seen = new Map();
-  const shown = new Set(["a"]);
+  const thread = { id: "a", seq: 4, latest_id: "reply", unread: true };
+  const shown = new Map([["a", "reply"]]);
   // Hidden or unfocused, or with its replies off screen, nothing is marked.
-  assert.deepEqual(threadsReadInChat([{ id: "a", seq: 4, unread: true }], shown, seen, false), []);
+  assert.deepEqual(threadsReadInChat([thread], shown, seen, false), []);
   assert.deepEqual(threadsReadInChat([{ id: "b", seq: 4, unread: true }], shown, seen, true), []);
+  // A refresh can bring the next sequence before its message reaches the screen.
+  assert.deepEqual(threadsReadInChat([{ id: "a", seq: 4, latest_id: "later", unread: true }], shown, seen, true), []);
   // Looking at its open replies marks it read, once for that message.
-  assert.deepEqual(threadsReadInChat([{ id: "a", seq: 4, unread: true }], shown, seen, true), ["a"]);
-  assert.deepEqual(threadsReadInChat([{ id: "a", seq: 4, unread: true }], shown, seen, true), []);
+  assert.deepEqual(threadsReadInChat([thread], shown, seen, true), [thread]);
+  assert.deepEqual(threadsReadInChat([thread], shown, seen, true), []);
   // Read at seq 5, then marked unread from the pane: it stays unread until a new message.
   assert.deepEqual(threadsReadInChat([{ id: "a", seq: 5 }], shown, seen, true), []);
-  assert.deepEqual(threadsReadInChat([{ id: "a", seq: 5, unread: true }], shown, seen, true), []);
-  assert.deepEqual(threadsReadInChat([{ id: "a", seq: 6, unread: true }], shown, seen, true), ["a"]);
+  assert.deepEqual(threadsReadInChat([{ ...thread, seq: 5 }], shown, seen, true), []);
+  assert.deepEqual(threadsReadInChat([{ ...thread, seq: 6 }], shown, seen, true), [{ ...thread, seq: 6 }]);
+});
+
+test("inline chat waits for the second listed reply to be visible when an older desktop omits latest_id", () => {
+  const thread = { id: "root", seq: 9, replies: 2, unread: true };
+  const root = { id: "root", replies: { count: 2, ids: ["first", "second"] } };
+  const first = { id: "first", reply_root: "root" };
+  const second = { id: "second", reply_root: "root" };
+  const seen = new Map();
+  const read = (visible, ...replies) => threadsReadInChat([thread], new Map([["root", visible]]), seen, true, replyGroups([root, ...replies]));
+  assert.deepEqual(read("first", first), []);
+  assert.deepEqual(read("second", first, { ...second, pending: true }), []);
+  assert.deepEqual(read("second", first, { ...second, failed: true }), []);
+  assert.deepEqual(read("first", first, second), []);
+  assert.deepEqual(read("second", first, second), [thread]);
+  assert.deepEqual(read("second", first, second), []);
 });
 
 test("the chat counts as read only while its window is visible and focused", () => {
@@ -168,4 +187,16 @@ test("the chat counts as read only while its window is visible and focused", () 
   assert.equal(windowAttentive({ visibilityState: "hidden", hasFocus: () => true }), false);
   assert.equal(windowAttentive({ visibilityState: "visible", hasFocus: () => false }), false);
   assert.equal(windowAttentive(null), false);
+});
+
+test("a self-work thread's first message names its thread as Conversations lists it, else as self-work named it", () => {
+  const root = { id: "sw", role: "rem", self_work_thread: "objective:abc", thread_title: "Improve UX quality across Raticode" };
+  assert.equal(selfWorkLine(root, [{ id: "sw", title: "Improve UX quality" }]), "Self-work · Improve UX quality");
+  assert.equal(selfWorkLine(root, [{ id: "other", title: "Something else" }]), "Self-work · Improve UX quality across Raticode");
+  assert.equal(selfWorkLine({ ...root, self_work_thread: "other:rem", thread_title: "Other self-work" }), "Self-work · Other self-work");
+  assert.equal(selfWorkLine({ id: "sw", self_work_thread: "objective:abc" }), "Self-work");
+  // Not a self-work thread's first message: no line.
+  assert.equal(selfWorkLine({ id: "plain", role: "rem", thread_title: "x" }, [{ id: "plain", title: "Plain" }]), "");
+  assert.equal(selfWorkLine({ ...root, id: "reply", reply_root: "sw" }), "");
+  assert.equal(selfWorkLine(null), "");
 });

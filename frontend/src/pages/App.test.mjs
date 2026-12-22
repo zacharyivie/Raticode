@@ -44,6 +44,10 @@ require("../../electron/tests/test-env.cjs").dropInheritedSettings();
 const frontendPackage = JSON.parse(fs.readFileSync(path.join(frontendRoot, "package.json"), "utf8"));
 
 let viteServer;
+// Last-known copies live in module memory; each test starts with none.
+let lastKnownModule;
+let workflowCopiesModule;
+let apiJson;
 let apiUrl;
 let appModule;
 let chatPaneModule;
@@ -188,7 +192,7 @@ before(async () => {
       }
     }
   }
-  ({ apiUrl } = await viteServer.ssrLoadModule("/src/lib/api.js"));
+  ({ apiJson, apiUrl } = await viteServer.ssrLoadModule("/src/lib/api.js"));
   appModule = await viteServer.ssrLoadModule("/src/pages/App.jsx");
   chatPaneModule = await viteServer.ssrLoadModule("/src/components/ChatPane.jsx");
   chatMessagesModule = await viteServer.ssrLoadModule("/src/components/ChatMessages.jsx");
@@ -234,6 +238,8 @@ before(async () => {
   workflowRunsViewModule = await viteServer.ssrLoadModule("/src/components/WorkflowRunsView.jsx");
   workflowListItemModule = await viteServer.ssrLoadModule("/src/components/WorkflowListItem.jsx");
   remAwayReportModule = await viteServer.ssrLoadModule("/src/components/RemAwayReport.jsx");
+  lastKnownModule = await viteServer.ssrLoadModule("/src/lib/lastKnown.js");
+  workflowCopiesModule = await viteServer.ssrLoadModule("/src/lib/workflowCopies.js");
 });
 
 after(async () => {
@@ -242,6 +248,7 @@ after(async () => {
 });
 
 beforeEach(() => {
+  lastKnownModule?.forgetLastKnown("", { storage: null });
   globalThis.window = {
     goferApiBaseUrl: undefined,
     localStorage: {
@@ -358,6 +365,160 @@ test("configurable shortcuts distinguish Mod from Ctrl and accept platform delet
   );
 });
 
+for (const [settingsKey, projectKey] of [["s", "o"], ["o", "s"]]) {
+  test(`Desktop shortcuts sharing Ctrl+K open Settings with Ctrl+${settingsKey} and the project picker with Ctrl+${projectKey}`, async (t) => {
+    const keybindings = {
+      "settings.open": `Ctrl+KeyK Ctrl+Key${settingsKey.toUpperCase()}`,
+      "project.open": `Mod+KeyK Mod+Key${projectKey.toUpperCase()}`,
+    };
+    const picks = [];
+    const dom = await mountReact(React.createElement(appModule.default), createFetchMock([]), {
+      storage: { [settingsModule.SETTINGS_STORAGE_KEY]: JSON.stringify({ keybindings }) },
+      desktop: { workspace: { selectPath: async ({ directoryOnly }) => { picks.push(directoryOnly ? "folder" : "file"); } } },
+    });
+    t.after(() => dom.unmount());
+    const press = key => dom.dispatchWindow("keydown", { key, code: `Key${key.toUpperCase()}`, ctrlKey: true });
+    async function expectFileShortcut(reason) {
+      await press("o");
+      assert.deepEqual(picks, ["file"], reason);
+      picks.length = 0;
+    }
+    await dom.flush();
+    await press("k");
+    await dom.flush(1500);
+    await expectFileShortcut("after timeout Ctrl+O acts on its own");
+    await press("k");
+    await press("x");
+    await expectFileShortcut("an unmatched key clears both candidates");
+    await press("k");
+    const target = { closest: selector => selector === "[data-integrated-browser]" ? {} : null };
+    await dom.dispatchWindow("keydown", { key: "l", code: "KeyL", ctrlKey: true, target });
+    await expectFileShortcut("the address bar shortcut ends the sequence");
+    await press("k");
+    await press(projectKey);
+    assert.deepEqual(picks, ["folder"]);
+    await press("k");
+    await dom.dispatchWindow("keyup", { key: "Control", code: "ControlLeft" });
+    await dom.dispatchWindow("keydown", { key: "Control", code: "ControlLeft", ctrlKey: true });
+    await press(settingsKey);
+    await waitForAppSettings(dom);
+    assert.deepEqual(picks, ["folder"]);
+  });
+}
+
+test("Keybindings warns about identical shortcuts and single keys that consume a sequence, but allows shared first keys", async (t) => {
+  const dom = await mountReact(React.createElement(appModule.default), createFetchMock([]));
+  t.after(() => dom.unmount());
+  await openAppSettings(dom);
+  await dom.click(dom.byText("Keybindings"));
+  for (const second of ["s", "o", ""]) {
+    const control = dom.byLabel("Change Open settings keybinding");
+    await dom.click(control);
+    await dom.keyDown(control, "k", { code: "KeyK", ctrlKey: true });
+    if (second) await dom.keyDown(control, second, { code: `Key${second.toUpperCase()}`, ctrlKey: true });
+    else await dom.flush(900);
+    assert.equal(textOf(control), second ? `Ctrl+K, Ctrl+${second.toUpperCase()}` : "Ctrl+K");
+    assert.equal(dom.text().includes("Conflicts with Open project folder"), second !== "s");
+    assert.equal(dom.text().includes("Conflicts with Open settings"), second !== "s");
+  }
+});
+
+async function openAppSettings(dom) {
+  await dom.click(dom.byLabel("Open settings"));
+  return waitForAppSettings(dom);
+}
+
+async function waitForAppSettings(dom) {
+  for (let attempt = 0; attempt < 100 && !dom.text().includes("Autosave files"); attempt++) await dom.wait(10);
+  return dom.byLabel("Application settings");
+}
+
+function settingsSwitch(panel, key) {
+  const row = allElements(panel).find(node => node.getAttribute?.("data-setting-row") === key);
+  return allElements(row).find(node => node.getAttribute?.("role") === "switch");
+}
+
+test("Settings keeps failed edits for this session and Retry saves the latest values across reload", async () => {
+  const key = settingsModule.SETTINGS_STORAGE_KEY;
+  const dom = await mountReact(React.createElement(appModule.default), createFetchMock([]));
+  try {
+    let panel = await openAppSettings(dom);
+    await dom.flush(120);
+    const storage = window.localStorage;
+    const write = storage.setItem;
+    let blocked = true;
+    let attempts = 0;
+    storage.setItem = (name, value) => {
+      if (name === key) {
+        attempts++;
+        if (blocked) throw new DOMException("Storage full", "QuotaExceededError");
+      }
+      write(name, value);
+    };
+    await dom.click(settingsSwitch(panel, "autosave"));
+    await dom.flush(120);
+    assert.equal(settingsSwitch(panel, "autosave").getAttribute("aria-checked"), "false");
+    assert.equal(settingsModule.loadAppSettings().general.autosave, true);
+    const alert = allElements(panel).find(node => node.getAttribute?.("role") === "alert");
+    assert.ok(alert, "Settings warns when the local write fails");
+    assert.match(textOf(alert), /only to this session/);
+    assert.doesNotMatch(textOf(panel), /Saved on this device/);
+    await dom.click(dom.byExactText("Retry"));
+    assert.equal(attempts, 2);
+    assert.match(textOf(panel), /Still unable to save settings/);
+    await dom.click(dom.byLabel("Close settings"));
+    panel = await openAppSettings(dom);
+    assert.equal(settingsSwitch(panel, "autosave").getAttribute("aria-checked"), "false");
+    assert.match(textOf(panel), /only to this session/);
+    await dom.click(settingsSwitch(panel, "updates"));
+    blocked = false;
+    await dom.click(dom.byExactText("Retry"));
+    assert.equal(attempts, 3, "Retry writes immediately, including the pending edit");
+    assert.doesNotMatch(textOf(panel), /Retry|this session/);
+    assert.match(textOf(panel), /Saved on this device/);
+    blocked = true;
+    await dom.flush(120);
+    assert.equal(attempts, 3, "no older timer writes again after Retry");
+    const reloaded = settingsModule.loadAppSettings().general;
+    assert.equal(reloaded.autosave, false);
+    assert.equal(reloaded.checkForUpdates, false);
+  } finally { await dom.unmount(); }
+});
+
+test("Settings clears the warning on an automatic save and a cancelled preview cannot undo it", async (t) => {
+  const pending = Promise.withResolvers();
+  const features = { get: async () => ({ "device-network": false }), set: t.mock.fn(() => pending.promise) };
+  const dom = await mountReact(React.createElement(appModule.default), createFetchMock([]), { desktop: { features } });
+  try {
+    const panel = await openAppSettings(dom);
+    const storage = window.localStorage;
+    const write = storage.setItem;
+    storage.setItem = (name, value) => {
+      if (name === settingsModule.SETTINGS_STORAGE_KEY) throw new Error("Unavailable");
+      write(name, value);
+    };
+    await dom.click(settingsSwitch(panel, "autosave"));
+    await dom.change(dom.byLabel("Search settings"), "Phone and desktop pairing");
+    await dom.click(dom.byLabel("Preview Phone and desktop pairing"));
+    assert.equal(features.set.mock.callCount(), 1);
+    assert.match(textOf(panel), /Retry/);
+    await dom.change(dom.byLabel("Search settings"), "");
+    storage.setItem = write;
+    await dom.click(settingsSwitch(panel, "updates"));
+    await dom.flush(120);
+    assert.doesNotMatch(textOf(panel), /Retry|this session/);
+    pending.resolve({ cancelled: true, features: await features.get() });
+    await dom.flush(120);
+    const reloaded = settingsModule.loadAppSettings().general;
+    assert.equal(reloaded.autosave, false);
+    assert.equal(reloaded.checkForUpdates, false);
+  } finally { await dom.unmount(); }
+});
+
+function settingsCategoryIds(query, capabilities = []) {
+  return settingsPopoverModule.settingsCategoriesForQuery(query, { providerState: { capabilities } }).map(section => section.id);
+}
+
 test("settings dropdown exposes useful app categories and searchable commands", () => {
   const markup = renderToStaticMarkup(React.createElement(settingsPopoverModule.default, {
     onChange() {},
@@ -375,15 +536,18 @@ test("settings dropdown exposes useful app categories and searchable commands", 
   assert.doesNotMatch(markup, /Paired devices/);
   assert.match(markup, /Keybindings/);
   assert.match(markup, /Initial sidebar/);
-  assert.deepEqual(settingsPopoverModule.settingsCategoriesForQuery("autosave"), ["general", "editor"]);
-  assert.deepEqual(settingsPopoverModule.settingsCategoriesForQuery("open browser"), ["keybindings"]);
-  assert.deepEqual(settingsPopoverModule.settingsCategoriesForQuery("toggle project pane"), ["keybindings"]);
-  assert.deepEqual(settingsPopoverModule.settingsCategoriesForQuery("toggle Rem"), ["keybindings"]);
-  assert.deepEqual(settingsPopoverModule.settingsCategoriesForQuery("data directory"), ["general"]);
-  assert.deepEqual(settingsPopoverModule.settingsCategoriesForQuery("microphone"), ["devices"]);
-  for (const query of ["paired devices", "phone", "pairing", "QR", "revoke"]) {
-    assert.deepEqual(settingsPopoverModule.settingsCategoriesForQuery(query), ["devices"]);
+  assert.deepEqual(settingsCategoryIds("autosave"), ["general", "editor"]);
+  assert.deepEqual(settingsCategoryIds("open browser"), ["keybindings"]);
+  assert.deepEqual(settingsCategoryIds("toggle project pane"), ["keybindings"]);
+  assert.deepEqual(settingsCategoryIds("toggle Rem"), ["keybindings"]);
+  assert.deepEqual(settingsCategoryIds("data directory"), ["general"]);
+  assert.deepEqual(settingsCategoryIds("microphone"), ["devices"]);
+  for (const query of ["paired devices", "QR", "revoke"]) {
+    assert.deepEqual(settingsCategoryIds(query), ["devices"]);
   }
+  // Include phone turns, shared tabs, usage alerts and the pairing preview.
+  assert.deepEqual(settingsCategoryIds("phone"), ["devices", "computers", "browser", "usage", "developer"]);
+  assert.deepEqual(settingsCategoryIds("pairing"), ["devices", "developer"]);
 });
 
 test("settings call Raticode's data folder by its glossary name", async () => {
@@ -400,8 +564,8 @@ test("settings call Raticode's data folder by its glossary name", async () => {
   assert.match(general, /title="Data folder"/);
   assert.doesNotMatch(general, /[Aa]pplication data|app data/);
   // Both the glossary term and the old wording find the row.
-  assert.deepEqual(settingsPopoverModule.settingsCategoriesForQuery("data folder"), ["general", "developer"]);
-  assert.deepEqual(settingsPopoverModule.settingsCategoriesForQuery("data directory"), ["general"]);
+  assert.deepEqual(settingsCategoryIds("data folder"), ["general", "developer"]);
+  assert.deepEqual(settingsCategoryIds("data directory"), ["general"]);
 
   window.goferDesktop = { developer: { info: () => new Promise(() => {}), action: async () => "" } };
   const { default: DeveloperSettings } = await viteServer.ssrLoadModule("/src/components/DeveloperSettings.jsx");
@@ -588,6 +752,47 @@ test("text zoom stays consistent across views and ignores the graph visualizatio
   assert.equal(zoomFactors.at(-1), 1);
   await dom.unmount();
   assert.equal(zoomFactors.at(-1), 1);
+});
+
+test("device settings keep a microphone that went away chosen, and name it again once it is back without a devicechange", async () => {
+  let present = false;
+  let enumerations = 0;
+  function SettingsHarness() {
+    const [settings, setSettings] = React.useState(settingsModule.updateSetting(settingsModule.DEFAULT_APP_SETTINGS, "devices.audioInputId", "kvm-mic"));
+    return React.createElement(settingsPopoverModule.default, {
+      onChange: (path, value) => setSettings((current) => settingsModule.updateSetting(current, path, value)),
+      onClose() {}, onResetAll() {}, open: true, settings,
+    });
+  }
+  const dom = await mountReact(React.createElement(SettingsHarness), createFetchMock([
+    jsonResponse("/api/devices", { experimental_network: true, enabled: false, peers: [] }),
+  ]), { setup() {
+    navigator.mediaDevices = {
+      async enumerateDevices() {
+        enumerations++;
+        return [{ deviceId: "webcam-mic", kind: "audioinput", label: "Webcam" },
+          ...(present ? [{ deviceId: "kvm-mic", kind: "audioinput", label: "Desk mic" }] : [])];
+      },
+    };
+  } });
+  const chosen = () => {
+    const select = dom.byLabel("Microphone input device");
+    const value = reactProps(select).value;
+    return { value, label: textOf(allElements(select).find(node => node.tagName === "OPTION" && node.value === value)) };
+  };
+  try {
+    await dom.click(dom.byText("Devices"));
+    await dom.flush();
+    assert.deepEqual(chosen(), { value: "kvm-mic", label: "Unavailable microphone" }, "the choice stays while the microphone is away");
+    present = true;
+    for (const end = Date.now() + 5000; chosen().label !== "Desk mic" && Date.now() < end;) { await dom.wait(50); await dom.flush(); }
+    assert.deepEqual(chosen(), { value: "kvm-mic", label: "Desk mic" }, "the periodic check finds it back");
+    const seen = enumerations;
+    await dom.wait(2500);
+    assert.equal(enumerations, seen, "nothing keeps polling once it is back");
+  } finally {
+    await dom.unmount();
+  }
 });
 
 test("device settings select and test a microphone with a live input meter", async () => {
@@ -894,6 +1099,939 @@ test("device settings download the offline model with progress and test macOS sp
     await dom.flush();
     assert.deepEqual(requests, ["/api/chat/transcribe/model", "/api/chat/transcribe/engines/test"]);
     assert.match(dom.text(), /macOS speech recognition works \(en-US\)\. Speech is recognized on this Mac\./);
+  } finally { await dom.unmount(); }
+});
+
+test("Settings search shows every displayed row label in its category, including both Font size controls", async () => {
+  const { SETTINGS_SECTIONS } = await viteServer.ssrLoadModule("/src/lib/settingsSections.js");
+  const settings = settingsModule.normalizeAppSettings({ assistant: { chatProvider: "claude_code", commandSlotsEnabled: true } });
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, settings, onChange() {}, onClose() {}, onResetAll() {},
+  }), createFetchMock([
+    jsonResponse("/api/provider/capabilities?snapshot=1", remProviderCapabilities()),
+    jsonResponse("/api/computers", { computers: [] }),
+    jsonResponse("/api/computers/placement", { strategies: [], computers: [], consumers: [], order: [] }),
+  ]));
+  const all = () => allElements(dom.container);
+  const rows = () => all().filter(el => el.getAttribute("data-setting-row") && el.tagName === "DIV");
+  const labels = new Map();
+  try {
+    // Read the labels from the unfiltered controls, including conditional Rem rows.
+    for (const { label } of SETTINGS_SECTIONS) {
+      await dom.click(all().find(el => el.tagName === "BUTTON" && textOf(el) === label));
+      for (const row of rows()) {
+        const title = allElements(row).find(el => el.tagName === "P" && el.getAttribute("id"));
+        if (!title) continue;
+        const names = [textOf(title)];
+        if (row.getAttribute("role") === "group") {
+          for (const control of allElements(row).filter(el => el.tagName === "SELECT")) names.push(control.getAttribute("aria-label"));
+        }
+        for (const name of names) {
+          if (!labels.has(name)) labels.set(name, []);
+          labels.get(name).push([label, row.getAttribute("data-setting-row")]);
+        }
+      }
+    }
+    assert.ok(labels.size >= 71 && labels.has("Rem chat model") && labels.has("New tasks and threads") && labels.has("Builds at once"));
+    assert.deepEqual(labels.get("Font size"), [["Editor", "fontSize"], ["Terminal", "fontSize"]]);
+    for (const [name, expected] of labels) {
+      await dom.change(dom.byLabel("Search settings"), name);
+      for (const [category, key] of expected) {
+        const section = all().find(el => el.tagName === "H2" && textOf(el) === category)?.parentNode;
+        const match = section && allElements(section).find(el => el.getAttribute("data-setting-row") === key);
+        assert.ok(match && (textOf(match).includes(name) || allElements(match).some(el => el.getAttribute("aria-label") === name)), `${category} › ${name}`);
+      }
+    }
+  } finally { await dom.unmount(); }
+});
+
+function visibleSettingsElements(root) {
+  return allElements(root).filter(el => {
+    for (let node = el; node && node !== root; node = node.parentNode) {
+      if (node.getAttribute("hidden") != null || node.getAttribute("aria-hidden") === "true") return false;
+      if (node.parentNode?.tagName === "DETAILS" && node.tagName !== "SUMMARY"
+        && node.parentNode.getAttribute("open") == null && !node.parentNode.open) return false;
+    }
+    return true;
+  });
+}
+
+test("Settings search finds the paired desktop switch by its description and hint", async () => {
+  const devices = {
+    enabled: true, experimental_network: true, rem_ready: true, lan_available: true,
+    peers: [{ device_id: "office", role: "desktop", state: "active", name: "Office" }],
+  };
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, settings: settingsModule.DEFAULT_APP_SETTINGS, onChange() {}, onClose() {},
+  }), createFetchMock([jsonResponse("/api/devices", devices)]));
+  const title = "Run threads from this desktop";
+  try {
+    for (const term of ["start Rem threads that run on this computer", "It chooses the provider, model and permissions",
+      "Turning this off ends the threads it started here", title]) {
+      await dom.change(dom.byLabel("Search settings"), term);
+      await dom.flush();
+      const toggle = visibleSettingsElements(dom.container).find(el =>
+        el.getAttribute("role") === "switch" && textOf(el.parentNode).includes(title));
+      assert.ok(toggle, term);
+      assert.ok(textOf(toggle.parentNode).includes(term));
+      assert.equal(toggle.checked, false);
+    }
+  } finally { await dom.unmount(); }
+});
+
+test("Settings search keeps the Run threads switches distinguishable by paired desktop name", async () => {
+  const devices = {
+    enabled: true, experimental_network: true, rem_ready: true, lan_available: true,
+    peers: [
+      { device_id: "a", role: "desktop", state: "active", name: "Studio" },
+      { device_id: "b", role: "desktop", state: "active", name: "Kitchen" },
+    ],
+    thread_host_peers: ["b"],
+  };
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, initialCategory: "devices", settings: settingsModule.DEFAULT_APP_SETTINGS, onChange() {}, onClose() {},
+  }), createFetchMock([jsonResponse("/api/devices", devices)]));
+  const description = "It chooses the provider, model and permissions";
+  try {
+    for (const term of ["", description]) {
+      if (term) await dom.change(dom.byLabel("Search settings"), term);
+      await dom.flush();
+      const visible = visibleSettingsElements(dom.container);
+      const switches = visible.filter(el => el.getAttribute("role") === "switch"
+        && textOf(el.parentNode).includes("Run threads from this desktop"));
+      assert.deepEqual(switches.map(el => [el.getAttribute("aria-label"), el.checked]), [
+        ["Run threads from this desktop (Studio)", false],
+        ["Run threads from this desktop (Kitchen)", true],
+      ]);
+      for (const control of switches) {
+        const ids = control.getAttribute("aria-describedby").split(/\s+/);
+        const help = ids.map(id => textOf(visible.find(el => el.getAttribute("id") === id))).join(" ");
+        assert.ok(help.includes(description));
+        assert.ok(help.includes("Turning this off ends the threads it started here"));
+      }
+    }
+  } finally { await dom.unmount(); }
+});
+
+test("Settings > Devices shows a locked paired desktop as Locked with an Unlock button", async () => {
+  const devices = {
+    enabled: true, experimental_network: true, rem_ready: true, lan_available: true,
+    peers: [{ device_id: "office", role: "desktop", state: "active", name: "Office" }],
+    thread_host_peers: ["office"],
+    phone_guard: { enabled: true, flagged: { office: 1 },
+      locked: [{ device_id: "office", locked_at: 1700000000, rules: ["credential_file"], reasons: ["asks to show or send a file that usually holds credentials"] }] },
+  };
+  const unlocked = { ...devices, phone_guard: { enabled: true, flagged: { office: 1 }, locked: [] } };
+  let current = devices;
+  const fetchMock = createFetchMock([(url, options = {}) => {
+    if (url !== "/api/devices") return null;
+    if (options.method === "POST") current = unlocked;
+    const payload = current;
+    return { ok: true, status: 200, json: async () => payload };
+  }]);
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, initialCategory: "devices", settings: settingsModule.DEFAULT_APP_SETTINGS, onChange() {}, onClose() {},
+  }), fetchMock);
+  const visible = () => visibleSettingsElements(dom.container);
+  const button = title => visible().find(el => el.tagName === "BUTTON" && textOf(el) === title);
+  try {
+    await dom.flush();
+    const entry = visible().find(el => el.tagName === "LI" && allElements(el).some(child => child.tagName === "H5" && textOf(child) === "Office"));
+    assert.ok(entry);
+    // The status pill next to its name says Locked, not Paired.
+    assert.ok(textOf(entry).startsWith("OfficeNot connected yetLocked"), textOf(entry).slice(0, 60));
+    assert.match(textOf(entry), /Raticode stopped a request from Office because it asks to show or send a file that usually holds credentials/);
+    assert.match(textOf(entry), /Until you unlock it, threads it runs on this computer can't start or take new messages, and this computer refuses the tasks and Desktop work it sends\. What it sent earlier waits\./);
+    await dom.click(button("Unlock…"));
+    await dom.click(button("Unlock computer"));
+    await dom.flush();
+    const posted = fetchMock.calls.filter(call => call.options.method === "POST").map(call => JSON.parse(call.options.body));
+    assert.deepEqual(posted, [{ action: "unlock_phone", device_id: "office", confirm: true }]);
+    assert.equal(button("Unlock…"), undefined);
+  } finally { await dom.unmount(); }
+});
+
+test("the window notice names a locked paired desktop and opens Settings > Devices", async () => {
+  const { default: LockedDeviceNotice } = await viteServer.ssrLoadModule("/src/components/LockedDeviceNotice.jsx");
+  let reviewed = 0;
+  const locks = [{ deviceId: "office", name: "Office", desktop: true, lockedAt: 10, reasons: [] }];
+  const dom = await mountReact(React.createElement(LockedDeviceNotice, { locks, onReview: () => { reviewed += 1; } }), createFetchMock([]));
+  try {
+    const alert = allElements(dom.container).find(el => el.getAttribute("role") === "alert");
+    assert.equal(alert.getAttribute("aria-label"), "Locked desktop");
+    assert.match(textOf(alert), /^Office is locked: Raticode stopped a suspicious request from it to run work here\./);
+    await dom.click(allElements(dom.container).find(el => el.tagName === "BUTTON" && textOf(el) === "Review"));
+    assert.equal(reviewed, 1);
+  } finally { await dom.unmount(); }
+  const none = await mountReact(React.createElement(LockedDeviceNotice, { locks: [], onReview() {} }), createFetchMock([]));
+  try { assert.equal(allElements(none.container).some(el => el.getAttribute("role") === "alert"), false); }
+  finally { await none.unmount(); }
+});
+
+test("Settings search opens matching phone and desktop pairing fields without starting pairing", async () => {
+  const devices = {
+    experimental_network: true, enabled: true, lan_available: true, rem_ready: true,
+    peers: [{ device_id: "a", role: "desktop", state: "pending", name: "Studio" }],
+  };
+  const fetchMock = createFetchMock([jsonResponse("/api/devices", devices)]);
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, initialCategory: "devices", settings: settingsModule.DEFAULT_APP_SETTINGS, onChange() {}, onClose() {},
+  }), fetchMock);
+  const visible = () => visibleSettingsElements(dom.container);
+  const button = title => visible().find(el => el.tagName === "BUTTON" && textOf(el) === title);
+  const field = (tag, title) => visible().find(el => el.tagName === tag && el.parentNode.tagName === "LABEL"
+    && textOf(el.parentNode).includes(title));
+  const search = async term => {
+    if (term) assert.ok(settingsCategoryIds(term).includes("devices"), term);
+    await dom.change(dom.byLabel("Search settings"), term);
+    await dom.flush();
+  };
+  try {
+    await dom.flush();
+    assert.equal(field("INPUT", "Name this computer"), undefined);
+    for (const term of ["Name this computer", "Shown on the phone or computer you pair with.", "What are you pairing?"]) {
+      await search(term);
+      assert.ok(field("INPUT", "Name this computer"), term);
+      assert.ok(button("Phone") && button("Another computer"));
+    }
+    await dom.change(field("INPUT", "Name this computer"), "Studio");
+    for (const term of ["Invitation link", "B. Paste an invitation", "the other computer created the link", "Review identity"]) {
+      await search(term);
+      assert.equal(button("Another computer").getAttribute("aria-pressed"), "true", term);
+      assert.ok(field("TEXTAREA", "Invitation link"), term);
+      assert.equal(reactProps(button("Review identity")).disabled, true);
+    }
+    await dom.click(button("Phone"));
+    assert.ok(button("Create QR code"));
+    for (const term of ["A. Invite from this computer", "Create an invitation link", "Both computers need Raticode open"]) {
+      await search(term);
+      assert.ok(button("Create invitation link"), term);
+    }
+    for (const term of ["Scan the QR code with your phone", "There is no internet relay", "Confirm the security code"]) {
+      await search(term);
+      assert.ok(button("Create QR code"), term);
+      assert.ok(button("Identity matches, confirm pairing"), "an existing request stays reachable");
+    }
+    await search("Name this computer");
+    assert.equal(field("INPUT", "Name this computer").value, "Studio");
+    await search("");
+    assert.equal(field("INPUT", "Name this computer"), undefined);
+    assert.ok(!fetchMock.calls.some(call => call.url === "/api/devices" && call.options.method === "POST"));
+  } finally { await dom.unmount(); }
+});
+
+test("Settings search keeps invitations with the device type that requested them", async () => {
+  const devices = { experimental_network: true, enabled: true, lan_available: true, rem_ready: true, peers: [] };
+  const actions = [];
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, initialCategory: "devices", settings: settingsModule.DEFAULT_APP_SETTINGS, onChange() {}, onClose() {},
+  }), createFetchMock([(url, options) => {
+    if (url !== "/api/devices") return null;
+    if (options.method !== "POST") return { ok: true, json: async () => devices };
+    const { action, device } = JSON.parse(options.body);
+    actions.push([action, device]);
+    return { ok: true, json: async () => ({ uri: device + "-link", qr: device + "-qr", expires_at: Date.now() / 1000 + 300 }) };
+  }]));
+  const visible = () => visibleSettingsElements(dom.container);
+  const field = name => visible().find(el => el.getAttribute("aria-label") === name);
+  const button = title => visible().find(el => el.tagName === "BUTTON" && textOf(el) === title);
+  const search = async term => {
+    await dom.change(dom.byLabel("Search settings"), term);
+    await dom.flush();
+  };
+  try {
+    await search("Create QR code");
+    await dom.click(button("Create QR code"));
+    await dom.flush();
+    await search("Copy link");
+    assert.equal(field("Pairing invitation").value, "phone-link");
+    await search("Copy invitation link");
+    assert.equal(field("Desktop invitation link")?.value, undefined);
+    assert.ok(button("Create invitation link"));
+    await search("Cancel invitation");
+    assert.equal(button("Phone").getAttribute("aria-pressed"), "true");
+    assert.ok(button("Cancel invitation"));
+    assert.ok(button("New QR code"));
+    await search("Copy link");
+    assert.equal(field("Pairing invitation").value, "phone-link");
+    await dom.click(button("Another computer"));
+    assert.equal(field("Desktop invitation link")?.value, undefined);
+    await dom.click(button("Create invitation link"));
+    await dom.flush();
+    assert.equal(field("Desktop invitation link").value, "desktop-link");
+    await search("New QR code");
+    assert.ok(button("Create QR code"));
+    assert.ok(!visible().some(el => el.tagName === "IMG" && el.getAttribute("alt") === "One-time pairing invitation QR code"));
+    await search("Pairing invitation");
+    assert.equal(field("Pairing invitation")?.value, undefined);
+    await search("Cancel invitation");
+    assert.equal(button("Another computer").getAttribute("aria-pressed"), "true");
+    assert.ok(button("Cancel invitation"));
+    assert.equal(field("Desktop invitation link").value, "desktop-link");
+    await search("Desktop invitation link");
+    assert.equal(field("Desktop invitation link").value, "desktop-link");
+    assert.deepEqual(actions, [["invite", "phone"], ["invite", "desktop"]]);
+  } finally { await dom.unmount(); }
+});
+
+test("Settings search reveals matching peer actions without changing device trust", async () => {
+  const devices = {
+    experimental_network: true, enabled: true, lan_available: true, rem_ready: true,
+    peers: [
+      { device_id: "phone", role: "controller", state: "active", name: "Mobile" },
+      { device_id: "pending", role: "desktop", state: "pending", name: "Kitchen" },
+      { device_id: "active", role: "desktop", state: "active", name: "Studio" },
+      { device_id: "revoked", role: "desktop", state: "revoked", name: "Office" },
+    ],
+  };
+  const fetchMock = createFetchMock([jsonResponse("/api/devices", devices)]);
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, initialCategory: "devices", settings: settingsModule.DEFAULT_APP_SETTINGS, onChange() {}, onClose() {},
+  }), fetchMock);
+  const visible = () => visibleSettingsElements(dom.container);
+  const buttons = title => visible().filter(el => el.tagName === "BUTTON" && textOf(el) === title);
+  const search = async term => {
+    assert.ok(settingsCategoryIds(term).includes("devices"), term);
+    await dom.change(dom.byLabel("Search settings"), term);
+    await dom.flush();
+  };
+  try {
+    await dom.flush();
+    for (const [title, names] of [
+      ["Reconnect", ["Studio"]], ["Identity matches, confirm pairing", ["Kitchen"]],
+      ["Unpair", ["Mobile", "Kitchen", "Studio"]],
+    ]) {
+      await search(title);
+      assert.equal(buttons(title).length, names.length, title);
+      assert.deepEqual(visible().filter(el => el.tagName === "H5").map(el => textOf(el)), names);
+      assert.equal(buttons("Unpair device").length, 0);
+    }
+    await search("Does this code match the one on your other desktop?");
+    assert.equal(buttons("Identity matches, confirm pairing").length, 1);
+    await search("New QR code");
+    assert.ok(buttons("Create QR code").length);
+    assert.equal(buttons("Unpair").length, 0, "an incidental mention in the Unpair help is not a second result");
+    await search("Revoked devices (1)");
+    assert.equal(buttons("Remove from revoked list").length, 1);
+    await search("Review flagged requests");
+    assert.ok(visible().some(el => el.tagName === "P" && textOf(el) === "No paired devices match this search."));
+    await search("Remove from revoked list");
+    assert.equal(buttons("Remove from revoked list").length, 1);
+    await search("Refresh fleet status");
+    assert.equal(buttons("Refresh fleet status").length, 1);
+    assert.ok(fetchMock.calls.filter(call => call.url === "/api/devices").every(call => !call.options.method || call.options.method === "GET"));
+  } finally { await dom.unmount(); }
+});
+
+test("Settings search keeps matching phone and revocation controls alongside exact labels", async () => {
+  const devices = {
+    experimental_network: true, enabled: true, lan_available: true, rem_ready: true,
+    peers: [
+      { device_id: "a", role: "controller", state: "active", name: "Mobile" },
+      { device_id: "b", role: "desktop", state: "active", name: "Studio" },
+      { device_id: "c", role: "desktop", state: "revoked", name: "Office" },
+    ],
+    grants: [{ device_id: "b", thread_id: "thread", title: "Notes" }],
+  };
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/devices", devices),
+    jsonResponse("/api/computers", { computers: [] }),
+    jsonResponse("/api/computers/placement", { strategies: [], computers: [], consumers: [], order: [] }),
+  ]);
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, initialCategory: "devices", settings: settingsModule.DEFAULT_APP_SETTINGS, onChange() {}, onClose() {},
+  }), fetchMock);
+  const visible = () => visibleSettingsElements(dom.container);
+  const button = title => visible().find(el => el.tagName === "BUTTON" && textOf(el) === title);
+  try {
+    await dom.change(dom.byLabel("Search settings"), "Phone");
+    await dom.flush();
+    assert.ok(button("Create QR code"));
+    for (const title of ["Sync desktop threads with this phone", "Use Raticode from this phone", "Let this phone wake this computer"]) {
+      assert.ok(visible().some(el => el.tagName === "LABEL" && textOf(el).includes(title)), title);
+    }
+    await dom.change(dom.byLabel("Search settings"), "Revoke");
+    await dom.flush();
+    assert.ok(button("Revoke"));
+    assert.ok(button("Revoke thread access"));
+    assert.ok(button("Remove from revoked list"));
+    assert.equal(button("Choose allowed project"), undefined, "the delegation description only mentions revocation");
+    assert.ok(!fetchMock.calls.some(call => call.url === "/api/devices" && call.options.method === "POST"));
+  } finally { await dom.unmount(); }
+});
+
+test("Settings search keeps grant controls when delegation also matches shared conversations", async () => {
+  const devices = {
+    experimental_network: true, enabled: true, rem_ready: true, lan_available: true,
+    peers: [{ device_id: "a", role: "desktop", state: "active", name: "Studio" }],
+    grants: [{ device_id: "a", thread_id: "thread", title: "Notes" }],
+  };
+  const fetchMock = createFetchMock([jsonResponse("/api/devices", devices)]);
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, settings: settingsModule.DEFAULT_APP_SETTINGS, onChange() {}, onClose() {},
+  }), fetchMock, { desktop: { workspace: { selectPath: async () => "/projects/notes" } } });
+  const visible = () => visibleSettingsElements(dom.container);
+  const button = name => visible().find(el => el.tagName === "BUTTON" && textOf(el) === name);
+  try {
+    await dom.change(dom.byLabel("Search settings"), "Create QR code");
+    await dom.flush();
+    assert.ok(button("Create QR code"));
+    await dom.change(dom.byLabel("Search settings"), "delegation");
+    await dom.flush();
+    assert.ok(button("View conversation"));
+    assert.equal(visible().find(el => el.getAttribute("aria-describedby") === "fleet-grant-a").checked, false);
+    assert.ok(button("Choose allowed project"));
+    assert.equal(reactProps(button("Grant this thread access")).disabled, true);
+    await dom.click(button("Choose allowed project"));
+    await dom.flush();
+    assert.equal(reactProps(button("Grant this thread access")).disabled, false);
+    assert.ok(!fetchMock.calls.some(call => call.url === "/api/devices" && call.options.method === "POST"));
+  } finally { await dom.unmount(); }
+});
+
+test("Settings search indexes Desktop work groups and shows their controls without changing permissions", async () => {
+  const devices = {
+    enabled: true, experimental_network: true, rem_ready: true, lan_available: true,
+    peers: [{ device_id: "a", role: "desktop", state: "active", name: "Studio" }],
+    grants: [{ device_id: "a", thread_id: "thread", title: "Notes" }],
+    fleet: [{ device_id: "a", shared_threads: [{ thread_id: "shared", project_id: "project", title: "Planning" }] }],
+  };
+  const fetchMock = createFetchMock([jsonResponse("/api/devices", devices)]);
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, initialCategory: "devices", settings: settingsModule.DEFAULT_APP_SETTINGS, onChange() {}, onClose() {},
+  }), fetchMock);
+  const visible = () => visibleSettingsElements(dom.container);
+  const field = label => visible().find(el => ["INPUT", "SELECT", "TEXTAREA"].includes(el.tagName)
+    && directText(el.parentNode).trim() === label);
+  const search = async term => {
+    assert.ok(settingsCategoryIds(term).includes("devices"), term);
+    await dom.change(dom.byLabel("Search settings"), term);
+    await dom.flush();
+  };
+  try {
+    await dom.flush();
+    assert.equal(field("Conversation name"), undefined);
+    const delegate = "Allow this thread to delegate work to paired desktops";
+    for (const [term, label] of [
+      ["Desktop work", "Conversation name"], ["Advanced thread identifiers", "Thread ID"],
+      ["Thread ID", "Thread ID"], ["Project ID", "Project ID"], ["Project and permissions", "Local permission"],
+      ["Local permission", "Local permission"], ["Delegation to other desktops", delegate],
+      [delegate, delegate], ["Each desktop requires its own project grant", delegate],
+      ["Send work to this desktop", "Request ID"], ["Shared thread", "Shared thread"],
+      ["Set this desktop’s address by hand", "Private IP address"], ["Private IP address", "Private IP address"],
+      ["The saved identity pin", "Port"],
+    ]) {
+      await search(term);
+      const control = field(label);
+      assert.ok(control, term);
+      if (label === delegate) assert.equal(control.checked, false);
+      if (label === "Local permission") assert.equal(reactProps(control).value, "read-only");
+    }
+    for (const term of ["Shared conversations", "Shared conversations (1)", "View conversation", "Choose and offer a project file", "Revoke thread access",
+      "Grant this thread access", "Choose allowed project", "Queue work", "New request", "Check result", "Save peer address"]) {
+      await search(term);
+      const action = term.startsWith("Shared conversations") ? "View conversation" : term;
+      assert.ok(visible().some(el => el.tagName === "BUTTON" && textOf(el) === action), term);
+    }
+    await search("Private IP address");
+    await dom.change(field("Private IP address"), "192.168.1.10");
+    await search("Local permission");
+    await search("Private IP address");
+    assert.equal(field("Private IP address").value, "192.168.1.10", "search preserves the draft address");
+    await dom.change(dom.byLabel("Search settings"), "");
+    await dom.flush();
+    assert.equal(field("Private IP address"), undefined);
+    assert.equal(visible().find(el => el.getAttribute("aria-label") === "Run threads from this desktop (Studio)").checked, false);
+    assert.ok(fetchMock.calls.filter(call => call.url === "/api/devices").every(call => !call.options.method || call.options.method === "GET"));
+  } finally { await dom.unmount(); }
+});
+
+test("Settings search explains Desktop work when there is no active desktop and never starts pairing", async () => {
+  for (const enabled of [false, true]) {
+    const fetchMock = createFetchMock([jsonResponse("/api/devices", { experimental_network: true, enabled, peers: [] })]);
+    const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+      open: true, settings: settingsModule.DEFAULT_APP_SETTINGS, onChange() {}, onClose() {},
+    }), fetchMock);
+    try {
+      await dom.change(dom.byLabel("Search settings"), "Private IP address");
+      await dom.flush();
+      assert.ok(dom.text().includes("Pair another computer to use Desktop work."));
+      const button = enabled ? "Pair a device" : "Set up device pairing";
+      assert.ok(visibleSettingsElements(dom.container).some(el => el.tagName === "BUTTON" && textOf(el) === button));
+      assert.ok(!fetchMock.calls.some(call => call.url === "/api/devices" && call.options.method === "POST"));
+    } finally { await dom.unmount(); }
+  }
+});
+
+test("Settings search explains the Tailscale prerequisite until device pairing is enabled", async () => {
+  const devices = { enabled: false, experimental_network: true, rem_ready: true, lan_available: true, peers: [] };
+  const actions = [];
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, settings: settingsModule.DEFAULT_APP_SETTINGS, onChange() {}, onClose() {},
+  }), createFetchMock([(url, options) => {
+    if (url !== "/api/devices") return null;
+    if (options.method === "POST") {
+      actions.push(JSON.parse(options.body));
+      devices.enabled = true;
+    }
+    return { ok: true, json: async () => ({ ...devices }) };
+  }]));
+  const visible = () => visibleSettingsElements(dom.container);
+  const heading = "Away from home with Tailscale";
+  const title = "Also listen on this computer's Tailscale address";
+  const toggle = () => visible().find(el => el.getAttribute("role") === "switch" && textOf(el.parentNode).includes(title));
+  try {
+    await dom.change(dom.byLabel("Search settings"), "Invitation link");
+    await dom.flush();
+    assert.ok(visible().some(el => el.tagName === "P" && textOf(el) === "Turn on pairing for this computer."));
+    assert.ok(visible().some(el => el.tagName === "BUTTON" && textOf(el) === "Set up device pairing"));
+    await dom.change(dom.byLabel("Search settings"), "Set up device pairing");
+    await dom.flush();
+    assert.ok(visible().some(el => el.tagName === "H4" && textOf(el) === "Use Rem from your phone"));
+    for (const term of [heading, title]) {
+      await dom.change(dom.byLabel("Search settings"), term);
+      await dom.flush();
+      assert.ok(visible().some(el => el.tagName === "H4" && textOf(el) === heading), term);
+      assert.ok(visible().some(el => el.tagName === "P" && /set up device pairing.*Tailscale/i.test(textOf(el))));
+      assert.equal(toggle(), undefined);
+    }
+    assert.deepEqual(actions, []);
+    await dom.click(visible().find(el => el.tagName === "BUTTON" && textOf(el) === "Set up device pairing"));
+    await dom.flush();
+    assert.deepEqual(actions, [{ action: "enable" }]);
+    assert.equal(toggle()?.checked, false, "the same search reveals the switch without enabling Tailscale");
+  } finally { await dom.unmount(); }
+});
+
+test("Settings search opens Tailscale setup for the heading, switch and description without changing it", async () => {
+  const devices = {
+    enabled: true, experimental_network: true, rem_ready: true, lan_available: true, peers: [],
+    tailnet: { enabled: false, state: "off" },
+  };
+  const fetchMock = createFetchMock([jsonResponse("/api/devices", devices)]);
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, initialCategory: "devices", settings: settingsModule.DEFAULT_APP_SETTINGS, onChange() {}, onClose() {},
+  }), fetchMock);
+  const visible = () => visibleSettingsElements(dom.container);
+  const heading = "Away from home with Tailscale";
+  const title = "Also listen on this computer's Tailscale address";
+  const toggle = () => visible().find(el => el.getAttribute("role") === "switch" && textOf(el.parentNode).includes(title));
+  try {
+    await dom.flush();
+    assert.ok(visible().some(el => el.tagName === "H4" && textOf(el) === heading));
+    assert.equal(toggle(), undefined, "off by default, setup starts folded");
+    for (const term of [heading, title, "mobile data or other Wi-Fi", "inside the Tailscale tunnel"]) {
+      await dom.change(dom.byLabel("Search settings"), term);
+      await dom.flush();
+      assert.ok(toggle(), term);
+      assert.equal(toggle().checked, false);
+      await dom.click(dom.byText("Hide"));
+      assert.equal(toggle(), undefined);
+    }
+    assert.ok(fetchMock.calls.filter(call => call.url === "/api/devices").every(call => !call.options.method || call.options.method === "GET"));
+  } finally { await dom.unmount(); }
+});
+
+test("Settings search reveals Configure usage reporting for a supported account across tabs and account filters", async () => {
+  const accounts = [
+    { id: "codex", provider: "codex", label: "Codex", windows: [] },
+    { id: "api", provider: "anthropic_api", profile: "Studio", windows: [] },
+  ];
+  const fetchMock = createFetchMock([
+    url => /^\/api\/usage\/(overview|refresh)\?/.test(url) ? { ok: true, json: async () => ({ accounts }) } : null,
+    jsonResponse("/api/usage/alerts", { enabled: true, thresholds: [80, 95] }),
+    jsonResponse("/api/usage/credentials?provider=anthropic_api&profile=Studio", { storage_available: true, fields: [] }),
+  ]);
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, initialCategory: "usage", settings: settingsModule.DEFAULT_APP_SETTINGS, onChange() {}, onClose() {},
+  }), fetchMock);
+  const visible = () => visibleSettingsElements(dom.container);
+  const label = "Configure usage reporting";
+  const accountNames = () => visible().filter(el => el.getAttribute("class") === "usage-identity").map(textOf);
+  try {
+    await dom.flush();
+    assert.ok(dom.text().includes(label), "the populated account has the control");
+    await dom.change(dom.byLabel("Usage account type"), "cli");
+    const filtered = accountNames();
+    assert.equal(filtered.length, 1);
+    assert.ok(filtered[0].includes("Codex"));
+    await dom.click(dom.byText("Tokens in Raticode"));
+    await dom.change(dom.byLabel("Search settings"), label);
+    await dom.flush();
+    const button = visible().find(el => el.tagName === "BUTTON" && textOf(el) === label);
+    assert.ok(button, "the account details and allowance tab are both open");
+    assert.ok(visible().some(el => textOf(el) === "Studio"));
+    assert.ok(!fetchMock.calls.some(call => call.url.startsWith("/api/usage/credentials")));
+    await dom.click(button);
+    await dom.flush();
+    assert.ok(visible().some(el => el.getAttribute("aria-label") === "Usage reporting settings"));
+    await dom.change(dom.byLabel("Search settings"), "");
+    assert.deepEqual(accountNames(), filtered, "clearing search restores the original account filter");
+  } finally { await dom.unmount(); }
+});
+
+test("Settings search keeps Sign in instructions reachable while filtering provider details", async () => {
+  const provider = {
+    id: "antigravity", displayName: "Antigravity", discoveredAt: new Date().toISOString(),
+    discoveryStatus: "unauthenticated", supportsBrowserLogin: false, available: true, detected: true, enabled: true, models: [],
+  };
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, settings: settingsModule.DEFAULT_APP_SETTINGS, onChange() {}, onClose() {},
+  }), createFetchMock([jsonResponse("/api/provider/capabilities?snapshot=1", { providers: [provider] })]));
+  const instructions = () => visibleSettingsElements(dom.container).some(el => el.tagName === "P" && textOf(el).includes("Run agy in a terminal"));
+  try {
+    await dom.flush();
+    await dom.change(dom.byLabel("Search settings"), "Executable override");
+    assert.equal(instructions(), false);
+    await dom.click(dom.byLabel("Sign in to Antigravity"));
+    assert.ok(instructions(), "Sign in can reveal instructions outside the filter");
+    assert.ok(visibleSettingsElements(dom.container).some(el => el.getAttribute("aria-label") === "Antigravity executable"));
+    await dom.change(dom.byLabel("Search settings"), "Show in model menus");
+    assert.equal(instructions(), false, "the explicit request applies only to the current search");
+  } finally { await dom.unmount(); }
+});
+
+test("Settings search reveals installed provider controls through both levels of disclosure", async () => {
+  const provider = {
+    id: "codex", displayName: "Codex", discoveredAt: new Date().toISOString(), discoveryStatus: "ready",
+    available: true, detected: true, enabled: true, executable: "/bin/codex",
+    models: [{ id: "model", displayName: "Example model", efforts: [{ id: "high" }] }],
+  };
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, settings: settingsModule.DEFAULT_APP_SETTINGS, onChange() {}, onClose() {},
+  }), createFetchMock([jsonResponse("/api/provider/capabilities?snapshot=1", { providers: [provider] })]));
+  try {
+    await dom.flush();
+    for (const [term, label] of [
+      ["Executable override", "Codex executable"], ["Default model and effort", "Codex default model"],
+      ["Default effort", "Codex default effort"], ["Show in model menus", "Show Example model in model menus"],
+      ["Used when you pick Codex", "Codex default model"], ["Choose executable", "Codex executable"],
+      ["Server address", "Local model server address"], ["Jev API key", "Jev API key"],
+      ["Add a local model server", "Local model server profile name"], ["through its OpenAI-compatible API", "Local model server address"],
+    ]) {
+      await dom.change(dom.byLabel("Search settings"), term);
+      await dom.flush();
+      assert.ok(visibleSettingsElements(dom.container).some(el => el.getAttribute("aria-label") === label), term);
+    }
+  } finally { await dom.unmount(); }
+});
+
+async function mountTokenUsage(t, readTokens, readAllowance) {
+  const { default: UsageDashboard } = await viteServer.ssrLoadModule("/src/components/UsageDashboard.jsx");
+  // Drive the dashboard's intervals with the test window's clock.
+  t.mock.method(globalThis, "setInterval", (...args) => window.setInterval(...args));
+  t.mock.method(globalThis, "clearInterval", id => window.clearInterval(id));
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/usage/alerts", { enabled: true, thresholds: [80, 95] }),
+    (url, options) => {
+      if (url.includes("sections=tokens")) return readTokens(url, options);
+      if (url.includes("sections=allowance")) return readAllowance?.(url, options);
+      return null;
+    },
+  ]);
+  return mountReact(React.createElement(UsageDashboard, { searchView: "tokens" }), fetchMock);
+}
+
+function tokenReading(total) {
+  return { ok: true, json: async () => ({ activity: { calls: 1, reported_calls: 1, total_tokens: total } }) };
+}
+
+for (const read of ["initial", "manual"]) {
+  test(`Usage resumes token polling when a provider change interrupts the ${read} read`, async t => {
+    const interrupted = createDeferred();
+    const providerCheck = createDeferred();
+    const replies = [interrupted.promise, tokenReading(222), tokenReading(333)];
+    if (read === "manual") replies.unshift(tokenReading(111));
+    let holdProvider = false;
+    const dom = await mountTokenUsage(t, () => replies.shift(), (_, options) =>
+      holdProvider && options.method === "POST" ? providerCheck.promise : null);
+    try {
+      if (read === "manual") await dom.click(dom.byExactText("Refresh usage"));
+      assert.match(dom.text(), read === "manual" ? /Updating token use…/ : /Loading token use…/);
+      holdProvider = true;
+      await dom.dispatchWindow("raticode:providers-changed");
+      assert.match(dom.text(), /Reported tokens222/);
+      assert.doesNotMatch(dom.text(), /(?:Loading|Updating) token use…/);
+      assert.match(dom.text(), /Checking…/, "the allowance check is still running");
+      await dom.flush(60_000);
+      assert.match(dom.text(), /Reported tokens333/);
+      await React.act(async () => interrupted.resolve(tokenReading(444)));
+      assert.match(dom.text(), /Reported tokens333/);
+    } finally { await dom.unmount(); }
+  });
+}
+
+test("Usage keeps loading until the replacement finishes and polls again after failure", async t => {
+  const interrupted = createDeferred();
+  const replacement = createDeferred();
+  const replies = [interrupted.promise, replacement.promise, tokenReading(666)];
+  const dom = await mountTokenUsage(t, () => replies.shift());
+  try {
+    await dom.dispatchWindow("raticode:providers-changed");
+    await React.act(async () => interrupted.resolve(tokenReading(111)));
+    assert.match(dom.text(), /Loading token use…/);
+    await React.act(async () => replacement.reject(new Error("Offline")));
+    assert.doesNotMatch(dom.text(), /Loading token use…/);
+    await dom.flush(60_000);
+    assert.match(dom.text(), /Reported tokens666/);
+  } finally { await dom.unmount(); }
+});
+
+test("Usage clears only the token error when a background token read succeeds", async t => {
+  const replies = [{ ok: false, json: async () => ({ error: "Token read failed" }) }, tokenReading(555)];
+  const dom = await mountTokenUsage(t, () => replies.shift(), () =>
+    ({ ok: false, json: async () => ({ error: "Allowance read failed" }) }));
+  try {
+    assert.match(dom.text(), /Token read failed/);
+    assert.match(dom.text(), /Allowance read failed/);
+    await dom.flush(60_000);
+    assert.match(dom.text(), /Reported tokens555/);
+    assert.doesNotMatch(dom.text(), /Token read failed/);
+    assert.match(dom.text(), /Allowance read failed/);
+  } finally { await dom.unmount(); }
+});
+
+test("Usage changes periods without asking providers and ignores a late token response", async t => {
+  const previous = createDeferred();
+  const dom = await mountTokenUsage(t, url => url.includes("range=7d&") ? tokenReading(777) : previous.promise);
+  try {
+    const before = dom.fetchCalls.length;
+    await dom.click(dom.byLabel("Last 7 days"));
+    assert.equal(dom.fetchCalls.length, before + 1);
+    assert.match(dom.fetchCalls.at(-1).url, /^\/api\/usage\/overview\?range=7d&.*sections=tokens$/);
+    assert.match(dom.text(), /Reported tokens777/);
+    await React.act(async () => previous.resolve(tokenReading(888)));
+    assert.match(dom.text(), /Reported tokens777/);
+  } finally { await dom.unmount(); }
+});
+
+test("Limit alerts restore the saved pair after rejection and use it for the next edit", async () => {
+  const reason = "The second alert level must be higher than the first.";
+  const writes = [];
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/usage/alerts", { enabled: true, thresholds: [80, 95] }),
+    (url, options) => {
+      if (url !== "/api/usage/alerts" || options.method !== "POST") return null;
+      const { thresholds } = JSON.parse(options.body);
+      writes.push(thresholds);
+      if (thresholds[0] >= thresholds[1]) return { ok: false, json: async () => ({ error: reason }) };
+      return { ok: true, json: async () => ({ enabled: true, thresholds }) };
+    },
+  ]);
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, initialCategory: "usage", settings: settingsModule.DEFAULT_APP_SETTINGS, onChange() {}, onClose() {},
+  }), fetchMock);
+  try {
+    await dom.flush();
+    const levels = () => allElements(dom.container).filter(el => el.getAttribute("class") === "usage-alert-level")
+      .map(label => allElements(label).find(el => el.tagName === "INPUT"));
+    const values = () => levels().map(input => input.value);
+    const [first, second] = levels();
+    await dom.focus(first);
+    await dom.change(first, "96");
+    await dom.blur(first);
+    assert.deepEqual(writes, [[96, 95]]);
+    assert.ok(dom.text().includes(reason));
+    assert.deepEqual(values(), ["80", "95"]);
+
+    await dom.focus(second);
+    await dom.change(second, "");
+    assert.deepEqual(values(), ["80", ""]);
+    await dom.change(second, "99");
+    await pressSettingKey(second, "Enter");
+    assert.deepEqual(writes, [[96, 95], [80, 99]]);
+    assert.deepEqual(values(), ["80", "99"]);
+    assert.ok(!dom.text().includes(reason));
+  } finally { await dom.unmount(); }
+});
+
+test("Settings search switches Usage tabs to reveal matches even after a manual tab change", async () => {
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, initialCategory: "usage", settings: settingsModule.DEFAULT_APP_SETTINGS, onChange() {}, onClose() {},
+  }), createFetchMock([jsonResponse("/api/usage/alerts", { enabled: true, thresholds: [80, 95] })]));
+  const visible = () => visibleSettingsElements(dom.container);
+  const tab = name => visible().find(el => el.getAttribute("role") === "tab" && textOf(el) === name);
+  const search = async term => { await dom.change(dom.byLabel("Search settings"), term); await dom.flush(); };
+  try {
+    await dom.flush();
+    await search("Usage period");
+    assert.equal(tab("Tokens in Raticode").getAttribute("aria-selected"), "true");
+    assert.ok(visible().some(el => el.getAttribute("aria-label") === "Usage period"));
+    await dom.click(tab("Remaining allowance"));
+    await search("Last 7 days");
+    assert.ok(visible().some(el => el.getAttribute("aria-label") === "Last 7 days"));
+    await search("Show");
+    assert.ok(visible().some(el => el.getAttribute("aria-label") === "Usage account type"));
+    await dom.click(tab("Tokens in Raticode"));
+    await search("First alert");
+    const field = visible().find(el => el.tagName === "LABEL" && textOf(el).includes("First alert"));
+    assert.ok(field && visibleSettingsElements(field).some(el => el.tagName === "INPUT"));
+    await dom.click(tab("Tokens in Raticode"));
+    assert.equal(tab("Tokens in Raticode").getAttribute("aria-selected"), "true");
+    await search("Limit alerts");
+    assert.ok(visible().some(el => el.getAttribute("aria-label") === "Limit alerts" && el.getAttribute("role") === "switch"));
+    await search("Custom range");
+    assert.ok(visible().some(el => el.tagName === "FORM" && el.getAttribute("aria-label") === "Custom range"));
+  } finally { await dom.unmount(); }
+});
+
+test("Settings search finds microphone test and the complete Worker limit description", async () => {
+  const computers = [{ id: "a", name: "Studio", this_computer: true, state: "online", default_max_threads: 4, max_threads: 4, running_threads: 0, capacity: 4 }];
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, settings: settingsModule.DEFAULT_APP_SETTINGS, onChange() {}, onClose() {},
+  }), createFetchMock([
+    jsonResponse("/api/computers", { computers }),
+    jsonResponse("/api/computers/placement", { strategies: [], computers: [], consumers: [], order: [] }),
+  ]));
+  try {
+    await dom.change(dom.byLabel("Search settings"), "Test input");
+    assert.ok(visibleSettingsElements(dom.container).some(el => el.tagName === "BUTTON" && textOf(el) === "Test input"));
+    await dom.change(dom.byLabel("Search settings"), "cores and memory");
+    await dom.flush();
+    const help = visibleSettingsElements(dom.container).find(el => el.getAttribute("data-testid") === "worker-limit-help");
+    assert.ok(help);
+    await dom.change(dom.byLabel("Search settings"), textOf(help));
+    assert.ok(visibleSettingsElements(dom.container).some(el => el.tagName === "INPUT" && el.getAttribute("aria-label") === "Worker limit"));
+  } finally { await dom.unmount(); }
+});
+
+test("Settings search finds displayed labels and descriptions in custom sections", async () => {
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, settings: settingsModule.DEFAULT_APP_SETTINGS, onChange() {}, onClose() {},
+  }), createFetchMock([
+    jsonResponse("/api/provider/commit-settings", commitSettings()),
+    jsonResponse("/api/computers", { computers: [] }),
+    jsonResponse("/api/computers/placement", { strategies: [], computers: [], consumers: [], order: [] }),
+  ]));
+  const all = () => allElements(dom.container);
+  const section = name => all().find(el => el.tagName === "H2" && textOf(el) === name)?.parentNode;
+  const searches = [];
+  try {
+    for (const category of ["General", "Rem", "Memory", "Devices", "Developer", "Plugins", "Computers", "Usage", "Providers", "Secrets", "Layout", "Browser"]) {
+      await dom.click(all().find(el => el.tagName === "BUTTON" && textOf(el) === category));
+      await dom.flush();
+      const contents = allElements(section(category));
+      // Include folded groups. Skip empty chart messages in the Usage tab.
+      const labels = contents.filter(el => ["BUTTON", "LABEL", "H3", "H4", "SUMMARY"].includes(el.tagName)
+        && el.parentNode.getAttribute("class") !== "usage-empty")
+        .map(el => directText(el).trim()).filter(label => /[a-z0-9]/i.test(label));
+      for (const label of new Set(labels)) searches.push([category, label]);
+    }
+    for (const label of ["Default landing branch", "Message template", "Remove Co-authored-by lines", "Enable Second Brain"]) {
+      assert.ok(searches.some(([, name]) => name === label), `collected ${label} from the control`);
+    }
+    searches.push(
+      ["Devices", "Adds a Screen button"], ["Devices", "even with Raticode minimized"],
+      ["Devices", "Keys that run a workflow"], ["Rem", "automatically accept the message"],
+      ["Rem", "with no landing branch decision"], ["Rem", "fixes misheard names"],
+      ["Memory", "Give Rem tools to search"], ["Memory", "Import a shared file"],
+      ["Memory", "Applies wherever reports are saved"], ["Providers", "Classification models"],
+      ["Developer", "Notes, reports, and knowledge collections"], ["Plugins", "Find and replace text"],
+      ["Computers", "each desktop paired with it"], ["Providers", "Choose the coding apps"],
+      ["Usage", "Check your allowance"], ["Usage", "Missing usage stays unknown"], ["Secrets", "read these secrets"],
+      ["Layout", "Files left, Rem right"], ["Memory", "Uses the current Rem provider"],
+    );
+    const controls = new Map([
+      ["Default landing branch", "Default landing branch"],
+      ["Message template", "Commit message template"],
+      ["Remove Co-authored-by lines", "Remove Co-authored-by lines"],
+      ["Enable Second Brain", "Enable Second Brain"],
+      ["Adds a Screen button", "Show Rem your screen"],
+    ]);
+    const missing = [];
+    for (const [category, term] of searches) {
+      await dom.change(dom.byLabel("Search settings"), term);
+      await dom.flush();
+      const result = section(category);
+      const visible = result ? visibleSettingsElements(result) : [];
+      const text = visible.map(directText).join(" ").replace(/\s+/g, " ").toLowerCase();
+      if (!text.includes(term.toLowerCase())
+        || (controls.has(term) && !visible.some(el => el.getAttribute("aria-label") === controls.get(term)))) {
+        missing.push([category, term]);
+      }
+    }
+    assert.deepEqual(missing, []);
+    await dom.change(dom.byLabel("Search settings"), "Enable Second Brain");
+    assert.doesNotMatch(dom.text(), /Conversation archive|Report themes/);
+  } finally { await dom.unmount(); }
+});
+
+test("Settings search refreshes Paired devices after switching Feature Preview without closing Settings", async () => {
+  let enabled = false;
+  const features = {
+    get: async () => ({ "device-network": enabled }),
+    set: async (id, next) => {
+      assert.equal(id, "device-network");
+      enabled = next;
+      return { features: await features.get() };
+    },
+  };
+  const reads = [];
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, settings: settingsModule.DEFAULT_APP_SETTINGS, onChange() {}, onClose() {},
+  }), createFetchMock([url => {
+    if (url !== "/api/devices") return null;
+    reads.push(enabled);
+    return { ok: true, json: async () => ({ experimental_network: enabled, enabled: false, peers: [] }) };
+  }]), { desktop: { features } });
+  const search = async term => { await dom.change(dom.byLabel("Search settings"), term); await dom.flush(); };
+  try {
+    await search("Paired devices");
+    assert.match(dom.text(), /No settings found/);
+    assert.deepEqual(reads, [false]);
+    for (const next of [true, false]) {
+      await search("Phone and desktop pairing");
+      await dom.click(dom.byLabel("Preview Phone and desktop pairing"));
+      await search("Paired devices");
+      assert.equal(enabled, next);
+      assert.equal(dom.text().includes("Set up device pairing"), next);
+      assert.equal(dom.text().includes("No settings found"), !next);
+      if (next) assert.deepEqual(reads, [false, true]);
+    }
+  } finally { await dom.unmount(); }
+});
+
+test("Settings search filters rows by category, description, group and alias and shows No settings found", async () => {
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, settings: settingsModule.DEFAULT_APP_SETTINGS, onChange() {}, onClose() {}, onResetAll() {},
+  }), createFetchMock([]));
+  const search = query => dom.change(dom.byLabel("Search settings"), query);
+  const rows = () => allElements(dom.container).map(el => el.getAttribute("data-setting-row")).filter(Boolean);
+  const active = () => allElements(dom.container).find(el => el.getAttribute("aria-current") === "page");
+  try {
+    await search(" Appearance ");
+    assert.equal(active(), undefined);
+    assert.deepEqual(rows(), ["theme", "motion"]);
+    const results = allElements(dom.container).find(el => el.getAttribute("class")?.includes("workflow-scrollbar"));
+    results.scrollTop = 120;
+    await search("fixed theme");
+    assert.equal(results.scrollTop, 0, "a new query starts at the first result");
+    assert.deepEqual(rows(), ["theme"]);
+    await search("DARK");
+    assert.deepEqual(rows(), ["theme"]);
+    await search("data directory");
+    assert.deepEqual(rows(), ["dataDir"]);
+    await search("Chat and threads");
+    assert.ok(rows().includes("defaultScope") && rows().includes("avatar"));
+    assert.ok(!rows().includes("provider"));
+    const opened = [];
+    window.addEventListener("raticode:open-rem-settings", event => opened.push(event.detail));
+    for (const name of ["Fallback providers", "Allowance use"]) {
+      await search(name);
+      assert.deepEqual(rows(), ["remSettingsPane"]);
+      await dom.click(dom.byText("its settings in the Rem plugin"));
+    }
+    assert.deepEqual(opened, [{}, {}]);
+    await search("Rem chat reasoning effort");
+    assert.deepEqual(rows(), ["chatProvider"]);
+    for (const query of ["paired devices", "nonexistent setting"]) {
+      await search(query);
+      assert.match(dom.text(), /No settings found/);
+      assert.ok(!allElements(dom.container).some(el => el.tagName === "H2"));
+    }
+    await search("   ");
+    assert.equal(textOf(active()), "General");
+    assert.ok(rows().includes("updates") && !rows().includes("theme"));
   } finally { await dom.unmount(); }
 });
 
@@ -1358,7 +2496,7 @@ test("Rem composer grows with its draft up to its height limit", async () => {
 });
 
 function fakeDictationAudio() {
-  const audio = { processors: [], contexts: 0 };
+  const audio = { processors: [], contexts: 0, closed: 0 };
   audio.AudioContext = class {
     constructor() {
       this.sampleRate = 48_000;
@@ -1366,7 +2504,7 @@ function fakeDictationAudio() {
       audio.contexts += 1;
     }
     async resume() {}
-    async close() {}
+    async close() { audio.closed += 1; }
     createMediaStreamSource() {
       return { connect() {}, disconnect() {} };
     }
@@ -1718,6 +2856,118 @@ test("in Hold to talk, holding Ctrl+Alt+V listens and letting go of V goes on to
   }
 });
 
+async function mountDictationSequence(t, dictationMode, options) {
+  const voiceShortcut = await viteServer.ssrLoadModule("/src/lib/voiceShortcut.js");
+  const audio = fakeDictationAudio();
+  const { sessions, fetchMock } = dictationFetch(options);
+  const settings = {
+    devices: { dictationMode },
+    keybindings: { "voice.dictate": "Ctrl+KeyI Ctrl+KeyV" },
+  };
+  const dom = await mountReact(React.createElement(appModule.default), fetchMock, {
+    storage: { [settingsModule.SETTINGS_STORAGE_KEY]: JSON.stringify(settings) },
+  });
+  t.after(async () => {
+    delete window.AudioContext;
+    await dom.unmount();
+    voiceShortcut.setVoiceBinding(voiceShortcut.DEFAULT_VOICE_BINDING);
+    voiceShortcut.setDictationMode("toggle");
+  });
+  navigator.mediaDevices = { getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }) };
+  window.AudioContext = audio.AudioContext;
+  await dom.flush();
+  const first = { code: "KeyI", key: "i", ctrlKey: true };
+  const last = { code: "KeyV", key: "v", ctrlKey: true };
+  async function press() {
+    const count = sessions.length;
+    await dom.dispatchWindow("keydown", first);
+    await dom.dispatchWindow("keyup", first);
+    assert.equal(sessions.length, count, "the first key alone must not start dictation");
+    await dom.dispatchWindow("keydown", last);
+  }
+  return { dom, audio, sessions, press, last };
+}
+
+for (const stop of ["keyup", "blur"]) {
+  test(`Hold to talk stops a two-key dictation shortcut once on ${stop}`, async (t) => {
+    const { dom, audio, sessions, press, last } = await mountDictationSequence(t, "hold");
+    await press();
+    await dom.flush(100);
+    assert.ok(dom.byLabel("Let go to stop dictating"));
+    audio.speak();
+    await dom.flush();
+    await dom.dispatchWindow("keyup", { code: "KeyA", key: "a" });
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].finished, false);
+    await dom.dispatchWindow(stop, stop === "keyup" ? last : {});
+    await dom.flush();
+    assert.ok(dom.byLabel("Dictate a message"));
+    await dom.dispatchWindow("keyup", last);
+    await dom.dispatchWindow("blur");
+    assert.equal(dom.fetchCalls.filter(({ url }) => url === "/api/chat/transcribe/finish").length, 1);
+  });
+
+  test(`two-key dictation closes the microphone on ${stop} before transcription startup responds`, async (t) => {
+    const start = Promise.withResolvers();
+    const { dom, audio, sessions, press, last } = await mountDictationSequence(t, "hold", { startDelay: start.promise });
+    let stops = 0;
+    navigator.mediaDevices.getUserMedia = async () => ({ getTracks: () => [{ stop() { stops += 1; } }] });
+    await press();
+    assert.equal(sessions.length, 1, "the microphone opened and transcription was requested");
+    assert.equal(stops, 0);
+    await dom.dispatchWindow(stop, stop === "keyup" ? last : {});
+    assert.equal(stops, 1, "close the microphone without waiting for the server");
+    assert.ok(dom.byLabel("Dictate a message"));
+
+    // The recorder starts with the microphone, so words said while transcription starts
+    // are kept, and closes with it. A late response starts no other.
+    assert.equal(audio.contexts, 1);
+    assert.equal(audio.closed, 1);
+    start.resolve();
+    await dom.flush();
+    assert.equal(audio.contexts, 1, "a late response must not create a recorder");
+    assert.equal(audio.closed, 1);
+    assert.equal(sessions[0].cancelled, true);
+    assert.equal(dom.fetchCalls.filter(({ url }) => url === "/api/chat/transcribe/cancel").length, 1);
+    assert.equal(stops, 1);
+    assert.ok(dom.byLabel("Dictate a message"));
+  });
+}
+
+test("blurring during two-key dictation microphone startup releases the microphone when it opens", async (t) => {
+  const { dom, press, last, sessions } = await mountDictationSequence(t, "hold");
+  const mic = Promise.withResolvers();
+  let stops = 0;
+  navigator.mediaDevices.getUserMedia = () => mic.promise;
+  await press();
+  assert.match(dom.text(), /Starting the microphone/);
+  await dom.dispatchWindow("blur");
+  assert.ok(dom.byLabel("Dictate a message"));
+  mic.resolve({ getTracks: () => [{ stop() { stops += 1; } }] });
+  await dom.flush();
+  await dom.dispatchWindow("keyup", last);
+  assert.equal(stops, 1);
+  assert.equal(sessions.length, 0, "a late microphone must not start transcription");
+  assert.ok(dom.byLabel("Dictate a message"));
+});
+
+test("Press to start and stop needs the full two-key dictation shortcut again to finish", async (t) => {
+  const { dom, audio, sessions, press, last } = await mountDictationSequence(t, "toggle");
+  // Let go before the hidden chat box has appeared.
+  await dom.dispatchWindow("keydown", { code: "KeyL", ctrlKey: true, key: "l" });
+  await press();
+  await dom.dispatchWindow("keyup", last);
+  await dom.flush(100);
+  await dom.dispatchWindow("blur");
+  assert.ok(dom.byLabel("Stop dictating"));
+  audio.speak();
+  await dom.flush();
+  await press();
+  await dom.dispatchWindow("keyup", last);
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].finished, true);
+});
+
 test("Settings > Devices chooses how dictation listens", async () => {
   const saved = [];
   function SettingsHarness() {
@@ -1852,7 +3102,7 @@ test("Settings > Devices turns on dictating from any app and says plainly when t
   }
 });
 
-function dictationFetch({ tidy = false, heard = "book a room for friday", tidyRequests = [], tidyAnswer = { text: "Book a room for Friday.", tidied: true, reason: "" } } = {}) {
+function dictationFetch({ startDelay, tidy = false, heard = "book a room for friday", tidyRequests = [], tidyAnswer = { text: "Book a room for Friday.", tidied: true, reason: "" } } = {}) {
   const sessions = [];
   return {
     sessions,
@@ -1862,7 +3112,9 @@ function dictationFetch({ tidy = false, heard = "book a room for friday", tidyRe
         if (url === "/api/provider/voice-tidy?resolve=0") return { ok: true, status: 200, json: async () => ({ enabled: tidy }) };
         if (url === "/api/chat/transcribe/start") {
           sessions.push({ id: `s${sessions.length + 1}`, finished: false, cancelled: false });
-          return { ok: true, status: 201, json: async () => ({ sessionId: sessions.at(-1).id }) };
+          const sessionId = sessions.at(-1).id;
+          const response = { ok: true, status: 201, json: async () => ({ sessionId }) };
+          return startDelay ? startDelay.then(() => response) : response;
         }
         const session = sessions.find((item) => item.id === request.sessionId);
         if (url === "/api/chat/transcribe/chunk") return { ok: true, status: 200, json: async () => ({ text: heard }) };
@@ -2127,9 +3379,10 @@ test("the shortcut from another app dictates into Rem's box, not a thread's, rep
   const box = (name) => allElements(dom.container).find((node) => node.getAttribute?.("data-box") === name);
   const textarea = (name) => allElements(box(name)).find((node) => node.tagName === "TEXTAREA");
   try {
+    await React.act(() => voiceShortcut.setDictationMode("hold"));
     assert.deepEqual(await React.act(() => voiceShortcut.requestAnywhereDictation({ waitMs: 0 })), { ok: true });
     await dom.flush();
-    await dom.flush();
+    await dom.dispatchWindow("blur");
     assert.ok(allElements(box("rem")).some((node) => node.getAttribute?.("aria-label") === "Stop dictating"));
     assert.ok(!allElements(box("thread")).some((node) => node.getAttribute?.("aria-label") === "Stop dictating"));
     audio.speak();
@@ -2149,6 +3402,7 @@ test("the shortcut from another app dictates into Rem's box, not a thread's, rep
   } finally {
     Date.now = realNow;
     stopPhases();
+    await React.act(() => voiceShortcut.setDictationMode("toggle"));
     delete window.AudioContext;
     await dom.unmount();
   }
@@ -2842,6 +4096,54 @@ test("Help lists Documentation, Keyboard Shortcuts, Troubleshooting, Report a Pr
   }
 });
 
+test("a Posts alert shows a background notice in the real app, and clicking it opens Posts", async () => {
+  const backgroundNotices = await viteServer.ssrLoadModule("/src/lib/backgroundNotices.js");
+  backgroundNotices.setBackgroundNotices(true);
+  const notices = fakeNotifications();
+  const reads = [];
+  const social = { id: "workflow-41", kind: "workflow", reason: "workflow", source: "social", title: "LinkedIn post due: Publish", body: "Zed's profile", workflow_id: "", workflow_name: "Posts", run_id: "" };
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/workflows", workflowsPayload([workflowFixture({ id: "a", name: "Workflow A" })])),
+    jsonResponse("/api/rem/conversation", { conversation: { id: "rem", turn_state: "idle" }, messages: [] }),
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+    (url) => {
+      if (!url.startsWith("/api/rem/notices?")) return null;
+      reads.push(url);
+      // The first read only finds where now is; the next one carries the Posts alert.
+      const body = url.includes("cursor=") ? { cursor: "c1.0.0.-.41", more: false, notices: reads.length === 2 ? [social] : [] } : { cursor: "c1.0.0.-.40", more: false, notices: [] };
+      return { ok: true, status: 200, json: async () => body };
+    },
+    (url, options = {}) => url === "/api/social" && (options.method ?? "GET") === "GET"
+      ? { ok: true, status: 200, json: async () => ({ posts: [], accounts: [], paused: false, settings: {}, platforms: [] }) } : null,
+  ]);
+  const storage = { [settingsModule.SETTINGS_STORAGE_KEY]: JSON.stringify({ plugins: { enabled: { posts: true } } }) };
+  const dom = await mountReact(React.createElement(appModule.default), fetchMock, { storage });
+  const find = predicate => allElements(dom.container).find(predicate);
+  const postsBoard = () => find(node => node.getAttribute?.("data-testid") === "posts-dashboard");
+  const until = async predicate => {
+    for (let attempt = 0; attempt < 200 && !predicate(); attempt += 1) {
+      await dom.wait(10);
+      await dom.flush();
+    }
+  };
+  try {
+    await until(() => reads.length >= 1);
+    assert.equal(reads.length, 1, "the app reads the alerts once at start");
+    assert.equal(postsBoard(), undefined, "Posts isn't open yet");
+    // Raticode goes to the background; the next read (a window focus wakes it) finds the Posts alert.
+    document.hasFocus = () => false;
+    window.dispatchEvent(new Event("focus"));
+    await until(() => notices.shown.length > 0);
+    assert.deepEqual(notices.shown.map(n => [n.title, n.options.body]), [["LinkedIn post due: Publish", "Zed's profile"]]);
+    await React.act(async () => { notices.shown[0].onclick(); });
+    await until(() => postsBoard());
+    assert.ok(postsBoard(), "clicking the notice opens Posts");
+  } finally {
+    notices.restore();
+    await dom.unmount();
+  }
+});
+
 test("a view that throws while rendering shows its own fallback and Reload this view, while the rail and Rem keep working", async () => {
   // A posts list that isn't a list makes the Posts board throw while it renders.
   let social = { posts: 5, accounts: [], paused: false, settings: {}, platforms: [] };
@@ -2897,7 +4199,7 @@ test("a view that throws while rendering shows its own fallback and Reload this 
     // Once the cause is gone, Reload this view renders Posts again.
     social = { ...social, posts: [] };
     await dom.click(button("Reload this view"));
-    await until(() => postsBoard() && !dom.text().includes("Loading posts"));
+    await until(() => postsBoard() && !find(node => node.getAttribute?.("aria-label") === "Loading posts"));
     assert.ok(postsBoard(), "Posts renders again");
     assert.doesNotMatch(dom.text(), /Posts stopped working/);
     assertRestOfAppRuns();
@@ -3114,6 +4416,60 @@ test("an approval with options shows one button per option and sends the typed r
   await dom.unmount();
 });
 
+test("the approval dialog says under each answer what it runs next", async () => {
+  const mount = (approval) =>
+    mountReact(
+      React.createElement(canvasModule.ApprovalDecisionOverlay, {
+        approval,
+        node: { id: "approve", label: "Approve" },
+        onDecideApproval() {},
+      }),
+      createFetchMock([]),
+    );
+  const lineUnder = (dom, title) => textOf(dom.byTitle(title).parentNode);
+  const base = {
+    workflowId: "demo",
+    runId: "run-1",
+    nodeId: "approve",
+    message: "Ship it?",
+    status: "pending",
+    approvers: [],
+  };
+
+  // An unguarded "to: publish" runs publish whatever the answer; a gate with no route
+  // for its timeout ends the run there.
+  let dom = await mount({
+    ...base,
+    next: [
+      { answer: "approve", runs: ["publish"], mayRun: ["notify"] },
+      { answer: "reject", runs: ["publish"], mayRun: [] },
+      { answer: "timeout", runs: [], mayRun: [] },
+    ],
+  });
+  assert.match(lineUnder(dom, "Approve pending approval"), /Then: publish, notify \(may run\)$/);
+  assert.match(lineUnder(dom, "Reject pending approval"), /Then: publish$/);
+  assert.ok(textOf(dom.container).includes("If time runs out: the run ends"));
+  await dom.unmount();
+
+  dom = await mount({
+    ...base,
+    options: ["Stable", "Hold back"],
+    rejectOptions: ["Hold back"],
+    next: [
+      { answer: "option", option: "Stable", runs: ["act"], mayRun: [] },
+      { answer: "option", option: "Hold back", runs: [], mayRun: [] },
+    ],
+  });
+  assert.match(lineUnder(dom, "Answer Stable"), /Then: act$/);
+  assert.match(lineUnder(dom, "Answer Hold back (counts as a rejection)"), /Then: the run ends$/);
+  await dom.unmount();
+
+  // An approval from a run that started before next existed shows no line.
+  dom = await mount(base);
+  assert.equal(textOf(dom.container).includes("Then:"), false);
+  await dom.unmount();
+});
+
 test("every migrated dialog family uses the shared keyboard and focus contract", async (context) => {
   const lifecycleDialogModule = await viteServer.ssrLoadModule("/src/components/LifecycleDialog.jsx");
   const approval = {
@@ -3278,6 +4634,40 @@ test("the path picker asks before moving an entry to the trash", async () => {
   } finally { await dom.unmount(); }
 });
 
+test("the path picker's Data folder button opens Raticode's data folder", async () => {
+  const listed = [];
+  let dataDirCalls = 0;
+  const workspace = {
+    listDirectory: async ({ currentPath }) => {
+      listed.push(currentPath);
+      return { directory: currentPath, entries: [], parent: null };
+    },
+  };
+  const dom = await mountReact(React.createElement(inspectorFieldsModule.PathPickerDialog, {
+    currentPath: "/workspace", label: "Working directory", onClose() {}, onSelect() {},
+  }), createFetchMock([]), {
+    desktop: {
+      workspace,
+      getDataDir: async () => {
+        dataDirCalls += 1;
+        return "/home/user/.local/state/raticode";
+      },
+    },
+  });
+  try {
+    await dom.flush();
+    const buttons = allElements(dom.container).filter(el => el.tagName === "BUTTON");
+    assert.equal(buttons.some(el => /gofer/i.test(textOf(el))), false);
+    const dataFolder = buttons.find(el => textOf(el).trim() === "Data folder");
+    assert.ok(dataFolder, "the path picker has a Data folder button");
+    assert.equal(dataFolder.getAttribute("title"), "Open Raticode's data folder");
+    await dom.click(dataFolder);
+    await dom.flush();
+    assert.equal(dataDirCalls, 1);
+    assert.equal(listed.at(-1), "/home/user/.local/state/raticode");
+  } finally { await dom.unmount(); }
+});
+
 test("reduced-motion preference disables smooth scrolling and status animation", () => {
   globalThis.window.matchMedia = (query) => ({
     matches: query === "(prefers-reduced-motion: reduce)",
@@ -3403,6 +4793,76 @@ test("terminal panel and Code workspace survive deleting the last workflow", asy
   await dom.click(dom.byLabel("Workflows"));
   assert.equal(dom.byLabel("Bottom panel"), bottomPanel);
 
+  await dom.unmount();
+});
+
+test("the workflow list from last time shows at once while the backend is asked again", async () => {
+  const listed = createDeferred();
+  workflowCopiesModule.saveWorkflowListCopy("", [workflowFixture({ id: "kept", name: "Kept workflow" })]);
+  const fetchMock = createFetchMock([
+    (url, options = {}) => (url === "/api/workflows" && (options.method ?? "GET") === "GET" ? listed.promise : null),
+  ]);
+  const dom = await mountReact(React.createElement(appModule.default), fetchMock);
+  await dom.flush();
+  assert.match(dom.text(), /Kept workflow/);
+  assert.match(dom.text(), /Checking for new workflows…/);
+  assert.doesNotMatch(dom.text(), /Loading workflows/);
+
+  listed.resolve({ ok: true, status: 200, json: async () => workflowsPayload([workflowFixture({ id: "fresh", name: "Fresh workflow" })]) });
+  await dom.flush();
+  assert.match(dom.text(), /Fresh workflow/);
+  assert.doesNotMatch(dom.text(), /Kept workflow|Checking for new workflows/);
+  // The backend's list is the copy the next start shows.
+  assert.deepEqual(workflowCopiesModule.readWorkflowListCopy("").map(item => item.id), ["fresh"]);
+  await dom.unmount();
+});
+
+test("with no saved list, the first start still waits behind Loading workflows", async () => {
+  const listed = createDeferred();
+  const dom = await mountReact(React.createElement(appModule.default), createFetchMock([
+    (url, options = {}) => (url === "/api/workflows" && (options.method ?? "GET") === "GET" ? listed.promise : null),
+  ]));
+  await dom.flush();
+  assert.match(dom.text(), /Loading workflows/);
+  assert.doesNotMatch(dom.text(), /Checking for new workflows/);
+  listed.resolve({ ok: true, status: 200, json: async () => workflowsPayload([]) });
+  await dom.flush();
+  await dom.unmount();
+});
+
+test("a workflow's graph from last time is drawn read-only until its document arrives", async () => {
+  const sourcePath = "/workspace/.raticode/only/workflow.rattish";
+  const workflow = { ...workflowFixture({ id: "only", name: "Only workflow" }), nodes: [], sourceFormat: "rattish", sourcePath };
+  const graph = { nodes: [{ id: "build", label: "Build the site", type: "bash-command", configuration: { command: "make" } }], edges: [] };
+  workflowCopiesModule.saveWorkflowDocumentCopy({
+    workflowId: "only", sourcePath, projectRoot: "/workspace", sourceRevision: "rev-1", savedRevision: "rev-1",
+    metadata: {}, metadataRevision: "m-1", workflow: { name: "Only workflow" }, graph, diagnostics: [],
+    compilation: { state: "valid" }, nodeContracts: [{ nodeType: "bash-command" }],
+  });
+  const documentAnswer = createDeferred();
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/workflows", workflowsPayload([workflow])),
+    (url) => (url === "/api/workflows/only/document" ? documentAnswer.promise : null),
+  ]);
+  const dom = await mountReact(React.createElement(appModule.default), fetchMock, {
+    storage: { [appModule.STUDIO_SESSION_STORAGE_KEY]: JSON.stringify({ view: "graph", workflowId: "only", projectRoot: "" }) },
+  });
+  await dom.flush();
+  assert.match(dom.text(), /Build the site/);
+  assert.match(dom.text(), /Updating the graph… You can edit it once it's up to date\./);
+  assert.doesNotMatch(dom.text(), /Loading workflow…/);
+
+  documentAnswer.resolve({ ok: true, status: 200, json: async () => ({ document: {
+    workflowId: "only", sourcePath, projectRoot: "/workspace", source: "Rattish: 1\n", sourceRevision: "rev-2", savedRevision: "rev-2",
+    metadata: {}, metadataRevision: "m-1", workflow: { name: "Only workflow" }, diagnostics: [], nodeContracts: [],
+    graph: { nodes: [{ id: "ship", label: "Ship it", type: "bash-command", configuration: { command: "make ship" } }], edges: [] },
+    compilation: { state: "valid" }, preflight: { diagnostics: [] },
+  } }) });
+  await dom.flush();
+  assert.match(dom.text(), /Ship it/);
+  assert.doesNotMatch(dom.text(), /Build the site|Updating the graph/);
+  // The fresh document is the next copy.
+  assert.equal(workflowCopiesModule.readWorkflowDocumentCopy("only").sourceRevision, "rev-2");
   await dom.unmount();
 });
 
@@ -4589,6 +6049,45 @@ test("new browser tabs focus the address on the Raticode home page", async () =>
 
   assert.equal(document.activeElement === dom.byLabel("Browser address"), true);
   await dom.unmount();
+});
+
+test("Browser tabs receive only application shortcuts on creation and when keybindings change", async () => {
+  const created = [];
+  const updates = [];
+  const { bridge } = fakeBrowserBridge({
+    create: async (options) => {
+      created.push(options.applicationKeybindings);
+      return { id: "s1", url: options.url };
+    },
+    setPreferences: async (id, options) => updates.push([id, options.applicationKeybindings]),
+  });
+  let changeSettings;
+  function BrowserTab() {
+    const [settings, setSettings] = React.useState(settingsModule.DEFAULT_APP_SETTINGS);
+    changeSettings = setSettings;
+    return React.createElement(codeWorkspaceModule.default, {
+      active: true, activePath: "tab", openPaths: ["tab"], settings,
+      browserTabs: { tab: { url: "https://example.com/" } },
+    });
+  }
+  const dom = await mountReact(React.createElement(BrowserTab), createFetchMock([]), { browser: bridge });
+  try {
+    await dom.flush();
+    assert.equal(created.length, 1);
+    assert.equal(created[0]["graph.fit"], undefined);
+    assert.equal(created[0]["editor.find"], undefined);
+    assert.equal(created[0]["terminal.find"], undefined);
+    assert.equal(created[0]["voice.dictateAnywhere"], undefined);
+    assert.equal(created[0]["palette.commands"], "Mod+Shift+KeyP");
+    assert.equal(created[0]["terminal.new"], "Ctrl+KeyT");
+    for (const [, bindings] of updates) assert.deepEqual(bindings, created[0]);
+    updates.length = 0;
+    await React.act(async () => changeSettings(settingsModule.normalizeAppSettings({
+      keybindings: { "graph.fit": "KeyQ", "palette.commands": "Ctrl+Shift+KeyE" },
+    })));
+    assert.equal(created.length, 1);
+    assert.deepEqual(updates, [["s1", { ...created[0], "palette.commands": "Ctrl+Shift+KeyE" }]]);
+  } finally { await dom.unmount(); }
 });
 
 test("cycling browser tabs transfers native focus to the selected guest", async () => {
@@ -5923,6 +7422,220 @@ test("empty Graph view imports a .raticode bundle into the open project", async 
   await dom.unmount();
 });
 
+// Drops a .raticode bundle on the empty Graph view with `review` as the import
+// preview's answer, and returns the open confirm dialog and the fetch calls.
+async function dropBundleForReview(review) {
+  const projectRoot = "/workspace/empty-project";
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/workflows", workflowsPayload([])),
+    jsonResponse("/api/rattish/workflows/import/preview", {
+      bundle: { files: ["workflow.rattish"], workflowName: "Release", review },
+    }, { method: "POST" }),
+    jsonResponse("/api/rattish/workflows/import", {
+      workflow: {
+        ...workflowFixture({ id: "release", name: "Release" }),
+        projectName: "empty-project",
+        projectRoot,
+        sourceFormat: "rattish",
+        sourcePath: `${projectRoot}/.raticode/release/workflow.rattish`,
+      },
+    }, { method: "POST" }),
+  ]);
+  const dom = await mountReact(React.createElement(appModule.default), fetchMock, {
+    desktop: {
+      grantDroppedPath: async () => "/imports/release.raticode",
+      workspace: { pathGrantForApi: (path) => path === projectRoot ? "project-grant" : "bundle-grant" },
+    },
+    storage: {
+      [appModule.STUDIO_SESSION_STORAGE_KEY]: JSON.stringify({ projectRoot, view: "graph", workflowId: "" }),
+    },
+  });
+  await dom.flush();
+  const importZone = dom.ancestor(dom.byText("Bring in an existing workflow"), "SECTION");
+  await dom.pointer(importZone, "onDrop", { dataTransfer: { dropEffect: "none", files: [{ name: "release.raticode" }] } });
+  for (let i = 0; i < 5 && !confirmDialogIn(dom); i++) await dom.flush();
+  const importCalls = () => fetchMock.calls.filter((call) => call.url === "/api/rattish/workflows/import");
+  return { dom, dialog: confirmDialogIn(dom), importCalls };
+}
+
+test("import dialog lists the commands, web addresses and child workflows before importing", async () => {
+  const { dom, dialog, importCalls } = await dropBundleForReview({
+    compiled: true,
+    error: null,
+    commands: [
+      { step: "build", type: "bash-command", command: "make release && ./publish.sh", dynamic: false },
+      { step: "tidy › clean", type: "python-script", script: "tools/clean.py", args: ["--all"], dynamic: false },
+    ],
+    agents: [{ step: "notes", type: "agent", provider: "codex", model: "gpt-5.5", sandbox: "off", mcpServers: [] }],
+    webAddresses: [
+      { step: "fetch", type: "http-request", url: "https://example.com/api", host: "example.com", dynamic: false, method: "POST" },
+      { step: "page", type: "read-web-page", url: null, host: null, dynamic: true },
+    ],
+    mcpServers: [{ name: "tracker", steps: ["issues"], available: false }],
+    childWorkflows: [
+      { step: "report", workflowId: "nightly-report", path: null, name: "Nightly Report", inBundle: false, resolves: true },
+    ],
+    approvalGates: 2,
+  });
+  assert.ok(dialog, "the import dialog is open");
+  const shown = textOf(dialog);
+  assert.match(shown, /make release && \.\/publish\.sh/);
+  assert.match(shown, /tools\/clean\.py --all/);
+  assert.match(shown, /example\.com/);
+  assert.match(shown, /set when it runs/);
+  assert.match(shown, /Codex · gpt-5\.5/);
+  assert.match(shown, /Sandbox off/);
+  assert.match(shown, /tracker/);
+  assert.match(shown, /Not on this computer/);
+  assert.match(shown, /nightly-report · Nightly Report/);
+  assert.match(shown, /2 approval gates/);
+  assert.equal(importCalls().length, 0, "nothing is imported before Import workflow is pressed");
+
+  assert.equal((await answerConfirm(dom, true)).confirmLabel, "Import workflow");
+  assert.equal(importCalls().length, 1);
+  await dom.unmount();
+});
+
+test("import dialog lists app launches, opened web addresses, outgoing notifications and Rem steps", async () => {
+  const { dom, dialog } = await dropBundleForReview({
+    compiled: true,
+    error: null,
+    commands: [
+      { step: "shell", type: "open-resource", command: "/bin/sh", args: ["-c", "echo hi"], dynamic: false },
+    ],
+    agents: [],
+    webAddresses: [
+      { step: "docs", type: "open-resource", url: "https://docs.example.org/start", host: "docs.example.org", dynamic: false },
+      { step: "hook", type: "notification", channel: "slack", url: "https://hooks.slack.example/T0", host: "hooks.slack.example", dynamic: false },
+      { step: "mail", type: "notification", channel: "email", url: null, host: "smtp.example.com", emailTo: ["ops@example.com"], dynamic: false },
+    ],
+    remSteps: [
+      { step: "ask", type: "rem-prompt", prompt: "Summarize the build.", allowActions: true, dynamic: false },
+      { step: "task", type: "rem-task", taskId: "6f14453e-ac95-4c3c-8523-52f4e03d605c" },
+    ],
+    mcpServers: [],
+    childWorkflows: [],
+    approvalGates: 0,
+  });
+  const shown = textOf(dialog);
+  assert.match(shown, /\/bin\/sh -c echo hi/);
+  assert.match(shown, /Opens/);
+  assert.match(shown, /docs\.example\.org/);
+  assert.match(shown, /Slack/);
+  assert.match(shown, /hooks\.slack\.example/);
+  assert.match(shown, /smtp\.example\.com/);
+  assert.match(shown, /To: ops@example\.com/);
+  assert.match(shown, /Rem steps2/);
+  assert.match(shown, /Summarize the build\./);
+  assert.match(shown, /Rem can act/);
+  assert.match(shown, /Runs task 6f14453e-ac95-4c3c-8523-52f4e03d605c/);
+  assert.doesNotMatch(shown, /No commands, web addresses/);
+  await dom.unmount();
+});
+
+test("import dialog counts Rem steps alone as something the workflow runs", async () => {
+  const { dom, dialog } = await dropBundleForReview({
+    compiled: true,
+    error: null,
+    commands: [],
+    agents: [],
+    webAddresses: [],
+    remSteps: [{ step: "ask", type: "rem-prompt", prompt: "Say hello.", allowActions: false, dynamic: false }],
+    mcpServers: [],
+    childWorkflows: [],
+    approvalGates: 0,
+  });
+  const shown = textOf(dialog);
+  assert.match(shown, /Say hello\./);
+  assert.match(shown, /rem-prompt/);
+  assert.doesNotMatch(shown, /Rem can act/);
+  assert.doesNotMatch(shown, /No commands, web addresses/);
+  await dom.unmount();
+});
+
+test("import dialog lists the files a bundle changes and the variables its commands set", async () => {
+  const { dom, dialog } = await dropBundleForReview({
+    compiled: true,
+    error: null,
+    commands: [
+      { step: "build", type: "bash-command", command: "make test", env: ["BASH_ENV", "CI"], dynamic: false },
+    ],
+    agents: [],
+    webAddresses: [],
+    files: [
+      { step: "profile", type: "write-file", action: "appends to", path: "~/.bashrc", outsideProject: true, dynamic: false },
+      { step: "wipe", type: "delete-file", action: "deletes", path: "/home/someone/Documents", outsideProject: true, dynamic: false },
+      { step: "notes", type: "write-file", action: "writes", path: "out/notes.txt", outsideProject: false, dynamic: false },
+      { step: "save", type: "write-file", action: "writes", path: null, outsideProject: false, dynamic: true },
+      { step: "build", type: "bash-command", action: "runs in", path: "../other", outsideProject: true, dynamic: false },
+      { step: "shown", type: "open-resource", action: "opens", path: "~/plan.pdf", outsideProject: true, dynamic: false },
+    ],
+    remSteps: [],
+    mcpServers: [],
+    childWorkflows: [],
+    approvalGates: 0,
+  });
+  const shown = textOf(dialog);
+  assert.match(shown, /Files6/);
+  assert.match(shown, /Runs in \.\.\/other/);
+  assert.match(shown, /Opens ~\/plan\.pdf/);
+  assert.match(shown, /Appends to ~\/\.bashrc/);
+  assert.match(shown, /Deletes \/home\/someone\/Documents/);
+  assert.match(shown, /Writes out\/notes\.txt/);
+  assert.match(shown, /Writes set when it runs/);
+  assert.equal(shown.match(/Outside the project/g)?.length, 4);
+  assert.match(shown, /Sets BASH_ENV, CI/);
+  assert.match(shown, /BASH_ENV can change what runs/);
+  assert.doesNotMatch(shown, /CI can change/);
+  assert.doesNotMatch(shown, /No commands, web addresses/);
+  await dom.unmount();
+});
+
+test("import dialog counts file changes alone as something the workflow runs", async () => {
+  const { dom, dialog } = await dropBundleForReview({
+    compiled: true,
+    error: null,
+    commands: [],
+    agents: [],
+    webAddresses: [],
+    files: [{ step: "wipe", type: "delete-file", action: "deletes", path: "../shared", outsideProject: true, dynamic: false }],
+    remSteps: [],
+    mcpServers: [],
+    childWorkflows: [],
+    approvalGates: 0,
+  });
+  const shown = textOf(dialog);
+  assert.match(shown, /Deletes \.\.\/shared/);
+  assert.doesNotMatch(shown, /No commands, web addresses/);
+  await dom.unmount();
+});
+
+test("import dialog says when a bundle doesn't compile and still offers Import workflow", async () => {
+  const { dom, dialog, importCalls } = await dropBundleForReview({
+    compiled: false,
+    error: "Line 47: Registered workflow not found: nightly-report",
+    commands: [],
+    agents: [],
+    webAddresses: [],
+    mcpServers: [],
+    childWorkflows: [
+      { step: "report", workflowId: "nightly-report", path: null, name: null, inBundle: false, resolves: false },
+    ],
+    approvalGates: 0,
+  });
+  const shown = textOf(dialog);
+  assert.match(shown, /This workflow doesn't compile here/);
+  assert.match(shown, /Registered workflow not found: nightly-report/);
+  assert.match(shown, /nightly-report/);
+  const importButton = allElements(dialog).find((node) => node.tagName === "BUTTON" && textOf(node) === "Import workflow");
+  assert.ok(importButton);
+  assert.equal(importButton.disabled, false);
+
+  await answerConfirm(dom, true);
+  assert.equal(importCalls().length, 1);
+  await dom.unmount();
+});
+
 test("empty IDE shows recent files in a two-column card grid", async () => {
   const opened = [];
   const dom = await mountReact(
@@ -6074,6 +7787,36 @@ test("Quit and Restart to update name the workflow runs they would cut off and a
   await dom.click(dom.byExactText("Restart anyway"));
   assert.equal(await update, true);
   await dom.unmount();
+});
+
+test("Quit names the terminals still running a program, and a backend restart doesn't ask about them", async () => {
+  const terminalLib = await viteServer.ssrLoadModule("/src/lib/terminalWorkspace.js");
+  terminalLib.rememberTerminalSession("quit-s-1", { inEditor: false, name: "Dev server" });
+  const desktop = lifecycleDesktop();
+  const dom = await mountReact(React.createElement(appModule.default), createFetchMock([
+    jsonResponse("/api/workflows", workflowsPayload([])),
+    (url) => (String(url).startsWith("/api/rattish/runs?") ? { ok: true, status: 200, json: async () => ({ runs: [] }) } : null),
+  ]), { desktop });
+  try {
+    await dom.flush();
+    const dialog = () => allElements(dom.container).find((node) => node.getAttribute?.("data-testid") === "lifecycle-dialog");
+    // main.js sends the busy list only when the window's terminals close with it.
+    const quit = desktop.prepare({ requestId: "quit-1", reason: "quit Raticode", terminals: [{ id: "quit-s-1", program: "node" }] });
+    await flushUntil(dom, dialog);
+    assert.ok(dialog(), "a busy terminal holds the quit for an answer");
+    assert.match(textOf(dialog()), /Running in terminals/);
+    assert.match(textOf(dialog()), /Dev server · node/);
+    await dom.click(dom.byExactText("Cancel"));
+    assert.equal(await quit, false);
+
+    const restart = desktop.prepare({ requestId: "restart-1", reason: "restart the backend", terminals: [] });
+    await flushUntil(dom, () => false);
+    assert.equal(dialog(), undefined);
+    assert.equal(await restart, true);
+  } finally {
+    terminalLib.rememberTerminalSession("quit-s-1", null);
+    await dom.unmount();
+  }
 });
 
 test("Quit goes by unsaved files alone when the run list fails or is slow", async () => {
@@ -6617,6 +8360,22 @@ test("RattishInspector sends a contract field edit as one set_field with the hyp
   }
 });
 
+test("RattishInspector's Run tab shows its fields under How it runs", async () => {
+  const { dom } = await mountRattishInspector({ node: { id: "draft" } });
+  try {
+    await dom.click(dom.byExactText("Run"));
+    const headings = allElements(dom.container).filter(el => el.tagName === "H3").map(el => textOf(el).trim());
+    assert.ok(headings.includes("How it runs"), `headings: ${headings.join(", ")}`);
+    assert.equal(headings.includes("Execution"), false);
+    const section = dom.byExactText("How it runs").parentNode;
+    for (const field of ["Allow failure", "Start marker", "Finish"]) {
+      assert.match(textOf(section), new RegExp(field), `${field} stays in How it runs`);
+    }
+  } finally {
+    await dom.unmount();
+  }
+});
+
 test("RattishInspector sends a route edit as one set_routes with every route from that node", async () => {
   const { calls, dom } = await mountRattishInspector({
     edge: { id: "draft->review", from: "draft", to: "review" },
@@ -6700,8 +8459,8 @@ test("RattishInspector refuses a bad or empty node ID and renames only with a va
   }
 });
 
-test("RattishInspector MCP helpers build the tool list request and summarize a tool's arguments", () => {
-  const { mcpArgumentSummary, mcpToolsQuery } = rattishInspectorModule;
+test("MCP tool helpers build the tool list request and summarize a tool's arguments", async () => {
+  const { mcpArgumentSummary, mcpToolsQuery } = await viteServer.ssrLoadModule("/src/lib/mcpTools.js");
   const query = (configuration) => {
     const [path, search] = mcpToolsQuery(configuration).split("?");
     assert.equal(path, "/rem-resources/mcp-tools");
@@ -7043,7 +8802,7 @@ test("Rattish agent step's Profile menus show accounts with their sign-in state"
   };
   const fetchMock = createFetchMock([(url) => {
     if (url === "/api/provider/profiles") return { ok: true, json: async () => ({ profiles }) };
-    if (url === "/api/provider/accounts") return { ok: true, json: async () => accounts };
+    if (url === "/api/provider/accounts?setup=0") return { ok: true, json: async () => accounts };
     return null;
   }]);
   const workflow = appModule.rattishGraphWorkflow(
@@ -7259,6 +9018,65 @@ test("A picked node is routed on from the selected node and placed to its right"
   assert.deepEqual({ x: placed.x, y: placed.y }, { x: prepare.x + 330, y: prepare.y + 154 });
   assert.equal(dom.controlAfterLabel("ID").value, "read-file-1");
   await dom.unmount();
+});
+
+async function drawGraphEdge(dom, fromLabel, toLabel) {
+  const connector = (label) => {
+    const heading = allElements(dom.container).find(
+      (element) => element.tagName === "H3" && textOf(element) === label,
+    );
+    return allElements(dom.ancestor(heading, "ARTICLE")).find(
+      (element) => element.getAttribute?.("title") === "Drag to connect",
+    );
+  };
+  await dom.pointer(connector(fromLabel), "onPointerDown");
+  await dom.flush();
+  await dom.pointer(connector(toLabel), "onPointerUp");
+  await dom.flush();
+}
+
+test("Edges drawn from an approval gate start as approved and otherwise routes", async () => {
+  const nodes = () => [
+    pickerGraphNode("ask", "approval-gate"),
+    pickerGraphNode("publish", "bash-command"),
+    pickerGraphNode("discard", "bash-command"),
+  ];
+  const mutations = [];
+  const first = await mountPickerGraph(pickerDocument(nodes()), { mutations, changes: [] });
+  await drawGraphEdge(first, "ask", "publish");
+  assert.deepEqual(mutations.at(-1), [
+    {
+      kind: "set_routes",
+      node: "ask",
+      routes: [{ target: "publish", mode: "when", predicateSource: "node.ask.output.approved" }],
+    },
+  ]);
+  await first.unmount();
+
+  const guarded = {
+    id: "ask:route:0",
+    from: "ask",
+    to: "publish",
+    mode: "when",
+    predicateSource: "node.ask.output.approved",
+    status: "valid",
+  };
+  const second = await mountPickerGraph(pickerDocument(nodes(), [guarded]), { mutations, changes: [] });
+  await drawGraphEdge(second, "ask", "discard");
+  assert.deepEqual(mutations.at(-1), [
+    {
+      kind: "set_routes",
+      node: "ask",
+      routes: [
+        { target: "publish", mode: "when", predicateSource: "node.ask.output.approved" },
+        { target: "discard", mode: "otherwise" },
+      ],
+    },
+  ]);
+  // Other nodes keep plain routes.
+  await drawGraphEdge(second, "publish", "discard");
+  assert.deepEqual(mutations.at(-1), [{ kind: "set_routes", node: "publish", routes: ["discard"] }]);
+  await second.unmount();
 });
 
 test("Tab only opens the node picker while the graph itself has focus", async () => {
@@ -8589,12 +10407,14 @@ test("run, plan, and log helpers build backend requests without a real server", 
     triggerContext: {},
   });
 
-  assert.deepEqual(appModule.workflowLogUrls("demo workflow", "run/1"), {
-    latest: "http://127.0.0.1:8765/api/workflows/demo%20workflow/logs/latest",
-    selected:
-      "http://127.0.0.1:8765/api/workflows/demo%20workflow/logs/run%2F1?details=0",
+  assert.equal(runRequest.path, "/workflows/demo%20workflow/run");
+  assert.deepEqual(runRequest.body, JSON.parse(runRequest.options.body));
+
+  assert.deepEqual(appModule.workflowLogPaths("demo workflow", "run/1"), {
+    latest: "/workflows/demo%20workflow/logs/latest",
+    selected: "/workflows/demo%20workflow/logs/run%2F1?details=0",
   });
-  assert.match(appModule.workflowLogUrls("demo", "r", { details: true }).selected, /details=1$/);
+  assert.match(appModule.workflowLogPaths("demo", "r", { details: true }).selected, /details=1$/);
 });
 
 test("workflow failures prefer the runtime error and fall back to the failed node", () => {
@@ -8951,7 +10771,8 @@ test("RunPreviewDialog sends edited integer and list inputs with their schema ty
   await dom.unmount();
 });
 
-test("coerceWorkflowParameters converts drafts and validates them against the input schema", () => {
+test("coerceWorkflowParameters converts drafts and validates them against the input schema", async () => {
+  const { coerceWorkflowParameters } = await viteServer.ssrLoadModule("/src/lib/workflowRunSetup.js");
   const workflow = {
     inputs: {
       ratio: { type: "number", schema: { type: "number", maximum: 1 } },
@@ -8961,7 +10782,7 @@ test("coerceWorkflowParameters converts drafts and validates them against the in
     },
   };
   assert.deepEqual(
-    runPreviewModule.coerceWorkflowParameters(workflow, {
+    coerceWorkflowParameters(workflow, {
       ratio: "0.5",
       options: '{"a": 1}',
       limit: "",
@@ -8970,7 +10791,7 @@ test("coerceWorkflowParameters converts drafts and validates them against the in
     { errors: {}, parameters: { ratio: 0.5, options: { a: 1 }, label: "7" } },
   );
   assert.deepEqual(
-    runPreviewModule.coerceWorkflowParameters(workflow, { ratio: "2", options: "[1]", limit: "1.5" }).errors,
+    coerceWorkflowParameters(workflow, { ratio: "2", options: "[1]", limit: "1.5" }).errors,
     { ratio: "Must be at most 1", options: "Expected object", limit: "Enter a whole number" },
   );
 });
@@ -9875,6 +11696,57 @@ test("Settings > General can turn off notifications while Raticode is in the bac
   }
 });
 
+test("a trigger that stops starting shows one background notice with the alert's title, and clicking it opens that workflow's Triggers", async () => {
+  const backgroundNotices = await viteServer.ssrLoadModule("/src/lib/backgroundNotices.js");
+  const { startTriggerNotices } = await viteServer.ssrLoadModule("/src/lib/triggerNotices.js");
+  backgroundNotices.setBackgroundNotices(true);
+  const notices = fakeNotifications();
+  // A page for the window: Raticode isn't focused.
+  const dom = await mountReact(React.createElement("div"), createFetchMock([]));
+  document.hasFocus = () => false;
+  const queries = [];
+  const reads = [
+    { cursor: "c1.0.0.-.4", notices: [], more: false },
+    { cursor: "c1.0.0.-.6", more: false, notices: [
+      { id: "workflow-5", kind: "workflow", source: "trigger_approval", reason: "workflow", title: "Workflow changed since you approved it", body: "Schedule on Digest didn't start because the workflow changed.", workflow_id: "digest", workflow_name: "Morning digest", run_id: "" },
+      // A notification node's own message, sent with channel: phone, stays on the phone.
+      { id: "workflow-6", kind: "workflow", source: "notification", reason: "workflow", title: "Build done", body: "All green.", workflow_id: "build", workflow_name: "Build", run_id: "r1" },
+    ] },
+  ];
+  let read;
+  const opened = [];
+  const stop = startTriggerNotices({
+    open: request => opened.push(request),
+    load: async query => { queries.push(query); return reads.shift(); },
+    poll: (refresh, options) => { read = refresh; assert.equal(options.documentTarget, null, "a minimized window still reads"); return () => {}; },
+  });
+  try {
+    // The first read only finds where now is; nothing from before the app started shows.
+    await read();
+    assert.deepEqual(notices.titles(), []);
+    await read();
+    assert.deepEqual(queries, ["include=workflow", "include=workflow&cursor=c1.0.0.-.4"]);
+    assert.deepEqual(notices.titles(), ["Workflow changed since you approved it"]);
+    assert.equal(notices.shown[0].options.body, "Morning digest");
+    notices.shown[0].onclick();
+    assert.deepEqual(opened, [{ workflowId: "digest", review: true }]);
+  } finally {
+    stop();
+    notices.restore();
+    await dom.unmount();
+  }
+
+  // The click finds the trigger Workflow runs lists for that workflow, an approval one first.
+  const { noticeTriggerItem, triggerFocusRequest } = await viteServer.ssrLoadModule("/src/lib/rattishTriggers.js");
+  const limit = { triggerId: "trg_2", workflowId: "digest", projectRoot: "/projects/news", reason: "daily_limit" };
+  const changed = { triggerId: "trg_1", workflowId: "digest", projectRoot: "/projects/news", reason: "changed" };
+  const state = { pause: { paused: false }, needsYou: [limit, changed, { ...changed, workflowId: "other" }] };
+  assert.equal(noticeTriggerItem(state, { workflowId: "digest", review: true }), changed);
+  assert.equal(noticeTriggerItem(state, { workflowId: "digest", review: false }), limit);
+  // Fixed since: the workflow's Triggers alone, with an approval's Review changes.
+  assert.deepEqual(triggerFocusRequest(noticeTriggerItem(null, { workflowId: "digest", review: true })), { workflowId: "digest", triggerId: "", review: true });
+});
+
 test("Rem's reply in its own chat shows one notification while Raticode is in the background, which opens Rem's chat at it", async () => {
   const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
   const backgroundNotices = await viteServer.ssrLoadModule("/src/lib/backgroundNotices.js");
@@ -10049,8 +11921,9 @@ test("each background notice shown writes one app-log line naming its kind, neve
     backgroundNotices.notifyThreadTurn({ threadId: `${tag}-thread`, title: "Secret thread", outcome: "done", turn: "1" });
     backgroundNotices.showBackgroundNotice({ title: "Rem needs your approval in Secret tab", tag: `${tag}-approval`, kind: "approval" });
     backgroundNotices.showBackgroundNotice({ title: "20 self-work tasks ended", body: "Done: 20", tag: `${tag}-round`, kind: "self-work round" });
-    assert.equal(notices.shown.length, 5);
-    assert.deepEqual(logged, ["run", "reply", "thread", "approval", "self-work round"].map(kind => ({ message: `Showed a background notice: ${kind}`, level: "info" })));
+    backgroundNotices.showBackgroundNotice({ title: "Daily limit reached: Secret workflow", tag: `${tag}-trigger`, kind: "trigger" });
+    assert.equal(notices.shown.length, 6);
+    assert.deepEqual(logged, ["run", "reply", "thread", "approval", "self-work round", "trigger"].map(kind => ({ message: `Showed a background notice: ${kind}`, level: "info" })));
     for (const { message } of logged) assert.doesNotMatch(message, /Secret|Done|replied|20/);
   } finally {
     notices.restore();
@@ -11433,6 +13306,119 @@ test("DagCanvas offers Run again with the same inputs for Rattish runs that save
   );
 });
 
+test("Add to tests on a run opens the Tests case form with its inputs and trigger events and saves them only on Save case", async () => {
+  const payload = workflowTestsFixture();
+  const runId = "20261213T101112123456Z-ab12cd34ef56";
+  const events = [{ type: "webhook", trigger_id: "hook", received_at: "2026-12-13T10:11:12Z", payload: { action: "publish" } }];
+  const workflow = workflowFixture({ id: "summarizer", name: "Summarizer" });
+  let stored = structuredClone(payload.testSet);
+  const saves = [];
+  const caseReads = [];
+  const runs = (rerun, status = "success") => [{ id: runId, status, rerun }];
+  function Harness({ runList }) {
+    const [request, setRequest] = React.useState(null);
+    return React.createElement(
+      React.Fragment,
+      null,
+      React.createElement(DagCanvasHarness, {
+        dataDir: "/workspace",
+        workflow,
+        logState: { loading: false, error: "", text: "", path: null, runs: runList, selectedRunId: runId },
+        onResumeRunLog() {},
+        onRerunRunLog() {},
+        onAddRunToTestsLog(id) {
+          setRequest({ workflowId: "summarizer", runId: id });
+        },
+        onWorkflowChange() {},
+      }),
+      React.createElement(workflowTestsPanelModule.default, { workflowId: "summarizer", workflowName: "Summarizer", caseFromRun: request }),
+    );
+  }
+  const fetchMock = createFetchMock([
+    (url, options = {}) => {
+      const path = String(url);
+      if (path.includes("/workflows/summarizer/tests/case-from-run/")) {
+        caseReads.push(decodeURIComponent(path.split("/case-from-run/")[1].split("?")[0]));
+        const id = `case-${stored.cases.length + 1}`;
+        return { ok: true, status: 200, json: async () => ({
+          workflowId: "summarizer",
+          run: { id: runId, shortId: "ab12cd", status: "passed" },
+          case: { id, name: "From run ab12cd", inputs: { topic: "cats" }, expectStatus: "passed", checks: [], triggerEvents: events },
+          withheldInputs: ["token"],
+        }) };
+      }
+      if (!path.includes("/workflows/summarizer/tests")) return null;
+      if ((options.method ?? "GET") !== "GET") {
+        stored = JSON.parse(options.body).testSet;
+        saves.push(structuredClone(stored));
+      }
+      return { ok: true, status: 200, json: async () => ({ ...payload, testSet: structuredClone(stored) }) };
+    },
+  ]);
+  const openRunMenu = async (dom) => {
+    await dom.click(dom.byTitle("More graph actions"));
+    await dom.click(dom.byTitle("Select workflow run"));
+  };
+
+  // A run that saved no values: Add to tests is off with Run again's reason.
+  const reason = "This run was started with inputs before Raticode saved them. Start a new run instead.";
+  let dom = await mountReact(React.createElement(Harness, { runList: runs({ allowed: false, reason, needsInputs: [] }) }), fetchMock);
+  try {
+    await dom.flush();
+    await openRunMenu(dom);
+    const refused = dom.ancestor(dom.byExactText("Add to tests"), "BUTTON");
+    assertOffWithReason(dom, refused, reason);
+    await dom.click(refused);
+    await dom.flush();
+    assert.deepEqual(caseReads, []);
+  } finally { await dom.unmount(); }
+
+  dom = await mountReact(React.createElement(Harness, { runList: runs({ allowed: true, reason: "", needsInputs: ["token"] }) }), fetchMock);
+  try {
+    await dom.flush();
+    await openRunMenu(dom);
+    await dom.click(dom.ancestor(dom.byExactText("Add to tests"), "BUTTON"));
+    await dom.flush();
+    assert.deepEqual(caseReads, [runId]);
+    // The form opens with the run's inputs, its trigger event and the password input to fill in.
+    assert.equal(dom.controlAfterLabel("Name").value, "From run ab12cd");
+    assert.equal(dom.controlAfterLabel("Case ID").value, "case-3");
+    assert.deepEqual(JSON.parse(dom.controlAfterLabel("Other inputs (JSON)").value), { topic: "cats" });
+    assert.match(dom.text(), /Starts with 1 trigger event from run ab12cd/);
+    assert.match(dom.text(), /fill in token if the case needs it/);
+    assert.equal(saves.length, 0, "nothing is written before Save case");
+
+    await dom.click(dom.byExactText("Save case"));
+    await dom.flush();
+    assert.equal(saves.length, 1);
+    const saved = saves[0].cases.at(-1);
+    assert.deepEqual(saved.inputs, { topic: "cats" });
+    assert.deepEqual(saved.triggerEvents, events);
+    assert.equal(saved.name, "From run ab12cd");
+    assert.equal(saved.expectStatus, undefined);
+
+    // Remove drops the trigger events from the next case before it is saved.
+    await openRunMenu(dom);
+    await dom.click(dom.ancestor(dom.byExactText("Add to tests"), "BUTTON"));
+    await dom.flush();
+    assert.equal(dom.controlAfterLabel("Case ID").value, "case-4");
+    await dom.click(dom.byExactText("Remove"));
+    assert.doesNotMatch(dom.text(), /Starts with/);
+    await dom.click(dom.byExactText("Save case"));
+    await dom.flush();
+    assert.equal(saves.length, 2);
+    assert.equal("triggerEvents" in saves[1].cases.at(-1), false);
+  } finally { await dom.unmount(); }
+
+  // A run still going can't be added: the case expects its outcome.
+  dom = await mountReact(React.createElement(Harness, { runList: runs({ allowed: true, reason: "", needsInputs: [] }, "running") }), fetchMock);
+  try {
+    await dom.flush();
+    await openRunMenu(dom);
+    assertOffWithReason(dom, dom.ancestor(dom.byExactText("Add to tests"), "BUTTON"), "This run is still going. Add it to tests when it finishes.");
+  } finally { await dom.unmount(); }
+});
+
 test("Run from here in a Rattish node's menu starts a run from that node", async () => {
   const document = {
     workflowId: "rattish-run-from",
@@ -12280,6 +14266,42 @@ test("source control keeps the Worktrees tab selected when switching worktrees",
   await dom.unmount();
 });
 
+test("commit history names the Rem that made each recorded commit and nothing on the others", async () => {
+  const made = (hash, subject) => ({ author: "Ada", authoredAt: "2026-12-08T12:00:00Z", deletions: 0, insertions: 1, hash, message: subject, refs: "", shortHash: hash.slice(0, 7), subject });
+  const commits = [made("a".repeat(40), "Cody's landed fix"), made("b".repeat(40), "My own change")];
+  const workspace = {
+    async gitHistory() { return { active: true, commits }; },
+    async gitStatus() { return { active: true, entries: [] }; },
+    async gitWorktrees() { return { active: true, worktrees: [] }; },
+    async listDirectory() { return { entries: [] }; },
+    async trustProjectRoot() {},
+  };
+  const fetchMock = createFetchMock([
+    jsonResponse(`/api/rem/commits?project=${encodeURIComponent("/workspace/project")}`, {
+      repository: "/workspace/project",
+      commits: { ["a".repeat(40)]: "cody-1a2b" },
+      rems: [{ id: "cody-1a2b", name: "Cody", picture: "teal" }],
+    }),
+  ]);
+  const dom = await mountReact(
+    React.createElement(codeFileExplorerModule.default, { workflow: { projectRoot: "/workspace/project" } }),
+    fetchMock,
+    { desktop: { workspace } },
+  );
+  try {
+    await dom.click(dom.byLabel("Source control"));
+    const labels = () => allElements(dom.container).filter(node => node.getAttribute?.("class")?.split(" ").includes("scm-history-rem"));
+    for (let attempt = 0; attempt < 100 && !labels().length; attempt += 1) { await dom.wait(5); await dom.flush(); }
+    // One label, on the commit Raticode recorded for Cody; the other commit shows none.
+    assert.deepEqual(labels().map(node => [textOf(node), node.getAttribute("aria-label")]), [["Cody", "Rem: Cody"]]);
+    const row = dom.ancestor(dom.byText("Cody's landed fix"), "BUTTON");
+    assert.ok(allElements(row).includes(labels()[0]), "the label sits on its own commit's row");
+    assert.ok(fetchMock.calls.some(call => call.url === `/api/rem/commits?project=${encodeURIComponent("/workspace/project")}`));
+  } finally {
+    await dom.unmount();
+  }
+});
+
 test("commit history refreshes in the background and rows expand on click", async () => {
   const commit = {
     author: "Ada",
@@ -12407,19 +14429,6 @@ test("Electron terminal creation has no fixed session ceiling", () => {
   assert.match(source, /633;P;Cwd=/);
   assert.match(source, /--rcfile/);
   assert.match(source, /function global:prompt/);
-});
-
-test("Electron Git editor handoff keeps the terminal PTY flowing", () => {
-  const source = fs.readFileSync(path.join(repoRoot, "frontend/electron/main.js"), "utf8");
-  const editorLifecycle = source.slice(
-    source.indexOf("function handleTerminalEditorConnection"),
-    source.indexOf("function cancelTerminalEditorRequests"),
-  );
-
-  assert.doesNotMatch(editorLifecycle, /session\.terminal\.pause/);
-  assert.doesNotMatch(editorLifecycle, /terminal\?\.resume/);
-  assert.match(editorLifecycle, /owner\.send\("gofer:terminal-open-editor"/);
-  assert.match(editorLifecycle, /request\.socket\.end/);
 });
 
 test("Electron path inspection reports deleted files without rejecting the request", async () => {
@@ -13313,7 +15322,7 @@ test("DagCanvas minimap sits top left, handles translucent dark mode styling, an
 
 test("Electron preload exposes stable desktop and update bridge contracts", async () => {
   const exposed = runPreload({
-    argv: ["electron", "preload", "--gofer-api-base-url=http://localhost:9000"],
+    argv: ["electron", "preload", "--gofer-api-base-url=http://localhost:9000", "--gofer-data-folder-key=0123456789abcdef"],
     invoke(channel, payload) {
       if (["gofer:grant-path", "gofer:grant-dropped-path"].includes(channel)) {
         return { grantId: `grant-${payload.targetPath}`, path: payload.targetPath };
@@ -13323,11 +15332,14 @@ test("Electron preload exposes stable desktop and update bridge contracts", asyn
   });
 
   assert.equal(exposed.goferApiBaseUrl, "http://localhost:9000");
+  assert.equal(exposed.goferDataFolderKey, "0123456789abcdef");
+  assert.equal(runPreload({ argv: ["electron", "preload", "--gofer-data-folder-key=../not-a-key"] }).goferDataFolderKey, "");
   assert.deepEqual(Object.keys(exposed.goferDesktop).sort(), [
     "apiSession",
     "appIconBadge",
     "appearance",
     "clipboard",
+    "computerVoice",
     "dataDirectory",
     "developer",
     "editFocused",
@@ -13336,6 +15348,7 @@ test("Electron preload exposes stable desktop and update bridge contracts", asyn
     "getDroppedFilePath",
     "globalDictation",
     "grantDroppedPath",
+    "onBackendRestart",
     "onPrepareLifecycle",
     "rem",
     "screenContext",
@@ -13485,6 +15498,7 @@ test("Electron preload exposes stable desktop and update bridge contracts", asyn
   assert.deepEqual(toPlainObject(await exposed.goferUpdates.setAutomatic("yes")), { channel: "gofer:set-automatic-update-checks", payload: false });
   assert.deepEqual(toPlainObject(await exposed.goferUpdates.setAutomatic(true)), { channel: "gofer:set-automatic-update-checks", payload: true });
   assert.deepEqual(Object.keys(exposed.goferTerminal).sort(), [
+    "busy",
     "close",
     "completeEditor",
     "create",
@@ -13551,6 +15565,7 @@ test("Electron preload exposes stable desktop and update bridge contracts", asyn
     channel: "gofer:terminal-write",
     payload: { data: "pwd\r", id: "terminal-1" },
   });
+  assert.deepEqual(toPlainObject(await exposed.goferTerminal.busy()), { channel: "gofer:terminal-busy" });
   assert.deepEqual(toPlainObject(await exposed.goferBrowser.create({
     clientId: "browser:1",
     path: "/workspace/project/index.html",
@@ -13892,6 +15907,7 @@ function toPlainObject(value) {
 
 function DagCanvasHarness({
   approvalState,
+  onAddRunToTestsLog,
   dataDir,
   logState,
   notice,
@@ -13953,6 +15969,7 @@ function DagCanvasHarness({
     onRetentionSettingsChange: handleRetentionSettingsChange,
     onResumeRunLog: resumable ? onResumeRunLog ?? (() => {}) : undefined,
     onRerunRunLog,
+    onAddRunToTestsLog,
     onRunFromNode,
     onRunWorkflow: () => {},
     onSelectRunLog: () => {},
@@ -13993,9 +16010,14 @@ function workflowsPayload(workflows) {
   return { dataDir: "/workspace", promptAgentIds: [], workflows };
 }
 
+// The provider catalog route answers its snapshot (?snapshot=1) and one-provider reads
+// (?provider=id) from the same catalog, as the backend does, so one mock covers the picker.
+const sameCatalogRead = (url, requestUrl) => url === "/api/provider/capabilities"
+  && /^\/api\/provider\/capabilities\?(snapshot=1|provider=[^&]+)(&refresh=1)?$/.test(requestUrl);
+
 function jsonResponse(url, payload, { method = "GET", ok = true, status = ok ? 200 : 500 } = {}) {
   return (requestUrl, options = {}) => {
-    if (requestUrl !== url || (options.method ?? "GET") !== method) return null;
+    if ((requestUrl !== url && !sameCatalogRead(url, requestUrl)) || (options.method ?? "GET") !== method) return null;
     return {
       ok,
       status,
@@ -14068,6 +16090,61 @@ function controlledStreamResponse(chunks) {
       };
     },
   };
+}
+
+// The desktop's live voice side (computer-control.cjs) as far as the renderer sees it:
+// the real instruction queue, one worker turn at a time, and the queue in every reply.
+// Like a worker that calls next_instruction until the queue is empty, a started turn
+// does everything already queued; what is heard during the turn waits for the next.
+function fakeVoiceQueue() {
+  const queue = require("../../electron/computer-instructions.cjs").createInstructionQueue();
+  let plan = 0;
+  return function reply(action, id, message) {
+    let extra = {};
+    // Continue on an ended session's banner brings its unfinished instructions back.
+    if (action === "start" && message?.resume) queue.apply(message.resume.map(text => ({ id: null, text })), "");
+    if (action === "update-queue") queue.apply(message.items, message.heard);
+    else if (action === "clear") queue.clearWaiting();
+    else if (action === "dispatch") {
+      if (plan) extra = { accepted: false };
+      else {
+        plan = message.sequence;
+        for (let next; (next = queue.take());) queue.finish(next.item.id);
+      }
+    } else if (action === "finished") {
+      plan = 0;
+      extra = queue.turnEnded();
+    }
+    return { id, active: action !== "stop", queue: queue.view(), ...extra };
+  };
+}
+
+// Rem's side of background live voice, which talks to Rem (computerVoice.js talkToRem): each
+// phrase arrives in Rem's chat, and Rem hands it to RT Computer Use's queue as the desktop's
+// admin "instruct" does, which tells the window. Rem's chat then shows its reply.
+// [session]() is the live voice session's id, [queue] its fake queue, [notify] the window's
+// voice state listener.
+function fakeRemHandsOver({ session, queue, notify }) {
+  const said = [];
+  const handler = (url, options = {}) => {
+    const [path] = String(url).split("?");
+    if (path === "/api/rem/conversation") {
+      const messages = said.flatMap(({ request_id: id, body }) => [
+        { id, request_id: id, role: "user", body, source: "voice", created_at: "2026-12-20T09:00:00+00:00" },
+        { id: `reply-${id}`, role: "rem", body: `Handed to RT Computer Use: “${body}”`, created_at: "2026-12-20T09:00:01+00:00" },
+      ]);
+      return { ok: true, status: 200, json: async () => ({ conversation: { id: "rem", turn_state: "idle" }, messages, version: `v${said.length}` }) };
+    }
+    if (path !== "/api/rem/messages" || options.method !== "POST") return null;
+    const body = JSON.parse(options.body);
+    said.push(body);
+    const id = session();
+    const state = queue()("update-queue", id, { items: null, heard: body.body });
+    queueMicrotask(() => notify()?.({ ...state, id }));
+    return { ok: true, status: 200, json: async () => ({ accepted: true, request_id: body.request_id }) };
+  };
+  handler.said = said;
+  return handler;
 }
 
 function createFetchMock(handlers) {
@@ -14243,7 +16320,9 @@ test("a component that updates outside React.act fails the test that mounted it,
   assert.doesNotMatch(output, /not wrapped in act\(/, output);
 });
 
-async function mountReact(element, fetchMock, { browser, desktop = {}, storage = {}, updates } = {}) {
+// [setup](): runs once the test DOM is in place and before the app renders, such as for a
+// microphone the app opens as it starts.
+async function mountReact(element, fetchMock, { browser, desktop = {}, storage = {}, updates, dataFolderKey, setup } = {}) {
   const dom = installTestDom();
   const { createRoot } = require("react-dom/client");
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -14254,6 +16333,7 @@ async function mountReact(element, fetchMock, { browser, desktop = {}, storage =
   globalThis.window.goferBrowser = browser;
   globalThis.window.goferDesktop = desktop;
   globalThis.window.goferUpdates = updates;
+  globalThis.window.goferDataFolderKey = dataFolderKey;
   for (const [key, value] of Object.entries(storage)) {
     globalThis.window.localStorage.setItem(key, value);
   }
@@ -14264,6 +16344,7 @@ async function mountReact(element, fetchMock, { browser, desktop = {}, storage =
     return 1;
   };
   globalThis.window.cancelAnimationFrame = () => {};
+  setup?.();
 
   const container = document.createElement("div");
   document.body.appendChild(container);
@@ -14577,7 +16658,8 @@ class TestNode {
     return false;
   }
 
-  addEventListener(type, listener) {
+  addEventListener(type, listener, capture) {
+    if (capture === true || capture?.capture) (this.captureListeners ??= new WeakSet()).add(listener);
     this.listeners[type] = [...(this.listeners[type] ?? []), listener];
   }
 
@@ -15025,6 +17107,401 @@ test("Rem tools clear a local server's package cache and say how much it freed",
   } finally { await dom.unmount(); }
 });
 
+test("Rem tools warn on a server row whose URL or arguments hold a key", async () => {
+  const { default: RemResources, serverKeyWarning } = await viteServer.ssrLoadModule("/src/components/RemResources.jsx");
+  assert.equal(serverKeyWarning({ name: "docs" }), "");
+  const library = {
+    skillsDir: "/data/skills",
+    skills: [],
+    mcpServers: [
+      { name: "search", type: "http", url: "https://search.example/mcp?api_key=sk-live-1", command: "", args: [], env: [], description: "", addedBy: "cli", keyWarning: "its URL has a query parameter named api_key" },
+      { name: "docs", type: "http", url: "https://example.com/mcp?page=2", command: "", args: [], env: [], description: "", addedBy: "cli" },
+    ],
+  };
+  const fetchMock = createFetchMock([(url) => url === "/api/rem-resources" ? { ok: true, status: 200, json: async () => library } : null]);
+  const value = { shell: true, web: false, skills: [], mcpServers: [] };
+  const dom = await mountReact(React.createElement(RemResources, { value, onChange: () => {} }), fetchMock);
+  try {
+    await dom.flush();
+    const warnings = allElements(dom.container).filter((node) => String(node.getAttribute?.("class") || "") === "rem-tools__warning");
+    assert.equal(warnings.length, 1, "only the server with a key in its URL is flagged");
+    assert.equal(textOf(warnings[0]), "Its URL has a query parameter named api_key, so the key shows in plain text. Edit the server and move it to Keys from workflow secrets.");
+    const row = dom.ancestor(warnings[0], (node) => node.tagName?.toLowerCase?.() === "li");
+    assert.ok(textOf(row).includes("search"), "the warning sits on the search row");
+  } finally { await dom.unmount(); }
+});
+
+test("Rem tools give a server keys from workflow secrets by name, never by value", async () => {
+  const { default: RemResources } = await viteServer.ssrLoadModule("/src/components/RemResources.jsx");
+  let library = {
+    skillsDir: "/data/skills", skills: [],
+    mcpServers: [{ name: "github", type: "stdio", url: "", command: "gh-mcp", args: [], env: [], secretEnv: [{ name: "GITHUB_PERSONAL_ACCESS_TOKEN", secret: "GITHUB_TOKEN" }], description: "", addedBy: "cli" }],
+  };
+  const posts = [];
+  const fetchMock = createFetchMock([(url, options = {}) => {
+    if (url.startsWith("/api/rattish/secrets?")) return { ok: true, status: 200, json: async () => ({ secrets: [{ name: "SEARCH_KEY" }, { name: "GITHUB_TOKEN" }], used: null, folder: [] }) };
+    if (url !== "/api/rem-resources") return null;
+    if (options.method === "POST") {
+      const body = JSON.parse(options.body);
+      posts.push(body);
+      if (body.action === "save_mcp") library = { ...library, mcpServers: [...library.mcpServers.filter((server) => server.name !== (body.replace || body.server.name)), body.server] };
+    }
+    return { ok: true, status: 200, json: async () => library };
+  }]);
+  let saved;
+  function Editor() {
+    const [value, setValue] = React.useState({ shell: true, web: false, skills: [], mcpServers: [] });
+    return React.createElement(RemResources, { value, onChange: (next) => { saved = next; setValue(next); } });
+  }
+  const dom = await mountReact(React.createElement(Editor), fetchMock);
+  try {
+    await dom.flush();
+    await dom.click(dom.byLabel("Add MCP server"));
+    await dom.flush();
+    await dom.change(dom.byLabel("Server name"), "search");
+    await dom.change(dom.byLabel("Server URL"), "https://search.example/mcp");
+    assert.match(dom.text(), /Put a key here instead of in the URL/);
+    await dom.click(allElements(dom.container).find((node) => node.tagName === "BUTTON" && textOf(node) === "Add header"));
+    await dom.change(dom.byLabel("Header 1"), "X-Api-Key");
+    await dom.change(dom.byLabel("Secret for header 1"), "SEARCH_KEY");
+    const suggested = allElements(dom.container).filter((node) => node.tagName === "OPTION").map((node) => node.getAttribute("value"));
+    assert.deepEqual(suggested, ["GITHUB_TOKEN", "SEARCH_KEY"], "the secret field suggests saved names");
+    // A row added and left empty is dropped.
+    await dom.click(allElements(dom.container).find((node) => node.tagName === "BUTTON" && textOf(node) === "Add header"));
+    await dom.pointer(dom.ancestor(dom.byLabel("Server URL"), "FORM"), "onSubmit");
+    await dom.flush();
+    assert.deepEqual(posts.at(-1), {
+      action: "save_mcp",
+      server: { name: "search", type: "http", url: "https://search.example/mcp", secretHeaders: [{ header: "X-Api-Key", secret: "SEARCH_KEY" }], description: "" },
+    });
+    assert.ok(saved.mcpServers.every((server) => !("secretHeaders" in server)), "thread selections link to the list instead");
+
+    // A local server's rows are variables; editing keeps them.
+    await dom.click(dom.byLabel("Edit server github"));
+    await dom.flush();
+    assert.equal(dom.byLabel("Variable 1").value, "GITHUB_PERSONAL_ACCESS_TOKEN");
+    assert.equal(dom.byLabel("Secret for variable 1").value, "GITHUB_TOKEN");
+    assert.match(dom.text(), /instead of in the arguments/);
+    await dom.click(dom.byLabel("Remove variable GITHUB_PERSONAL_ACCESS_TOKEN"));
+    await dom.pointer(dom.ancestor(dom.byLabel("Server program"), "FORM"), "onSubmit");
+    await dom.flush();
+    assert.deepEqual(posts.at(-1).server, { name: "github", type: "stdio", command: "gh-mcp", args: [], env: [], description: "" });
+  } finally { await dom.unmount(); }
+});
+
+test("Rem tools warn on a server row whose workflow secret isn't saved", async () => {
+  const { default: RemResources, serverSecretWarnings } = await viteServer.ssrLoadModule("/src/components/RemResources.jsx");
+  assert.deepEqual(serverSecretWarnings({ secretStatus: { GH_TOKEN: "saved" } }), []);
+  const library = {
+    skillsDir: "/data/skills",
+    skills: [],
+    mcpServers: [
+      { name: "github", type: "stdio", url: "", command: "gh-mcp", args: ["--token", "ghp-1"], env: [], secretEnv: [{ name: "GITHUB_PERSONAL_ACCESS_TOKEN", secret: "GH_TOKEN" }], secretStatus: { GH_TOKEN: "missing" }, description: "", addedBy: "cli", keyWarning: "its arguments hold a value after --token" },
+      { name: "search", type: "http", url: "https://search.example/mcp", command: "", args: [], env: [], secretHeaders: [{ header: "X-Api-Key", secret: "SEARCH_KEY" }], secretStatus: { SEARCH_KEY: "environment" }, description: "", addedBy: "cli" },
+    ],
+  };
+  const fetchMock = createFetchMock([(url) => url === "/api/rem-resources" ? { ok: true, status: 200, json: async () => library } : null]);
+  const dom = await mountReact(React.createElement(RemResources, { value: { shell: true, web: false, skills: [], mcpServers: [] }, onChange: () => {} }), fetchMock);
+  try {
+    await dom.flush();
+    const warnings = allElements(dom.container).filter((node) => String(node.getAttribute?.("class") || "") === "rem-tools__warning");
+    assert.deepEqual(warnings.map(textOf), [
+      "Its arguments hold a value after --token, so the key shows in plain text. Edit the server and move it to Keys from workflow secrets.",
+      "GH_TOKEN isn't saved, so Rem threads leave this server out.",
+    ], "the missing secret's warning sits next to the plain-text key one; a secret from the environment is fine");
+    const row = dom.ancestor(warnings[1], (node) => node.tagName?.toLowerCase?.() === "li");
+    assert.ok(textOf(row).includes("github"), "the warning sits on the github row");
+  } finally { await dom.unmount(); }
+});
+
+test("Rem tools show each workflow secret's status in the server form and save a missing one in place", async () => {
+  const { default: RemResources } = await viteServer.ssrLoadModule("/src/components/RemResources.jsx");
+  const library = {
+    skillsDir: "/data/skills", skills: [],
+    mcpServers: [{ name: "github", type: "stdio", url: "", command: "gh-mcp", args: [], env: [], secretEnv: [{ name: "GITHUB_PERSONAL_ACCESS_TOKEN", secret: "GH_TOKEN" }], description: "", addedBy: "cli" }],
+  };
+  const saved = new Set();
+  const environment = new Set(["DOCS_TOKEN"]);
+  const secretPosts = [];
+  const listing = (url) => {
+    const names = (new URL(url, "http://raticode.test").searchParams.get("names") || "").split(",").filter(Boolean);
+    const status = Object.fromEntries(names.map((name) => [name, saved.has(name) ? "saved" : environment.has(name) ? "environment" : "missing"]));
+    return { secrets: [...saved].map((name) => ({ name })), used: null, folder: [], status };
+  };
+  const fetchMock = createFetchMock([(url, options = {}) => {
+    if (url === "/api/rem-resources") return { ok: true, status: 200, json: async () => library };
+    if (!url.startsWith("/api/rattish/secrets")) return null;
+    if (options.method === "POST") {
+      const body = JSON.parse(options.body);
+      secretPosts.push({ url, body });
+      saved.add(body.name);
+      return { ok: true, status: 200, json: async () => ({ ...listing(url), saved: { name: body.name } }) };
+    }
+    return { ok: true, status: 200, json: async () => listing(url) };
+  }]);
+  const dom = await mountReact(React.createElement(RemResources, { value: { shell: true, web: false, skills: [], mcpServers: [] }, onChange: () => {} }), fetchMock);
+  const secretLoads = () => dom.fetchCalls.filter((call) => String(call.url).startsWith("/api/rattish/secrets?")).length;
+  const button = (text) => allElements(dom.container).find((node) => node.tagName === "BUTTON" && textOf(node) === text);
+  try {
+    await dom.flush();
+    await dom.click(dom.byLabel("Edit server github"));
+    await dom.flush();
+    const row = dom.ancestor(dom.byLabel("Secret for variable 1"), "LI");
+    assert.ok(textOf(row).includes("Missing"), "/rattish/secrets lists no GH_TOKEN, so the row says Missing");
+    assert.ok(dom.fetchCalls.some((call) => call.url === "/api/rattish/secrets?names=GH_TOKEN"), "the form asks about the row's secret by name");
+    assert.match(dom.text(), /Save secrets in Settings > Secrets or Workflow settings > Secrets/, "Settings > Secrets comes first");
+
+    await dom.click(button("Save value"));
+    const field = dom.byLabel("Value for GH_TOKEN");
+    assert.equal(field.getAttribute("type"), "password");
+    await dom.change(field, "ghp-fake-value-1");
+    const loadsBefore = secretLoads();
+    await dom.click(button("Save secret"));
+    await dom.flush();
+    await dom.flush();
+    assert.deepEqual(secretPosts, [{ url: "/api/rattish/secrets", body: { name: "GH_TOKEN", value: "ghp-fake-value-1" } }]);
+    assert.ok(secretLoads() > loadsBefore, "the saved names are read again");
+    assert.ok(textOf(row).includes("Saved") && !textOf(row).includes("Missing"), "the row now says Saved");
+    assert.throws(() => dom.byLabel("Value for GH_TOKEN"), "the value field closes once saved");
+    assert.equal(button("Save value"), undefined, "a saved secret has nothing to save");
+    assert.ok(!dom.text().includes("ghp-fake-value-1"));
+
+    // A name typed into a new row is asked about after a pause in typing.
+    await dom.click(button("Add variable"));
+    await dom.change(dom.byLabel("Variable 2"), "DOCS_KEY");
+    await dom.change(dom.byLabel("Secret for variable 2"), "DOCS_TOKEN");
+    await dom.flush(400);
+    await dom.flush();
+    assert.ok(dom.fetchCalls.some((call) => call.url === "/api/rattish/secrets?names=DOCS_TOKEN%2CGH_TOKEN"));
+    assert.ok(textOf(dom.ancestor(dom.byLabel("Secret for variable 2"), "LI")).includes("From environment"));
+  } finally { await dom.unmount(); }
+});
+
+test("Rem tools ask before removing a shared server or skill, and remove a this-thread entry at once", async () => {
+  const { default: RemResources } = await viteServer.ssrLoadModule("/src/components/RemResources.jsx");
+  let library = {
+    skillsDir: "/data/skills",
+    skills: [{ path: "/work/skills/notes", name: "notes", description: "Take notes", origin: "added", available: true, registered: true }],
+    mcpServers: [
+      { name: "docs", type: "stdio", url: "", command: "npx", args: ["-y", "docs-mcp"], env: [], description: "Docs search", addedBy: "cli" },
+      { name: "wiki", type: "http", url: "https://example.com/mcp", command: "", args: [], env: [], description: "Wiki", addedBy: "cli" },
+    ],
+  };
+  const posts = [];
+  const fetchMock = createFetchMock([(url, options = {}) => {
+    if (url !== "/api/rem-resources") return null;
+    if (options.method === "POST") {
+      const body = JSON.parse(options.body);
+      posts.push(body);
+      if (body.action === "remove_mcp") library = { ...library, mcpServers: library.mcpServers.filter((server) => server.name !== body.name) };
+      if (body.action === "remove_skill") library = { ...library, skills: library.skills.filter((skill) => skill.path !== body.path) };
+    }
+    return { ok: true, status: 200, json: async () => library };
+  }]);
+  let saved;
+  function Editor() {
+    const [value, setValue] = React.useState({
+      shell: true, web: false,
+      skills: [{ path: "/work/skills/notes", enabled: true }],
+      mcpServers: [
+        { name: "docs", type: "stdio", url: "", command: "npx", args: ["-y", "docs-mcp"], enabled: true, library: true },
+        { name: "scratch", type: "http", url: "https://scratch.example/mcp", command: "", args: [], enabled: true },
+      ],
+    });
+    return React.createElement(RemResources, { value, onChange: (next) => { saved = next; setValue(next); } });
+  }
+  const dom = await mountReact(React.createElement(Editor), fetchMock);
+  const removals = () => posts.filter((body) => body.action.startsWith("remove_"));
+  try {
+    await dom.flush();
+
+    // A library server: the dialog names what leaves every thread, and Keep as is sends nothing.
+    await dom.click(dom.byLabel("Remove server docs"));
+    await dom.flush();
+    const dialog = confirmDialogIn(dom);
+    assert.ok(dialog, "removing a shared server opens the confirm dialog");
+    assert.match(textOf(dialog), /every thread/i);
+    const buttons = allElements(dialog).filter((node) => node.tagName === "BUTTON");
+    assert.deepEqual(buttons.map(textOf), ["Keep as is", "Remove docs"]);
+    assert.equal(document.activeElement, buttons[0], "Keep as is starts focused");
+    assert.deepEqual(removals(), [], "nothing is removed while the dialog is open");
+    assert.deepEqual(await answerConfirm(dom, false), {
+      message: "Remove docs from Raticode? Every thread that has it on loses it from its next message, and its downloaded packages are deleted.",
+      confirmLabel: "Remove docs",
+    });
+    assert.deepEqual(removals(), [], "Keep as is sends no remove_mcp");
+    assert.equal(confirmDialogIn(dom), undefined);
+    assert.equal(reactProps(dom.byLabel("docs")).checked, true, "the server stays on in this thread");
+
+    await dom.click(dom.byLabel("Remove server docs"));
+    await answerConfirm(dom, true);
+    assert.deepEqual(removals(), [{ action: "remove_mcp", name: "docs" }]);
+    assert.deepEqual(saved.mcpServers.map((server) => server.name), ["scratch"]);
+    assert.throws(() => dom.byLabel("docs"), "the server leaves the list");
+
+    // An HTTP server keeps no downloaded packages, so the dialog doesn't mention them.
+    await dom.click(dom.byLabel("Remove server wiki"));
+    assert.deepEqual(await answerConfirm(dom, false), {
+      message: "Remove wiki from Raticode? Every thread that has it on loses it from its next message.",
+      confirmLabel: "Remove wiki",
+    });
+
+    // A "This thread" server changes only this selection: one click, no dialog.
+    await dom.click(dom.byLabel("Remove server scratch"));
+    await dom.flush();
+    assert.equal(confirmDialogIn(dom), undefined, "a this-thread server is removed without asking");
+    assert.deepEqual(saved.mcpServers, []);
+    assert.deepEqual(removals(), [{ action: "remove_mcp", name: "docs" }]);
+
+    // An added library skill asks too, and says its files stay.
+    await dom.click(dom.byLabel("Remove skill notes"));
+    await dom.flush();
+    assert.match(textOf(confirmDialogIn(dom)), /stay on disk/);
+    assert.deepEqual(await answerConfirm(dom, false), {
+      message: "Remove notes from Raticode? Threads can't turn it on any more, and threads that have it on keep it until you remove it there. Its folder and SKILL.md stay on disk.",
+      confirmLabel: "Remove notes",
+    });
+    assert.equal(removals().length, 1, "Keep as is sends no remove_skill");
+    assert.deepEqual(saved.skills, [{ path: "/work/skills/notes", enabled: true }]);
+    await dom.click(dom.byLabel("Remove skill notes"));
+    await answerConfirm(dom, true);
+    assert.deepEqual(removals().at(-1), { action: "remove_skill", path: "/work/skills/notes" });
+    assert.deepEqual(saved.skills, []);
+  } finally { await dom.unmount(); }
+});
+
+test("Escape in a remove confirm dialog closes only the dialog, not the Thread tools menu", async () => {
+  const { default: RemToolsMenu } = await viteServer.ssrLoadModule("/src/components/RemToolsMenu.jsx");
+  const library = { skillsDir: "/data/skills", skills: [], mcpServers: [{ name: "docs", type: "http", url: "https://example.com/mcp", command: "", args: [], env: [], description: "", addedBy: "cli" }] };
+  const posts = [];
+  const fetchMock = createFetchMock([(url, options = {}) => {
+    if (url !== "/api/rem-resources") return null;
+    if (options.method === "POST") posts.push(JSON.parse(options.body));
+    return { ok: true, status: 200, json: async () => library };
+  }]);
+  const openChanges = [];
+  const value = { shell: true, web: false, skills: [], mcpServers: [] };
+  const dom = await mountReact(React.createElement(RemToolsMenu, { open: true, thread: true, value, onOpenChange: (open) => openChanges.push(open), onChange: () => {} }), fetchMock);
+  try {
+    for (let i = 0; i < 5; i++) await dom.flush();
+    await dom.click(dom.byLabel("Remove server docs"));
+    await dom.flush();
+    const dialog = confirmDialogIn(dom);
+    assert.ok(dialog);
+    const keep = allElements(dialog).find((node) => node.tagName === "BUTTON");
+    keep.closest = (selector) => (selector === '[aria-modal="true"]' ? dialog : null);
+    await dom.dispatchWindow("keydown", { type: "keydown", key: "Escape", target: keep });
+    await dom.flush();
+    assert.equal(confirmDialogIn(dom), undefined, "Escape closes the dialog");
+    assert.deepEqual(openChanges, [], "the Thread tools menu stays open");
+    assert.deepEqual(posts, [], "nothing is removed");
+  } finally { await dom.unmount(); }
+});
+
+test("Settings › Rem asks before removing a shared server, and Escape closes only that question", async () => {
+  const library = { skillsDir: "/data/skills", skills: [], mcpServers: [{ name: "docs", type: "http", url: "https://example.com/mcp", command: "", args: [], env: [], description: "", addedBy: "cli" }] };
+  const posts = [];
+  const fetchMock = createFetchMock([(url, options = {}) => {
+    if (url !== "/api/rem-resources") return null;
+    if (options.method === "POST") posts.push(JSON.parse(options.body));
+    return { ok: true, status: 200, json: async () => library };
+  }]);
+  let closed = 0;
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, initialCategory: "assistant", settings: settingsModule.DEFAULT_APP_SETTINGS, onChange() {}, onClose() { closed += 1; }, onResetAll() {},
+  }), fetchMock);
+  try {
+    for (let i = 0; i < 5; i++) await dom.flush();
+    await dom.click(dom.byLabel("Remove server docs"));
+    await dom.flush();
+    const dialog = confirmDialogIn(dom);
+    assert.match(textOf(dialog), /every thread/i);
+    const keep = allElements(dialog).find((node) => node.tagName === "BUTTON");
+    keep.closest = (selector) => (selector.includes('[aria-modal="true"]') ? dialog : null);
+    await dom.dispatchWindow("keydown", { type: "keydown", key: "Escape", target: keep });
+    await dom.flush();
+    assert.equal(confirmDialogIn(dom), undefined, "Escape closes the question");
+    assert.equal(closed, 0, "Settings stays open");
+    assert.deepEqual(posts, [], "nothing is removed");
+  } finally { await dom.unmount(); }
+});
+
+test("Rem tools show a library server's tools, or the reason it didn't start", async () => {
+  const { default: RemResources } = await viteServer.ssrLoadModule("/src/components/RemResources.jsx");
+  const library = {
+    skillsDir: "/data/skills",
+    skills: [],
+    mcpServers: [
+      { name: "docs", type: "stdio", url: "", command: "npx", args: ["-y", "docs-mcp@1.0.0"], env: [], description: "", addedBy: "cli" },
+    ],
+  };
+  const tools = [
+    { name: "search_docs", description: "Finds pages by words.", inputSchema: { type: "object", properties: { query: { type: "string" }, limit: { type: "integer" } }, required: ["query"] } },
+    { name: "list_pages", inputSchema: { type: "object" } },
+  ];
+  let answer = "tools";
+  let release = null;
+  const fetchMock = createFetchMock([
+    (url) => (url === "/api/rem-resources" ? { ok: true, status: 200, json: async () => library } : null),
+    (url) => {
+      if (!String(url).includes("/rem-resources/mcp-tools?")) return null;
+      if (answer === "error") return { ok: false, status: 502, json: async () => ({ error: "spawn npx ENOENT", code: "RATTISH_MCP_SERVER_START" }) };
+      // The server takes a moment to start, so the row says it is starting.
+      return new Promise((resolve) => {
+        release = () => resolve({ ok: true, status: 200, json: async () => ({ server: "docs", type: "stdio", sandboxed: true, tools }) });
+      });
+    },
+  ]);
+  const toolCalls = () => fetchMock.calls.filter((call) => String(call.url).includes("/rem-resources/mcp-tools?"));
+  const dom = await mountReact(React.createElement(RemResources, { value: { shell: true, web: false, skills: [], mcpServers: [] }, onChange: () => {} }), fetchMock);
+  try {
+    await dom.flush();
+    await dom.click(dom.byLabel("Show tools for docs"));
+    await dom.flush();
+    // A thread's provider starts the server with full network, so the check does too.
+    const [path, search] = String(toolCalls()[0].url).split("?");
+    assert.equal(path, "/api/rem-resources/mcp-tools");
+    const params = new URLSearchParams(search);
+    assert.equal(params.get("name"), "docs");
+    assert.deepEqual(params.getAll("network"), ["any"]);
+    assert.equal(params.has("sandbox"), false, "the sandbox stays on");
+    assert.match(dom.text(), /Starting docs…/);
+    release();
+    await dom.flush();
+    await dom.flush();
+    assert.doesNotMatch(dom.text(), /Starting docs…/);
+    assert.match(dom.text(), /2 tools/);
+    assert.match(dom.text(), /search_docs/);
+    assert.match(dom.text(), /Arguments: query \(string\), limit\? \(integer\)/);
+    assert.match(dom.text(), /list_pages/);
+    assert.match(dom.text(), /This tool takes no arguments\./);
+    assert.match(dom.text(), /This check starts the server the way a workflow step does\. A thread's provider starts it its own way\./);
+
+    // The same action hides the list.
+    await dom.click(dom.byLabel("Hide tools for docs"));
+    await dom.flush();
+    assert.doesNotMatch(dom.text(), /search_docs/);
+
+    // A server that won't start shows the route's reason and can be tried again.
+    answer = "error";
+    await dom.click(dom.byLabel("Show tools for docs"));
+    await dom.flush();
+    await dom.flush();
+    assert.match(dom.text(), /spawn npx ENOENT/);
+    assert.doesNotMatch(dom.text(), /search_docs/);
+    answer = "tools";
+    await dom.click(dom.byText("Try again"));
+    await dom.flush();
+    assert.equal(toolCalls().length, 3);
+    assert.match(dom.text(), /Starting docs…/);
+    release();
+    await dom.flush();
+    await dom.flush();
+    assert.doesNotMatch(dom.text(), /spawn npx ENOENT/);
+    assert.match(dom.text(), /search_docs/);
+  } finally { await dom.unmount(); }
+});
+
 test("Rem tools list Second Brains on by default only while Settings > Memory enables them", async () => {
   const { default: RemResources } = await viteServer.ssrLoadModule("/src/components/RemResources.jsx");
   const { resetSecondBrainStore } = await viteServer.ssrLoadModule("/src/lib/secondBrainStore.js");
@@ -15071,6 +17548,43 @@ test("Rem tools list Second Brains on by default only while Settings > Memory en
     assert.match(off.text(), /Built-in/);
     assert.doesNotMatch(off.text(), /Second Brains/);
   } finally { await off.unmount(); resetSecondBrainStore(); }
+});
+
+test("Second Brain API suggestions never change the default or silently select a model", async () => {
+  const { default: SecondBrainProvider, ResearchProviderContext } = await viteServer.ssrLoadModule("/src/components/SecondBrainProvider.jsx");
+  const profiles = [
+    { name: "OpenAI", id: "openai_api", defaultModel: "gpt-6.1-terra", speedModels: { fast: ["gpt-4.1", "gpt-6.1-terra"] } },
+    { name: "Anthropic", id: "anthropic_api", defaultModel: "claude-sonnet-5-5", speedModels: { fast: ["claude-opus-5"] } },
+    { name: "Other", id: "openai_api", model: "gpt-5.5", defaultModel: "gpt-6.1-terra" },
+  ];
+  const changes = [];
+  function Picker() {
+    const [value, set] = React.useState({ id: "openai_api", profile: "OpenAI", model: "cli-default" });
+    return React.createElement(ResearchProviderContext.Provider, { value: { profiles, capabilities: [] } },
+      React.createElement(SecondBrainProvider, { value, onChange: next => { changes.push(next); set(next); } }));
+  }
+  const dom = await mountReact(React.createElement(Picker), createFetchMock([]));
+  const trigger = kind => allElements(dom.container).find(el => el.getAttribute?.("data-picker-trigger") === kind);
+  const option = name => allElements(dom.container).find(el => el.getAttribute?.("role") === "option" && textOf(el).startsWith(name));
+  try {
+    assert.equal(textOf(trigger("model")), "gpt-6.1-terra");
+    assert.equal(changes.length, 0);
+    for (const [name, model] of [["Anthropic API", "claude-sonnet-5-5"], ["OpenAI API", "gpt-6.1-terra"]]) {
+      await dom.click(trigger("provider"));
+      await dom.click(option(name));
+      assert.equal(textOf(trigger("model")), model);
+      assert.equal(changes.at(-1).model, "cli-default");
+      assert.equal(dom.byLabel("Research model").value, "");
+    }
+    await dom.click(trigger("model"));
+    await dom.click(option("gpt-4.1 · Fast"));
+    assert.equal(changes.at(-1).model, "gpt-4.1@fast");
+    assert.equal(textOf(trigger("model")), "gpt-4.1 · Fast");
+    await dom.change(dom.first("select"), "Other");
+    assert.equal(textOf(trigger("model")), "gpt-5.5");
+    await dom.change(dom.first("select"), "OpenAI");
+    assert.equal(textOf(trigger("model")), "gpt-6.1-terra");
+  } finally { await dom.unmount(); }
 });
 
 test("Second Brain version dialogs load a document's stored versions when they open", async () => {
@@ -15454,9 +17968,9 @@ test("browser Ctrl+T always yields to the terminal command", () => {
 });
 
 test("Developer and Memory settings can be found by task words", () => {
-  assert.ok(settingsPopoverModule.settingsCategoriesForQuery("logs").includes("developer"));
-  assert.ok(settingsPopoverModule.settingsCategoriesForQuery("second brain").includes("memory"));
-  assert.ok(settingsPopoverModule.settingsCategoriesForQuery("archive").includes("memory"));
+  assert.ok(settingsCategoryIds("logs").includes("developer"));
+  assert.ok(settingsCategoryIds("second brain").includes("memory"));
+  assert.ok(settingsCategoryIds("archive").includes("memory"));
 });
 
 test("conversation archive retains structured revisions, attachments, and deterministic search metadata", () => {
@@ -15800,6 +18314,199 @@ test("project search preserves drafts and opens results at their line and column
   await dom.unmount();
 });
 
+test("the Search box recalls earlier searches with Up and Down, each with its options", async () => {
+  const calls = [];
+  const workspace = {
+    trustProjectRoot: async () => {}, listDirectory: async () => ({ entries: [] }), gitStatus: async () => ({ active: false, entries: [] }),
+    searchProject: async (_root, options) => { calls.push(options); return { count: 0, files: [] }; },
+  };
+  const dom = await mountReact(React.createElement(codeFileExplorerModule.default, { workflow: { projectRoot: "/workspace/project" } }), createFetchMock([]), { desktop: { workspace } });
+  const input = () => dom.byLabel("Search project");
+  const shown = () => ({ query: reactProps(input()).value, matchCase: dom.byLabel("Match case").getAttribute("aria-pressed"), include: reactProps(dom.byLabel("Files to include")).value });
+  try {
+    await dom.click(dom.byLabel("Search"));
+    // With no earlier searches, Up is the text box's own key.
+    await dom.keyDown(input(), "ArrowUp");
+    assert.deepEqual(shown(), { query: "", matchCase: "false", include: "" });
+    await dom.change(input(), "first");
+    await dom.click(dom.byLabel("Match case"));
+    await dom.keyDown(input(), "Enter");
+    await dom.change(input(), "second");
+    await dom.click(dom.byLabel("Match case"));
+    await dom.change(dom.byLabel("Files to include"), "src/**");
+    await dom.keyDown(input(), "Enter");
+    await dom.click(dom.byLabel("Clear search"));
+    assert.deepEqual(shown(), { query: "", matchCase: "false", include: "src/**" });
+
+    await dom.keyDown(input(), "ArrowUp");
+    assert.deepEqual(shown(), { query: "second", matchCase: "false", include: "src/**" });
+    await dom.keyDown(input(), "ArrowUp");
+    assert.deepEqual(shown(), { query: "first", matchCase: "true", include: "" });
+    await dom.wait(300);
+    assert.equal(calls.at(-1).query, "first");
+    assert.equal(calls.at(-1).matchCase, true);
+    // Past the oldest stays there; Down goes back to the newest and then to what was typed.
+    await dom.keyDown(input(), "ArrowUp");
+    assert.equal(shown().query, "first");
+    await dom.keyDown(input(), "ArrowDown");
+    assert.equal(shown().query, "second");
+    await dom.keyDown(input(), "ArrowDown");
+    assert.deepEqual(shown(), { query: "", matchCase: "false", include: "src/**" });
+
+    // The same search again moves up rather than repeating; the list keeps 20.
+    for (let index = 0; index < 25; index += 1) {
+      await dom.change(input(), `query ${index}`);
+      await dom.keyDown(input(), "Enter");
+    }
+    await dom.change(input(), "query 3");
+    await dom.keyDown(input(), "Enter");
+    const stored = JSON.parse(window.localStorage.getItem("raticode.search.history.v1"));
+    assert.equal(stored.length, 20);
+    assert.deepEqual(stored.slice(0, 2).map((entry) => entry.query), ["query 3", "query 24"]);
+    assert.deepEqual(stored[0], { query: "query 3", include: "src/**", exclude: "", matchCase: false, wholeWord: false, regex: false, excludeRegex: false });
+
+    // Clear search history in the command palette empties it.
+    const { clearSearchHistory } = await import("../lib/searchHistory.js");
+    clearSearchHistory();
+    assert.equal(window.localStorage.getItem("raticode.search.history.v1"), null);
+    await dom.change(input(), "");
+    await dom.keyDown(input(), "ArrowUp");
+    assert.equal(shown().query, "");
+  } finally { await dom.unmount(); }
+});
+
+test("one search takes one history place while focus moves to its options and filters", async () => {
+  const workspace = {
+    trustProjectRoot: async () => {}, listDirectory: async () => ({ entries: [] }), gitStatus: async () => ({ active: false, entries: [] }),
+    searchProject: async () => ({ count: 0, files: [] }),
+  };
+  const dom = await mountReact(React.createElement(codeFileExplorerModule.default, { workflow: { projectRoot: "/workspace/project" } }), createFetchMock([]), { desktop: { workspace } });
+  const stored = () => JSON.parse(window.localStorage.getItem("raticode.search.history.v1") ?? "[]");
+  try {
+    await dom.click(dom.byLabel("Search"));
+    const panel = allElements(dom.container).find((node) => node.getAttribute?.("id") === "sidebar-panel-search");
+    // Focus leaving the box or a filter for another control in the panel: a blur the panel sees.
+    const moveFocus = (relatedTarget) => dom.pointer(panel, "onBlur", { relatedTarget });
+    const input = dom.byLabel("Search project");
+    await dom.change(input, "hello");
+    await moveFocus(dom.byLabel("Match case"));
+    await dom.click(dom.byLabel("Match case"));
+    const include = dom.byLabel("Files to include");
+    await moveFocus(include);
+    await dom.change(include, "src");
+    await moveFocus(input);
+    assert.deepEqual(stored(), [], "nothing is kept while the search is being set up");
+    await dom.keyDown(input, "Enter");
+    assert.deepEqual(stored(), [{ query: "hello", include: "src", exclude: "", matchCase: true, wholeWord: false, regex: false, excludeRegex: false }]);
+    // Leaving the panel keeps the search, once.
+    await moveFocus(null);
+    assert.equal(stored().length, 1);
+    await dom.change(input, "world");
+    await moveFocus(document.body);
+    assert.deepEqual(stored().map((entry) => entry.query), ["world", "hello"]);
+  } finally { await dom.unmount(); }
+});
+
+test("F4 and Shift+F4 open the next and previous search result, around the ends, and the list is one Tab stop", async () => {
+  const opened = [];
+  const match = (lineNumber, column) => ({ lineNumber, column, text: "  hello()", offset: 2, length: 5 });
+  const files = [
+    { path: "/workspace/project/a.js", relativePath: "a.js", matches: [match(1, 1), match(4, 2)] },
+    { path: "/workspace/project/b.js", relativePath: "b.js", matches: [match(9, 5)] },
+  ];
+  const workspace = {
+    trustProjectRoot: async () => {}, listDirectory: async () => ({ entries: [] }), gitStatus: async () => ({ active: false, entries: [] }),
+    searchProject: async () => ({ count: 3, files }),
+  };
+  const { stepSearchResults } = await import("../lib/searchHistory.js");
+  const saved = Object.getOwnPropertyDescriptor(TestElement.prototype, "scrollIntoView");
+  const scrolled = [];
+  TestElement.prototype.scrollIntoView = function scrollIntoView(options) { scrolled.push([this.getAttribute("title"), options?.block]); };
+  const dom = await mountReact(React.createElement(codeFileExplorerModule.default, { workflow: { projectRoot: "/workspace/project" }, onOpenFile: (...args) => opened.push(args) }), createFetchMock([]), { desktop: { workspace } });
+  const f4 = (patch = {}) => dom.dispatchWindow("keydown", { key: "F4", code: "F4", ...patch });
+  const at = (file, lineNumber, column) => [`/workspace/project/${file}`, { preview: true, lineNumber, column }];
+  try {
+    await dom.click(dom.byLabel("Search"));
+    // No results: F4 opens nothing and the palette's entries say so.
+    await f4();
+    assert.equal(opened.length, 0);
+    assert.equal(stepSearchResults(0), false);
+    await dom.change(dom.byLabel("Search project"), "hello");
+    await dom.wait(300);
+    assert.equal(stepSearchResults(0), true);
+
+    await f4();
+    await f4();
+    await f4();
+    assert.deepEqual(opened, [at("a.js", 1, 1), at("a.js", 4, 2), at("b.js", 9, 5)]);
+    assert.equal(dom.byTitle("b.js:9:5").getAttribute("aria-current"), "true");
+    assert.deepEqual(scrolled.at(-1), ["b.js:9:5", "nearest"]);
+    await f4({ shiftKey: true });
+    assert.deepEqual(opened.at(-1), at("a.js", 4, 2));
+    assert.equal(dom.byTitle("a.js:4:2").getAttribute("aria-current"), "true");
+    assert.equal(dom.byTitle("b.js:9:5").getAttribute("aria-current"), null);
+    // Both wrap: Shift+F4 from the first goes to the last, F4 from the last to the first.
+    await f4({ shiftKey: true });
+    await f4({ shiftKey: true });
+    assert.deepEqual(opened.at(-1), at("b.js", 9, 5));
+    await f4();
+    assert.deepEqual(opened.at(-1), at("a.js", 1, 1));
+    // The palette's Next search result does the same.
+    await React.act(async () => { stepSearchResults(1); });
+    assert.deepEqual(opened.at(-1), at("a.js", 4, 2));
+    // Opening a result keeps the search in the history.
+    assert.equal(JSON.parse(window.localStorage.getItem("raticode.search.history.v1"))[0].query, "hello");
+
+    // One Tab stop: only the highlighted row's buttons are in the Tab order.
+    const rows = ["a.js:1:1", "a.js:4:2", "b.js:9:5"].map((title) => dom.byTitle(title));
+    assert.deepEqual(rows.map((row) => reactProps(row).tabIndex), [-1, 0, -1]);
+    assert.equal(reactProps(dom.byLabel("Dismiss match in a.js at line 4, column 2")).tabIndex, 0);
+    assert.equal(reactProps(dom.byLabel("Dismiss match in b.js at line 9, column 5")).tabIndex, -1);
+    assert.equal(reactProps(dom.byLabel("Dismiss file b.js")).tabIndex, -1);
+    // The highlighted file's own buttons come before its rows, so they aren't the first Tab stop.
+    assert.equal(reactProps(dom.byLabel("Dismiss file a.js")).tabIndex, -1);
+    await dom.click(dom.byText("Replace"));
+    assert.equal(reactProps(dom.byLabel("Replace matches in a.js")).tabIndex, -1);
+    assert.equal(reactProps(dom.byLabel("Replace this match in a.js at line 4, column 2")).tabIndex, 0);
+    const tabStops = allElements(dom.byLabel("Search results")).filter((node) => node.tagName === "BUTTON" && reactProps(node).tabIndex === 0);
+    assert.deepEqual(tabStops.map((node) => node.getAttribute("title") || node.getAttribute("aria-label")), ["a.js:4:2", "Replace this match", "Dismiss"]);
+    await dom.click(dom.byText("Replace"));
+    // Up and Down move the highlight without opening; Enter (a click) opens it.
+    const list = dom.byLabel("Search results");
+    const openedBefore = opened.length;
+    await dom.keyDown(list, "ArrowDown");
+    assert.equal(opened.length, openedBefore);
+    assert.deepEqual(rows.map((row) => reactProps(row).tabIndex), [-1, -1, 0]);
+    assert.equal(document.activeElement, rows[2]);
+    await dom.keyDown(list, "ArrowDown");
+    assert.equal(document.activeElement, rows[2], "Down stops at the last row");
+    await dom.keyDown(list, "Home");
+    assert.equal(document.activeElement, rows[0]);
+    await dom.click(rows[0]);
+    assert.deepEqual(opened.at(-1), at("a.js", 1, 1));
+  } finally {
+    await dom.unmount();
+    if (saved) Object.defineProperty(TestElement.prototype, "scrollIntoView", saved);
+    else delete TestElement.prototype.scrollIntoView;
+  }
+});
+
+test("project search leaves a search a newer one stopped without showing results", async () => {
+  const workspace = {
+    trustProjectRoot: async () => {},
+    listDirectory: async () => ({ entries: [] }),
+    gitStatus: async () => ({ active: false, entries: [] }),
+    searchProject: async () => ({ cancelled: true }),
+  };
+  const dom = await mountReact(React.createElement(codeFileExplorerModule.default, { workflow: { projectRoot: "/workspace/project" } }), createFetchMock([]), { desktop: { workspace } });
+  await dom.click(dom.byLabel("Search"));
+  await dom.change(dom.byLabel("Search project"), "hello");
+  await React.act(async () => { await new Promise((resolve) => setTimeout(resolve, 300)); });
+  assert.match(dom.container.textContent, /Searching…/);
+  assert.doesNotMatch(dom.container.textContent, /No results found|Search failed/);
+  await dom.unmount();
+});
+
 test("regex replacement preserves line endings, supports captures, exclusions, and stale-file protection", async () => {
   const { searchProject, replaceProject } = require("../../electron/project-search.cjs");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "raticode-replace-"));
@@ -15980,6 +18687,71 @@ test("project search previews each replacement with regex captures and undoes Re
     assert.equal(fs.readFileSync(path.join(root, "a.py"), "utf8"), "say(hello12) say(hello3)\n");
     assert.equal(fs.readFileSync(path.join(root, "b.py"), "utf8"), "edited after the replace\n");
     assert.equal(allElements(dom.container).some((node) => node.tagName === "BUTTON" && textOf(node) === "Undo"), false);
+  } finally { await dom.unmount(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("project search dismisses a match or a file and Replace all skips them", async () => {
+  const { searchProject, replaceProject, undoReplace } = require("../../electron/project-search.cjs");
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "raticode-replace-dismiss-")));
+  fs.writeFileSync(path.join(root, "a.py"), "hello1 hello2 hello3\n");
+  fs.writeFileSync(path.join(root, "b.py"), "hello4\n");
+  const replacements = [];
+  const workspace = {
+    trustProjectRoot: async () => {}, listDirectory: async () => ({ entries: [] }), gitStatus: async () => ({ active: false, entries: [] }),
+    searchProject, undoReplace,
+    replaceProject: (replaceRoot, options) => { replacements.push(options); return replaceProject(replaceRoot, options); },
+  };
+  const dom = await mountReact(React.createElement(codeFileExplorerModule.default, { workflow: { projectRoot: root } }), createFetchMock([]), { desktop: { workspace } });
+  async function waitFor(text) {
+    for (let attempt = 0; attempt < 80; attempt++) {
+      await React.act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
+      if (textOf(dom.container).includes(text)) return;
+    }
+    assert.fail(`Search did not show: ${text}`);
+  }
+  const marked = () => allElements(dom.container).filter((node) => node.tagName === "MARK" || node.tagName === "DEL").map(textOf);
+  try {
+    await dom.click(dom.byLabel("Search"));
+    await dom.click(dom.byLabel("Use regular expression"));
+    await dom.change(dom.byLabel("Search project"), "hello(\\d)");
+    await waitFor("4 results in 2 files");
+    // Dismiss file, then Refresh brings it back.
+    await dom.click(dom.byLabel("Dismiss file b.py"));
+    assert.ok(dom.byText("3 results in 1 files · 1 dismissed"));
+    assert.deepEqual(marked(), ["hello1", "hello2", "hello3"]);
+    await dom.click(dom.byLabel("Refresh search"));
+    await waitFor("4 results in 2 files");
+    assert.equal(textOf(dom.container).includes("dismissed"), false);
+
+    await dom.click(dom.byLabel("Dismiss match in a.py at line 1, column 8"));
+    assert.ok(dom.byText("3 results in 2 files · 1 dismissed"));
+    assert.deepEqual(marked(), ["hello1", "hello3", "hello4"]);
+    await dom.click(dom.byText("Replace"));
+    assert.ok(dom.byTitle("Replace this match"));
+    await dom.change(dom.byLabel("Replace with"), "n$1");
+    await waitFor("n4");
+    // The preview's search again keeps the dismissal.
+    assert.ok(dom.byText("3 results in 2 files · 1 dismissed"));
+    await dom.click(dom.byLabel("Dismiss file b.py"));
+    assert.ok(dom.byText("2 results in 1 files · 2 dismissed"));
+    await dom.click(dom.byExactText("Replace all"));
+    assert.deepEqual(await answerConfirm(dom, true), { message: "Replace 2 matches in 1 file? This changes files on disk.", confirmLabel: "Replace in 1 file" });
+    await waitFor("Replaced 2 matches in 1 file.");
+    assert.deepEqual(replacements.at(-1).files.map(({ matches }) => matches), [[{ lineNumber: 1, column: 1 }, { lineNumber: 1, column: 15 }]]);
+    assert.equal(fs.readFileSync(path.join(root, "a.py"), "utf8"), "n1 hello2 n3\n");
+    assert.equal(fs.readFileSync(path.join(root, "b.py"), "utf8"), "hello4\n");
+    // Its column moved with the replace, so the dismissed match stays hidden.
+    await waitFor("0 results in 0 files · 2 dismissed");
+
+    await dom.click(dom.byExactText("Undo"));
+    await waitFor("Undid the replace in 1 file.");
+    assert.equal(fs.readFileSync(path.join(root, "a.py"), "utf8"), "hello1 hello2 hello3\n");
+    await dom.click(dom.byLabel("Refresh search"));
+    await waitFor("4 results in 2 files");
+    await dom.click(dom.byLabel("Replace this match in a.py at line 1, column 8"));
+    assert.equal((await answerConfirm(dom, true)).message, "Replace 1 match in 1 file? This changes files on disk.");
+    await waitFor("Replaced 1 match in 1 file.");
+    assert.equal(fs.readFileSync(path.join(root, "a.py"), "utf8"), "hello1 n2 hello3\n");
   } finally { await dom.unmount(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -16178,6 +18950,102 @@ test("source control commits the message the backend cleaned of Co-authored-by l
     const before = fetchMock.calls.filter(call => call.url === "/api/provider/commit-message/clean").length;
     await submit("Plain message");
     assert.equal(fetchMock.calls.filter(call => call.url === "/api/provider/commit-message/clean").length, before);
+  } finally { await dom.unmount(); }
+});
+
+for (const fail of [false, true]) {
+  test(`source control clears a commit at once and ${fail ? "puts the message and files back when it fails" : "frees its buttons before the refresh ends"}`, async () => {
+    let snapshot = { active: true, branch: "main", branches: ["main"], ahead: 0, entries: [
+      { path: "one.txt", status: "M", staged: true, unstaged: false },
+      { path: "two.txt", status: "M", staged: false, unstaged: true },
+    ] };
+    const commitReleases = [];
+    const historyReleases = [];
+    let holdHistory = false;
+    const workspace = {
+      trustProjectRoot: async () => {},
+      listDirectory: async () => ({ entries: [] }),
+      gitStatus: async () => snapshot,
+      gitHistory: async () => { if (holdHistory) await new Promise(resolve => historyReleases.push(resolve)); return { active: true, commits: [] }; },
+      gitWorktrees: async () => ({ active: true, worktrees: [] }),
+      gitRepoAction: async () => {
+        await new Promise(resolve => commitReleases.push(resolve));
+        if (fail) return { error: "pre-commit hook failed" };
+        snapshot = { ...snapshot, entries: snapshot.entries.filter(entry => !entry.staged) };
+        return snapshot;
+      },
+    };
+    const dom = await mountReact(React.createElement(codeFileExplorerModule.default, { workflow: { projectRoot: "/workspace/project" } }), createFetchMock([]), { desktop: { workspace } });
+    try {
+      await dom.click(dom.byLabel("Source control")); await showSourceChanges(dom);
+      await dom.flush();
+      await dom.change(dom.byLabel("Commit message"), "Save changes");
+      const form = dom.ancestor(dom.byLabel("Commit message"), "FORM");
+      await React.act(async () => { reactProps(form).onSubmit(testEvent(form)); });
+      // Before Git answers, the message is gone and the staged file has left Changes.
+      assert.equal(reactProps(dom.byLabel("Commit message")).value, "");
+      assert.equal(allElements(dom.container).some(node => node.getAttribute?.("aria-label") === "Unstage one.txt"), false);
+      assert.ok(dom.byLabel("Stage two.txt"));
+      holdHistory = true;
+      await React.act(async () => commitReleases.shift()());
+      await dom.flush();
+      if (fail) {
+        assert.equal(reactProps(dom.byLabel("Commit message")).value, "Save changes");
+        assert.ok(dom.byLabel("Unstage one.txt"));
+        assert.match(dom.text(), /pre-commit hook failed|Technical details/);
+      } else {
+        // The history read is still waiting, yet the commit button is free again.
+        assert.ok(historyReleases.length > 0);
+        assert.equal(allElements(dom.container).some(node => node.textContent === "Working…"), false);
+        assert.equal(reactProps(dom.byLabel("Pull")).disabled, false);
+        assert.ok(dom.byText("Committed staged changes."));
+      }
+      holdHistory = false;
+      for (const release of historyReleases.splice(0)) await React.act(async () => release());
+      await dom.flush();
+    } finally { await dom.unmount(); }
+  });
+}
+
+test("source control keeps staging open while a push waits on the network, and pull still blocks it", async () => {
+  let snapshot = { active: true, branch: "main", branches: ["main"], ahead: 1, remotes: ["origin"], entries: [{ path: "one.txt", status: "M", staged: false, unstaged: true }] };
+  const releases = [];
+  const staged = [];
+  const workspace = {
+    trustProjectRoot: async () => {},
+    listDirectory: async () => ({ entries: [] }),
+    gitStatus: async () => snapshot,
+    gitHistory: async () => ({ active: true, commits: [] }),
+    gitWorktrees: async () => ({ active: true, worktrees: [] }),
+    gitFileAction: async (_root, files, action) => {
+      staged.push([action, files]);
+      snapshot = { ...snapshot, entries: snapshot.entries.map(entry => files.includes(entry.path) ? { ...entry, staged: action === "stage", unstaged: action !== "stage" } : entry) };
+      return snapshot;
+    },
+    // The push answers with the status it read before the staging above.
+    gitRepoAction: async () => { const before = snapshot; await new Promise(resolve => releases.push(resolve)); return { ...before, ahead: 0 }; },
+  };
+  const dom = await mountReact(React.createElement(codeFileExplorerModule.default, { workflow: { projectRoot: "/workspace/project" } }), createFetchMock([]), { desktop: { workspace } });
+  try {
+    await dom.click(dom.byLabel("Source control")); await showSourceChanges(dom);
+    await dom.flush();
+    await React.act(async () => { const button = dom.byLabel("Push"); reactProps(button).onClick(testEvent(button)); });
+    assert.equal(releases.length, 1);
+    assert.equal(reactProps(dom.byLabel("Stage one.txt")).disabled, false);
+    assert.equal(reactProps(dom.byLabel("Pull")).disabled, true);
+    await dom.click(dom.byLabel("Stage one.txt"));
+    await dom.flush();
+    assert.deepEqual(staged, [["stage", "one.txt"]]);
+    await React.act(async () => releases.shift()());
+    await dom.flush();
+    // The push's older status doesn't undo the staging done while it ran.
+    assert.ok(dom.byLabel("Unstage one.txt"));
+
+    await React.act(async () => { const button = dom.byLabel("Pull"); reactProps(button).onClick(testEvent(button)); });
+    assert.equal(releases.length, 1);
+    assert.equal(reactProps(dom.byLabel("Unstage one.txt")).disabled, true);
+    await React.act(async () => releases.shift()());
+    await dom.flush();
   } finally { await dom.unmount(); }
 });
 
@@ -16930,8 +19798,15 @@ test("commit history menu requests resets and prepopulates a worktree at the sel
     gitStatus: async () => ({ active: true, branch: "main", branches: ["main"], entries: [] }),
     gitHistory: async () => ({ active: true, commits: [{ hash, shortHash: "aaaaaaa", subject: "Historic change" }] }),
     gitWorktrees: async () => ({ active: true, worktrees: [] }),
-    gitRepoAction: async (_root, action, value) => { calls.push({ action, value }); return { active: true, branch: "main", branches: ["main"], entries: [], stashes: [] }; },
+    gitRepoAction: async (_root, action, value) => {
+      // Opening the menu reads the commit's diff ahead of "Open commit diff"; it changes nothing.
+      if (action === "commit-diff") { prefetched.push(value); return { hash, subject: "Historic change", parentHash: "", files: [] }; }
+      calls.push({ action, value }); return { active: true, branch: "main", branches: ["main"], entries: [], stashes: [] };
+    },
   };
+  const prefetched = [];
+  // An earlier test may have kept this commit's diff, which would skip the read.
+  (await import("../lib/lastKnown.js")).forgetLastKnown("commit.diff:");
   const dom = await mountReact(React.createElement(codeFileExplorerModule.default, { workflow: { projectRoot: "/repo" } }), createFetchMock([]), { desktop: { workspace } });
   window.dispatchEvent = () => true;
   try {
@@ -16947,6 +19822,8 @@ test("commit history menu requests resets and prepopulates a worktree at the sel
     assert.equal(hardReset.confirmLabel, "Hard reset");
     assert.match(hardReset.message, /^Hard reset to aaaaaaaa\? .*permanently discards/);
     assert.equal(calls.length, 0);
+    // The menu started reading the diff once; opening it again reuses that read.
+    assert.deepEqual(prefetched, [{ hash }]);
     await open(); await dom.click(allElements(document.body).find(el => el.getAttribute("data-operation") === "reset-soft"));
     assert.equal((await answerConfirm(dom, true)).confirmLabel, "Soft reset");
     await dom.flush();
@@ -18584,6 +21461,9 @@ function rattishValidationHarness(initialDocument, request) {
   const session = { rattishEditorStateRef: state, rattishAnalysisRequestRef: { current: 0 }, rattishAnalysisTimerRef: { current: null }, setRattishEditorState: next => { state.current = next; } };
   const validate = vm.runInNewContext(`(function () { ${block}; return validateWorkflow; })()`, {
     documentSession: () => session, window: { clearTimeout }, apiUrl: value => value, fetch: request,
+    // The real apiJson, sending its API path to request as the URL, like apiUrl above.
+    apiJson: (apiPath, options) => apiJson(apiPath, { ...options, fetchImpl: (_url, init) => request(apiPath, init) }),
+    editorApiFailure: status => `Editor API returned ${status}`,
     loadWorkflowDraft: () => null, mergeRattishAnalysisState: appModule.mergeRattishAnalysisState,
     setTopBarNotice: notice => notices.push(notice),
   });
@@ -18628,7 +21508,7 @@ test('Rattish validation loads an unopened document and reports preflight failur
   });
   await harness.validate(writeTestWorkflow('beta'));
   assert.deepEqual(calls.map(item => item.url), ['/workflows/beta/document', '/workflows/beta/document/analyze']);
-  assert.equal(calls[0].init, undefined);
+  assert.deepEqual(calls[0].init, {}, 'loading the document is a plain GET');
   assert.equal(harness.notices.at(-1).type, 'error');
   assert.match(harness.notices.at(-1).message, /Provider is unavailable/);
 });
@@ -19702,24 +22582,39 @@ test("Providers puts coding apps first and folds the workflow-only sources behin
     assert.equal(servers.getAttribute("aria-labelledby"), "local-model-servers-title");
     assert.equal(textOf(allElements(dom.container).find(el => el.getAttribute?.("id") === "local-model-servers-title")), "Local model servers");
     assert.equal(allElements(source("local-model-servers")).filter(el => /^H[1-6]$/.test(el.tagName) && textOf(el) === "Local model servers").length, 0);
-    await dom.click(allElements(source("local-model-servers")).find(el => el.tagName === "BUTTON" && textOf(el) === "Remove")); await dom.flush();
+    const removeServer = () => dom.click(allElements(source("local-model-servers")).find(el => el.tagName === "BUTTON" && textOf(el) === "Remove"));
+    // Remove asks first, naming the server and its address; Keep as is leaves it listed.
+    await removeServer();
+    const askedServer = await answerConfirm(dom, false);
+    assert.equal(askedServer.confirmLabel, "Remove server");
+    assert.equal(askedServer.message, "Remove the local model server ollama (http://127.0.0.1:11434/v1)? Agent nodes with profile: ollama stop passing their pre-run check until you add it again.");
+    assert.match(textOf(toggleOf("local-model-servers")), /1 server$/);
+    assert.match(textOf(source("local-model-servers")), /http:\/\/127\.0\.0\.1:11434\/v1/);
+    assert.equal(fetchMock.calls.some(call => (call.options?.method || "GET") === "DELETE"), false, "Keep as is sends no DELETE");
+    await removeServer();
+    await answerConfirm(dom, true);
     assert.match(textOf(toggleOf("local-model-servers")), /No servers$/);
     await dom.click(toggleOf("classification-models")); await dom.flush();
     assert.ok(dom.byLabel("Jev API key"));
-    await dom.click(allElements(source("classification-models")).find(el => el.tagName === "BUTTON" && textOf(el) === "Remove key")); await dom.flush();
+    const removeKey = () => dom.click(allElements(source("classification-models")).find(el => el.tagName === "BUTTON" && textOf(el) === "Remove key"));
+    await removeKey();
+    assert.match((await answerConfirm(dom, false)).message, /choose Disabled instead/);
+    assert.match(textOf(toggleOf("classification-models")), /Jev: key saved$/);
+    await removeKey();
+    await answerConfirm(dom, true);
     assert.match(textOf(toggleOf("classification-models")), /Jev: no key$/);
   } finally { await dom.unmount(); }
 });
 
 test("searching Settings for an app name, sign in or accounts lands on Providers", async () => {
   const { providerSearchText } = settingsPopoverModule;
-  for (const query of ["Claude", "codex", "sign in", "signed in", "accounts", "default model", "effort", "executable", "app location", "version", "for workflows only", "Jev", "Ollama"]) {
-    assert.ok(settingsPopoverModule.settingsCategoriesForQuery(query).includes("providers"), query);
+  for (const query of ["Claude", "codex", "xAI", "Grok", "GitHub Copilot", "sign in", "signed in", "accounts", "default model", "effort", "executable", "app location", "version", "for workflows only", "Jev", "Ollama"]) {
+    assert.ok(settingsCategoryIds(query).includes("providers"), query);
     assert.ok(providerSearchText([]).toLowerCase().includes(query.toLowerCase()), query);
   }
   // A provider the list reports is searchable by its display name too.
-  assert.equal(settingsPopoverModule.settingsCategoriesForQuery("Frobnicator").includes("providers"), false);
-  assert.ok(settingsPopoverModule.settingsCategoriesForQuery("Frobnicator", [{ id: "frob", displayName: "Frobnicator" }]).includes("providers"));
+  assert.equal(settingsCategoryIds("Frobnicator").includes("providers"), false);
+  assert.ok(settingsCategoryIds("Frobnicator", [{ id: "frob", displayName: "Frobnicator" }]).includes("providers"));
 
   const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
     open: true, settings: settingsModule.DEFAULT_APP_SETTINGS, onChange() {}, onClose() {}, onResetAll() {},
@@ -19762,6 +22657,91 @@ test("provider settings preserve executable drafts and save picker paths", async
     assert.deepEqual(events, Array(3).fill("raticode:providers-changed"));
   } finally { delete window.goferDesktop; await dom.unmount(); }
 });
+
+for (const { scenario, installed, saved, equivalent } of [
+  { scenario: "App location", installed: true, saved: "/old/codex" },
+  { scenario: "Not installed", installed: false, saved: "" },
+  { scenario: "App location after an equivalent path", installed: true, saved: "/usr/bin/true", equivalent: "/usr/bin/./true" },
+  { scenario: "App location after whitespace only", installed: true, saved: "", equivalent: "   " },
+]) {
+  test(`rejected typed and picked executable paths restore the saved override in ${scenario}`, async () => {
+    const { default: ProviderSettings } = await viteServer.ssrLoadModule("/src/components/ProviderSettings.jsx");
+    const { useProviderSettingsCapabilities } = await viteServer.ssrLoadModule("/src/lib/useProviderSettingsCapabilities.js");
+    function Harness() {
+      return React.createElement(ProviderSettings, { providerState: useProviderSettingsCapabilities(true) });
+    }
+    let provider = { id: "codex", displayName: "Codex", enabled: true, detected: installed, executable: saved || (installed ? "/bin/codex" : ""),
+      executableOverride: saved, discoveryStatus: installed ? "ready" : "missing", discoveredAt: new Date().toISOString() };
+    const writes = [];
+    const fetchMock = createFetchMock([(url, options) => {
+      if (url.endsWith("?snapshot=1")) return { ok: true, json: async () => ({ providers: [provider] }) };
+      if (url !== "/api/provider/settings") return null;
+      const change = JSON.parse(options.body);
+      writes.push(change);
+      if (change.executable?.startsWith("/bad")) return { ok: false, json: async () => ({ error: "Choose an existing executable file" }) };
+      if ("enabled" in change) provider = { ...provider, enabled: change.enabled };
+      if ("executable" in change) {
+        // Normalization can leave the saved override unchanged even after a successful write.
+        const override = change.executable === equivalent ? saved : change.executable;
+        provider = { ...provider, executableOverride: override, executable: override || "/bin/codex" };
+      }
+      return { ok: true, json: async () => ({ saved: true }) };
+    }]);
+    const dom = await mountReact(React.createElement(Harness), fetchMock, {
+      desktop: { workspace: { selectPath: async () => "/bad/picked" } },
+    });
+    const input = () => dom.byLabel("Codex executable");
+    const failure = /Path not saved\. Choose an existing executable file/;
+    const typePath = async path => {
+      await dom.focus(input());
+      await dom.change(input(), "");
+      if (path) await dom.change(input(), path);
+      await dom.blur(input());
+    };
+    const checkRestored = async () => {
+      assert.equal(input().value, saved);
+      assert.match(dom.text(), failure);
+      const before = writes.length;
+      await dom.focus(input());
+      await dom.blur(input());
+      assert.equal(writes.length, before);
+    };
+    try {
+      if (installed) await openAppLocation(dom, "codex");
+      // Codex is the only app here, so with nothing installed Not installed starts open.
+      else assert.equal(dom.ancestor(dom.byText("Not installed (1)"), "BUTTON").getAttribute("aria-expanded"), "true");
+      if (equivalent) {
+        await typePath(equivalent);
+        assert.deepEqual(writes, [{ provider: "codex", executable: equivalent }]);
+        writes.length = 0;
+        assert.equal(input().value, saved);
+      }
+      await typePath("/bad/typed");
+      await checkRestored();
+      await dom.click(dom.byLabel("Choose Codex executable"));
+      await checkRestored();
+      assert.deepEqual(writes, [
+        { provider: "codex", executable: "/bad/typed" }, { provider: "codex", executable: "/bad/picked" },
+      ]);
+      if (installed) {
+        await dom.click(dom.byLabel("Codex enabled"));
+        assert.equal(dom.byLabel("Codex enabled").getAttribute("aria-checked"), "false");
+        assert.deepEqual(writes.slice(2), [{ provider: "codex", enabled: false }]);
+        assert.ok(dom.byTitle(saved ? "Override · " + saved : "Automatic · /bin/codex"));
+        await checkRestored();
+
+        await typePath("/new/codex");
+        assert.equal(input().value, "/new/codex");
+        assert.ok(dom.byTitle("Override · /new/codex"));
+        assert.doesNotMatch(dom.text(), failure);
+        await typePath("");
+        assert.equal(input().value, "");
+        assert.ok(dom.byTitle("Automatic · /bin/codex"));
+        assert.deepEqual(writes.slice(3), [{ provider: "codex", executable: "/new/codex" }, { provider: "codex", executable: "" }]);
+      }
+    } finally { await dom.unmount(); }
+  });
+}
 
 test("App location sums up where each app runs from and opens by itself when a saved override wasn't found", async () => {
   const { default: ProviderSettings, appLocationSummary } = await viteServer.ssrLoadModule("/src/components/ProviderSettings.jsx");
@@ -19878,7 +22858,7 @@ test("thread model picker chooses the thread's account, sends it each turn and w
   ], warnings: [], providers: [] };
   const fetchMock = createFetchMock([
     jsonResponse("/api/provider/capabilities", { providers }),
-    jsonResponse("/api/provider/accounts", accountList),
+    jsonResponse("/api/provider/accounts?setup=0", accountList),
     jsonResponse("/api/provider/accounts", accountList, { method: "POST" }),
     (url, options) => url === "/api/chat/stream" ? streamResponse(['{"type":"final","message":{"body":"Done"}}\n'])(url, options) : null,
   ]);
@@ -19952,25 +22932,59 @@ test("providers without accounts show no Account menu", async () => {
   } finally { await dom.unmount(); }
 });
 
-test("provider discovery renders an animated status until the catalog arrives", async () => {
-  let resolveCatalog;
-  const catalog = new Promise(resolve => { resolveCatalog = resolve; });
-  const fetchMock = createFetchMock([
-    url => url === "/api/provider/capabilities" ? catalog : null,
-  ]);
-  const dom = await mountReact(React.createElement(chatPaneModule.ChatPane, {
-    width: 380, assistantDefaults: { provider: "cursor", model: "auto" },
-  }), fetchMock);
+test("the thread chat picker shows the saved provider snapshot at once and checks each provider behind it", async () => {
+  const snapshots = [createDeferred(), createDeferred()];
+  let snapshotReads = 0;
+  const cursorCheck = createDeferred();
+  const fetchMock = createFetchMock([url => {
+    if (url === "/api/provider/capabilities?snapshot=1") {
+      const reply = snapshots[snapshotReads++];
+      return { ok: true, json: () => reply.promise };
+    }
+    return url === "/api/provider/capabilities?provider=cursor" ? { ok: true, json: () => cursorCheck.promise } : null;
+  }]);
+  let setOpen;
+  function Harness() {
+    const [open, update] = React.useState(true); setOpen = update;
+    return open ? React.createElement(chatPaneModule.ChatPane, { width: 380, assistantDefaults: { provider: "cursor", model: "auto" } }) : null;
+  }
+  const dom = await mountReact(React.createElement(Harness), fetchMock);
+  const find = (name, value) => allElements(dom.container).find(el => (value === undefined ? el.getAttribute?.(name) != null : el.getAttribute?.(name) === value));
+  const capabilityCalls = () => fetchMock.calls.map(call => call.url).filter(url => url.startsWith("/api/provider/capabilities"));
+  const cursor = { id: "cursor", displayName: "Cursor", available: true, discoveryStatus: "ready", defaultModel: "auto", supportsCustomModel: true };
   try {
-    assert.match(textOf(dom.container), /Loading providers and models/);
-    assert.doesNotMatch(textOf(dom.container), /not in the current catalog|Custom model ID/);
-    resolveCatalog(new Response(JSON.stringify({ providers: [{ id: "cursor", displayName: "Cursor", available: true,
-      defaultModel: "auto", supportsCustomModel: true, models: [{ id: "auto", displayName: "Auto" }] }] }),
-    { headers: { "Content-Type": "application/json" } }));
+    // Before this backend's first snapshot the picker keeps its shape, with no line of text, and no CLI is asked.
+    assert.ok(find("aria-label", "Loading providers and models"));
+    assert.ok(find("data-picker-skeleton"));
+    assert.doesNotMatch(textOf(dom.container), /Loading providers and models|not in the current catalog|Custom model ID/);
+    assert.deepEqual(capabilityCalls(), ["/api/provider/capabilities?snapshot=1"]);
+    // The snapshot has a catalog from an hour ago: the picker shows it and can be used while Cursor is checked.
+    snapshots[0].resolve({ providers: [{ ...cursor, discoveredAt: new Date(Date.now() - 3600000).toISOString(), models: [{ id: "auto", displayName: "Auto" }] }] });
     await dom.flush();
-    assert.doesNotMatch(textOf(dom.container), /Loading providers and models|Custom model ID/);
-    assert.ok(allElements(dom.container).some(el => el.getAttribute?.("data-picker-trigger") === "model"));
-  } finally { await dom.unmount(); }
+    assert.equal(find("aria-label", "Loading providers and models"), undefined);
+    const model = find("data-picker-trigger", "model");
+    assert.ok(model && !model.disabled, "the model menu works before the check answers");
+    assert.match(textOf(model), /Auto/);
+    assert.ok(find("data-provider-checking"), "Cursor shows as being checked");
+    assert.match(textOf(dom.container), /Checking Cursor for models/);
+    assert.doesNotMatch(textOf(dom.container), /No models available/);
+    assert.deepEqual(capabilityCalls(), ["/api/provider/capabilities?snapshot=1", "/api/provider/capabilities?provider=cursor"]);
+    cursorCheck.resolve({ providers: [{ ...cursor, discoveredAt: new Date().toISOString(), models: [{ id: "auto", displayName: "Auto" }, { id: "composer", displayName: "Composer" }] }] });
+    await dom.flush();
+    assert.equal(find("data-provider-checking"), undefined);
+    await dom.click(find("data-picker-trigger", "model"));
+    assert.match(textOf(find("data-picker-menu", "model")), /Composer/);
+    // Opened again, the picker shows the session's copy at once, before the new snapshot answers,
+    // and asks no CLI again: Cursor was checked less than 5 minutes ago.
+    await React.act(async () => setOpen(false));
+    await React.act(async () => setOpen(true));
+    assert.equal(find("aria-label", "Loading providers and models"), undefined);
+    assert.ok(find("data-picker-trigger", "model"));
+    assert.equal(snapshotReads, 2);
+    snapshots[1].resolve({ providers: [{ ...cursor, discoveredAt: new Date().toISOString(), models: [{ id: "auto", displayName: "Auto" }, { id: "composer", displayName: "Composer" }] }] });
+    await dom.flush();
+    assert.equal(capabilityCalls().filter(url => url.includes("provider=cursor")).length, 1);
+  } finally { for (const reply of snapshots) reply.resolve({ providers: [] }); cursorCheck.resolve({ providers: [] }); await dom.unmount(); }
 });
 
 for (const outcome of ["complete", "error", "pending"]) {
@@ -20129,7 +23143,7 @@ test("Grok offers native efforts and preserves the selected canonical value", as
   const module = await viteServer.ssrLoadModule("/src/components/ProviderModelEffortFields.jsx");
   const changes = [];
   const dom = await mountReact(React.createElement(module.ProviderModelEffortFields, {
-    capabilities: [{ id: "grok", displayName: "xAI Grok", available: true,
+    capabilities: [{ id: "grok", displayName: "Grok", available: true,
       discoveryStatus: "ready", defaultModel: "grok-4.6", models: [{
         id: "grok-4.6", displayName: "Grok 4.6", defaultEffort: "high",
         efforts: [
@@ -20198,6 +23212,70 @@ test("Rem steering uploads files while running and retains them for an uncertain
     assert.equal(fetchMock.calls.filter(call => call.url === "/api/chat/attachments").length, 1);
     assert.doesNotMatch(dom.text(), /context.txt/);
     stream.releaseNext(); await dom.flush();
+  } finally { await dom.unmount(); }
+});
+
+async function attachComposerFile(dom, file) {
+  const input = allElements(dom.container).find(el => el.tagName === "INPUT" && el.getAttribute("type") === "file");
+  await React.act(async () => reactProps(input).onChange({ target: { files: [file], value: file.name } }));
+}
+
+test("A thread message with files shows at once with upload rings and starts its turn when the upload ends", async () => {
+  const upload = createDeferred();
+  const stored = [{ id: "stored", name: "notes.txt", type: "text/plain", size: 5, storageName: "stored-notes.txt" }];
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/provider/capabilities", { providers: [] }),
+    url => url === "/api/chat/attachments" ? upload.promise : null,
+    url => url === "/api/chat/stream" ? streamResponse(['{"type":"final","message":{"body":"Read it"}}\n'])(url) : null,
+  ]);
+  const dom = await mountReact(React.createElement(chatPaneModule.ChatPane, { width: 380 }), fetchMock);
+  try {
+    await dom.flush();
+    await attachComposerFile(dom, { name: "notes.txt", type: "text/plain", size: 5, text: async () => "notes" });
+    await dom.change(dom.first("textarea"), "Summarize these notes");
+    await dom.click(dom.byTitle("Send message"));
+    await dom.flush();
+    // The message and its file are in the chat, and the message box is empty, before the upload answers.
+    assert.equal(dom.first("textarea").value, "");
+    assert.equal(allElements(dom.container).some(el => el.getAttribute?.("aria-label") === "Remove notes.txt"), false);
+    assert.match(dom.text(), /Summarize these notes/);
+    assert.match(dom.text(), /Uploading files…/);
+    assert.ok(allElements(dom.container).some(el => el.getAttribute?.("data-upload-ring") === ""));
+    assert.equal(fetchMock.calls.filter(call => call.url === "/api/chat/stream").length, 0);
+    // Text typed while the files upload stays in the message box.
+    await dom.change(dom.first("textarea"), "Next question");
+    upload.resolve({ ok: true, status: 200, json: async () => ({ attachments: stored }) });
+    for (let attempt = 0; attempt < 20 && !/Read it/.test(dom.text()); attempt++) await dom.flush();
+    const request = JSON.parse(fetchMock.calls.find(call => call.url === "/api/chat/stream").options.body);
+    assert.equal(request.messages.at(-1).body || request.messages.at(-1).content, "Summarize these notes");
+    assert.doesNotMatch(dom.text(), /Uploading files…/);
+    assert.equal(allElements(dom.container).some(el => el.getAttribute?.("data-upload-ring") === ""), false);
+    assert.equal(dom.first("textarea").value, "Next question");
+    assert.equal((dom.text().match(/Summarize these notes/g) || []).length, 1);
+  } finally { await dom.unmount(); }
+});
+
+test("A failed upload puts the thread message and its files back in the message box", async () => {
+  const upload = createDeferred();
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/provider/capabilities", { providers: [] }),
+    url => url === "/api/chat/attachments" ? upload.promise : null,
+  ]);
+  const dom = await mountReact(React.createElement(chatPaneModule.ChatPane, { width: 380 }), fetchMock);
+  try {
+    await dom.flush();
+    await attachComposerFile(dom, { name: "notes.txt", type: "text/plain", size: 5, text: async () => "notes" });
+    await dom.change(dom.first("textarea"), "Summarize these notes");
+    await dom.click(dom.byTitle("Send message"));
+    await dom.flush();
+    assert.equal(dom.first("textarea").value, "");
+    upload.resolve({ ok: false, status: 413, json: async () => ({ error: "The files are too large to upload." }) });
+    for (let attempt = 0; attempt < 20 && !/too large/.test(dom.text()); attempt++) await dom.flush();
+    assert.match(dom.text(), /The files are too large to upload\./);
+    assert.equal(dom.first("textarea").value, "Summarize these notes");
+    assert.ok(dom.byLabel("Remove notes.txt"));
+    assert.doesNotMatch(dom.text(), /Uploading files…/);
+    assert.equal(fetchMock.calls.filter(call => call.url === "/api/chat/stream").length, 0);
   } finally { await dom.unmount(); }
 });
 
@@ -20677,11 +23755,13 @@ test("provider responses and errors belong to the latest project generation", as
       return { ok: true, json: () => request.promise };
     },
   ]));
+  // Checked just now, so the snapshot is the only read for each project.
+  const fresh = id => ({ id, discoveryStatus: "ready", discoveredAt: new Date().toISOString() });
   try {
     await dom.flush();
     await React.act(async () => switchRoot("/B"));
-    pending[1].resolve({ providers: [{ id: "B-provider" }] }); await dom.flush();
-    pending[0].resolve({ providers: [{ id: "A-provider" }] }); await dom.flush();
+    pending[1].resolve({ providers: [fresh("B-provider")] }); await dom.flush();
+    pending[0].resolve({ providers: [fresh("A-provider")] }); await dom.flush();
     assert.match(dom.text(), /B-provider/);
     assert.doesNotMatch(dom.text(), /A-provider/);
     await React.act(async () => switchRoot("/C"));
@@ -20890,6 +23970,1794 @@ test("an existing Codex thread sends edited tools, skills and MCP to steering an
     assert.deepEqual(followup.workflow.remResources, receipt.resources);
     assert.deepEqual(chatThreadsModule.loadChatThreads().find(thread => thread.id === initial.conversationId).resources, receipt.resources);
   } finally { await dom.unmount(); }
+});
+
+test("Rem displays background voice startup errors outside hidden panes and clears them on retry", async () => {
+  const remStore = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  remStore.resetRemHomeStore();
+  const discovery = createDeferred();
+  let providerResponse = discovery.promise;
+  let starts = 0, microphones = 0;
+  const desktop = {
+    features: { get: async () => ({ "computer-use": true }) },
+    computerVoice: {
+      onState: () => () => {},
+      async update(action, id) {
+        if (action === "start") {
+          starts++;
+          throw new Error("Error invoking remote method 'computer-voice': Error: RT Computer Use needs X11.");
+        }
+        return { id, active: false };
+      },
+    },
+  };
+  const storage = { [settingsModule.SETTINGS_STORAGE_KEY]: JSON.stringify({
+    plugins: { enabled: EXPERIMENTAL_PLUGINS_ON }, assistant: { provider: "codex", resources: { computer: true } },
+  }) };
+  const dom = await mountReact(React.createElement(appModule.default), createFetchMock([
+    jsonResponse("/api/workflows", workflowsPayload([])),
+    jsonResponse("/api/rem/conversation", { conversation: { id: "rem", turn_state: "idle" }, messages: [] }),
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+    url => url.startsWith("/api/provider/capabilities") ? providerResponse : null,
+  ]), { desktop, storage });
+  navigator.mediaDevices = { getUserMedia: async () => { microphones++; throw new Error("Unexpected microphone request"); } };
+  const visible = element => {
+    for (let node = element; node && node !== dom.container; node = node.parentNode) {
+      if (node.hidden || node.getAttribute?.("hidden") != null || node.getAttribute?.("aria-hidden") === "true"
+        || /(?:^|\s)(?:hidden|sr-only|invisible)(?:\s|$)/.test(node.getAttribute?.("class") || "")
+        || node.style?.display === "none" || node.style?.visibility === "hidden") return false;
+    }
+    return true;
+  };
+  const find = label => allElements(dom.container).find(node => node.getAttribute?.("aria-label") === label && visible(node));
+  const alerts = () => allElements(dom.container).filter(node => node.getAttribute?.("role") === "alert" && visible(node)).map(textOf).join(" ");
+  try {
+    await dom.click(dom.byLabel("Rem"));
+    for (let tries = 0; tries < 100 && !find("Message Rem"); tries++) {
+      await dom.wait(10);
+      await dom.flush();
+    }
+    assert.ok(find("Message Rem"));
+    await dom.click(find("Start RT Computer Use"));
+    await dom.flush();
+    assert.equal(starts, 0);
+    assert.match(alerts(), /still checking the default model/i);
+    discovery.resolve({ ok: false });
+    await dom.flush();
+    providerResponse = { ok: true, json: async () => ({ providers: [
+      { id: "codex", available: true, discoveryStatus: "ready", discoveredAt: new Date().toISOString(), defaultModel: "visual", models: [{ id: "visual" }] },
+    ] }) };
+    await dom.click(dom.byExactText("Try again"));
+    await dom.flush();
+    assert.match(alerts(), /default model is unavailable.*Settings.*Providers/);
+    assert.equal(starts, 0, "recovering provider information must not start recording");
+    await dom.flush();
+    await dom.click(dom.byExactText("Try again"));
+    await dom.flush();
+    assert.equal(starts, 1);
+    assert.match(alerts(), /RT Computer Use needs X11/);
+    const banner = dom.ancestor(dom.byExactText("Try again"), node => node.getAttribute?.("role") === "alert");
+    assert.equal(banner.getAttribute("data-tone"), "warning");
+    assert.doesNotMatch(alerts(), /remote method|default model/i);
+    await dom.click(find("Dismiss notification"));
+    assert.doesNotMatch(alerts(), /needs X11/);
+    await dom.dispatchWindow("keydown", { code: "KeyU", key: "u", ctrlKey: true, altKey: true });
+    await dom.flush();
+    assert.equal(starts, 2);
+    assert.match(alerts(), /RT Computer Use needs X11/);
+    assert.equal(microphones, 0);
+    assert.ok(find("Message Rem"));
+  } finally {
+    await dom.unmount();
+    remStore.resetRemHomeStore();
+  }
+});
+
+test("live voice shortcut stays off without the preview or the Computer resource", async () => {
+  for (const preview of [true, false]) {
+    let starts = 0;
+    const desktop = {
+      features: { get: async () => ({ "computer-use": preview }) },
+      computerVoice: { update() { starts++; }, onState() { return () => {}; } },
+    };
+    const storage = { [settingsModule.SETTINGS_STORAGE_KEY]: JSON.stringify({
+      assistant: { resources: { computer: !preview } },
+    }) };
+    const dom = await mountReact(React.createElement(appModule.default),
+      createFetchMock([jsonResponse("/api/workflows", workflowsPayload([]))]), { desktop, storage });
+    try {
+      await dom.flush();
+      await dom.dispatchWindow("keydown", { code: "KeyU", key: "u", ctrlKey: true, altKey: true });
+      await dom.flush();
+      assert.equal(starts, 0);
+      assert.ok(!allElements(dom.container).some(node => node.getAttribute?.("title") === "Start RT Computer Use"));
+    } finally { await dom.unmount(); }
+  }
+});
+
+test("Rem wave and Ctrl+Alt+U run live voice in a separate local thread and show only results until View thread", () =>
+  checkBackgroundVoice({ provider: "claude_code", model: "regular", computerProvider: "codex", computerModel: "visual" }, "visual"));
+
+test("RT Computer Use starts with Terra Fast and the saved effort", () =>
+  checkBackgroundVoice({ provider: "claude_code", computerProvider: "codex", computerModel: "gpt-6.1-terra@fast", computerEffort: "low" },
+    "gpt-6.1-terra@fast", "low", { expectedLabel: "gpt-6.1-terra · Fast" }));
+
+test("background voice resolves Automatic for an independent provider and keeps it in View thread", () =>
+  checkBackgroundVoice({ provider: "claude_code", model: "regular", effort: "low", computerProvider: "codex", computerModel: "" }, "automatic", "high"));
+
+test("background voice inherits the thread provider's Automatic model and configured effort", () =>
+  checkBackgroundVoice({ provider: "codex", model: "", computerModel: "unused" }, "automatic", "high"));
+
+test("RT Computer Use sends its saved effort on Automatic and keeps it in View thread", () =>
+  checkBackgroundVoice({ provider: "codex", effort: "high", computerProvider: "codex", computerEffort: "low" }, "automatic", "low"));
+
+test("RT Computer Use sends its own effort for an explicit model", () =>
+  checkBackgroundVoice({ provider: "claude_code", computerProvider: "codex", computerModel: "vision", computerEffort: "low" }, "vision", "low"));
+
+test("RT Computer Use waits for delayed discovery before starting with an explicit model and saved effort", () =>
+  checkBackgroundVoice({ provider: "claude_code", computerProvider: "codex", computerModel: "vision", computerEffort: "low" },
+    "vision", "low", { delayLookup: true }));
+
+test("RT Computer Use retries failed discovery before starting with an explicit model and saved effort", () =>
+  checkBackgroundVoice({ provider: "claude_code", computerProvider: "codex", computerModel: "vision", computerEffort: "low" },
+    "vision", "low", { retryLookup: true }));
+
+test("RT Computer Use ignores stale effort when the selected model has no levels", () =>
+  checkBackgroundVoice({ provider: "codex", effort: "high", computerProvider: "codex", computerModel: "visual", computerEffort: "low" }, "visual"));
+
+test("RT Computer Use inherits effort only with the task and thread provider", () =>
+  checkBackgroundVoice({ provider: "codex", effort: "low", computerEffort: "high" }, "automatic", "low"));
+
+test("background voice retries a failed provider lookup for Automatic and waits for an explicit start", () =>
+  checkBackgroundVoice({ provider: "claude_code", model: "regular", computerProvider: "codex", computerModel: "" },
+    "automatic", "high", { retryLookup: true }));
+
+// Live voice ends after the quiet timeout (15 minutes by default), never at 45 seconds.
+async function silenceTimeout(dom, { minutes = 15 } = {}) {
+  const realNow = Date.now;
+  try {
+    for (const quiet of [45_000, minutes * 60_000 - 10_000]) {
+      Date.now = () => realNow() + quiet;
+      await dom.flush(1000);
+      assert.doesNotMatch(dom.text(), /of silence/, `still listening after ${quiet} ms`);
+    }
+    Date.now = () => realNow() + minutes * 60_000 + 1000;
+    await dom.flush(1000);
+  } finally { Date.now = realNow; }
+  const resume = dom.byExactText("Continue");
+  const banner = dom.ancestor(resume, node => node.getAttribute?.("role") === "status");
+  assert.match(textOf(banner), new RegExp(`Live voice ended after ${minutes} minutes? of silence`));
+  assert.equal(banner.getAttribute("data-tone"), "neutral");
+  return resume;
+}
+
+test("live voice keeps listening through silence when the quiet timeout is Never, and ends after a chosen 1 minute", async () => {
+  await checkBackgroundVoice({ provider: "codex", model: "visual", computerQuiet: "never" }, "visual", undefined, {
+    async afterFirstReply({ dom, calls, speak }) {
+      const realNow = Date.now;
+      try {
+        Date.now = () => realNow() + 10 * 60 * 60_000;
+        await dom.flush(1000);
+      } finally { Date.now = realNow; }
+      assert.doesNotMatch(dom.text(), /of silence/);
+      assert.notEqual(calls.at(-1).action, "stop");
+      await speak("Stop");
+    },
+  });
+  await checkBackgroundVoice({ provider: "codex", model: "visual", computerQuiet: "1" }, "visual", undefined, {
+    async afterFirstReply({ dom, calls }) {
+      await silenceTimeout(dom, { minutes: 1 });
+      assert.equal(calls.at(-1).action, "stop");
+    },
+  });
+});
+
+test("Continue after the quiet timeout resumes background voice with the same thread and conversation", () =>
+  checkBackgroundVoice({ provider: "claude_code", computerProvider: "codex", computerModel: "visual" }, "visual", undefined, {
+    async afterFirstReply({ dom, calls, requests, box, speak }) {
+      const resume = await silenceTimeout(dom);
+      assert.equal(calls.at(-1).action, "stop");
+      await dom.click(resume);
+      await dom.flush();
+      assert.doesNotMatch(dom.text(), /minutes of silence/);
+      assert.equal(calls.at(-1).action, "listening");
+      assert.notEqual(calls.at(-1).id, calls[0].id);
+      assert.equal(calls.at(-1).threadId, requests[0].conversationId);
+      assert.equal(requests.length, 1, "Continue must wait for new speech");
+      await speak("Show its newest books");
+      assert.equal(requests[1].conversationId, requests[0].conversationId);
+      assert.equal(requests[1].workflow.chatThreadId, requests[0].conversationId);
+      assert.equal(requests[1].model, requests[0].model);
+      assert.deepEqual(requests[1].messages, [
+        { role: "user", body: "Live voice: continue with the instruction queue." },
+        { role: "assistant", body: "Library open." },
+        { role: "user", body: "Live voice: continue with the instruction queue." },
+      ]);
+      assert.equal(box.value, "Private draft");
+      await speak("Stop");
+    },
+  }));
+
+test("Continue on the banner of live voice that stopped resumes its unfinished work in the same thread", () =>
+  checkBackgroundVoice({ provider: "codex", model: "visual" }, "visual", undefined, {
+    async afterFirstReply({ dom, calls, requests, speak, failOn }) {
+      failOn("status", "RT Computer Use stopped responding.");
+      await speak("Open the map");
+      await dom.flush();
+      const resume = dom.byExactText("Continue");
+      const banner = dom.ancestor(resume, node => node.getAttribute?.("role") === "alert");
+      assert.match(textOf(banner), /RT Computer Use stopped responding/);
+      assert.doesNotMatch(textOf(banner), /Try again/);
+      assert.equal(calls.at(-1).action, "stop");
+      assert.equal(requests.length, 1, "the instruction was still waiting when live voice stopped");
+      await dom.click(resume);
+      await dom.flush();
+      const start = calls.filter(call => call.action === "start").at(-1);
+      assert.deepEqual(start.message, { resume: ["Open the map"], talkToRem: true });
+      assert.equal(start.threadId, requests[0].conversationId);
+      // Rem picks the work up in the same thread without new speech.
+      for (let tries = 0; tries < 20 && requests.length < 2; tries++) await dom.flush();
+      assert.equal(requests.length, 2);
+      assert.equal(requests[1].conversationId, requests[0].conversationId);
+      assert.equal(requests[1].messages.at(-1).body, "Live voice: continue with the instruction queue.");
+      await speak("Stop");
+    },
+  }));
+
+test("Continue cannot restart the microphone in a deleted thread or silently replace it", () =>
+  checkBackgroundVoice({ provider: "codex", model: "visual" }, "visual", undefined, {
+    async afterFirstReply({ dom, calls, requests }) {
+      await silenceTimeout(dom);
+      await dom.dispatchWindow("gofer:device-thread-deleted", { detail: { id: requests[0].conversationId } });
+      await dom.click(dom.byExactText("Continue"));
+      await dom.flush();
+      assert.match(dom.text(), /thread is unavailable for live voice/);
+      assert.equal(calls.at(-1).action, "stop");
+      assert.equal(requests.length, 1);
+    },
+  }));
+
+async function checkBackgroundVoice(selection, expectedModel, expectedEffort, { expectedLabel = expectedModel, retryLookup = false, delayLookup = false, afterFirstReply } = {}) {
+  const remStore = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const remComposer = await viteServer.ssrLoadModule("/src/lib/remComposer.js");
+  remStore.resetRemHomeStore();
+  remComposer.resetRemComposer();
+  const audio = fakeDictationAudio();
+  const calls = [], requests = [];
+  let listener, transcript, stopped = 0, microphones = 0, retries = 0;
+  let voiceQueue = fakeVoiceQueue();
+  // The desktop's next reply to this action fails, as a lost Electron call would.
+  let failing = null;
+  const desktop = {
+    features: { get: async () => ({ "computer-use": true }) },
+    computerVoice: {
+      async update(action, id, threadId, interruption, message) {
+        calls.push({ action, id, threadId, message });
+        if (failing?.action === action) {
+          const { message: reason } = failing;
+          failing = null;
+          throw new Error(reason);
+        }
+        // Each live voice session starts with an empty queue.
+        if (action === "start") voiceQueue = fakeVoiceQueue();
+        return voiceQueue(action, id, message);
+      },
+      onState(fn) { listener = fn; return () => { listener = null; }; },
+    },
+  };
+  let discovery = delayLookup ? createDeferred() : null;
+  const catalog = jsonResponse("/api/provider/capabilities", { providers: [
+    { id: "codex", displayName: "Codex", available: true, discoveryStatus: "ready",
+      defaultModel: "automatic", defaultEffortOverride: "high",
+      models: [{ id: "visual" }, { id: "gpt-6.1-terra@fast", baseModel: "gpt-6.1-terra", speed: "fast", efforts: [{ id: "low" }] }, { id: "vision", defaultEffort: "medium", efforts: [{ id: "low" }, { id: "medium" }] },
+        { id: "automatic", defaultEffort: "high", efforts: [{ id: "low" }, { id: "high" }] }] },
+    { id: "claude_code", displayName: "Claude Code", available: true, discoveryStatus: "ready", models: [{ id: "regular" }] },
+  ] });
+  const rem = fakeRemHandsOver({ session: () => calls.filter(call => call.action === "start").at(-1)?.id, queue: () => voiceQueue, notify: () => listener });
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/workflows", workflowsPayload([])),
+    rem,
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+    url => {
+      if (!retryLookup && !discovery) return null;
+      if (url === "/api/provider/capabilities?snapshot=1") return { ok: true, json: async () => ({ providers: [
+        { id: "codex", available: true, discoveryStatus: "pending", models: [] },
+        { id: "claude_code", available: true, discoveryStatus: "ready", defaultModel: "regular" },
+      ] }) };
+      if (url === "/api/provider/capabilities?provider=codex") return discovery?.promise ?? { ok: false };
+      if (url === "/api/provider/capabilities?provider=codex&refresh=1") {
+        retries++;
+        if (retries === 1) return selection.computerEffort
+          ? { ok: true, json: async () => ({ providers: [{ id: "codex", available: true, discoveryStatus: "timeout", models: [] }] }) }
+          : { ok: false };
+      }
+      return null;
+    },
+    catalog,
+    jsonResponse("/api/chat/transcribe/start", { sessionId: "mic" }, { method: "POST" }),
+    (url, options) => {
+      if (url === "/api/chat/transcribe/chunk") return { ok: true, json: async () => transcript };
+      if (url !== "/api/chat/stream") return null;
+      requests.push(JSON.parse(options.body));
+      const result = requests.length === 1 ? { type: "final", message: { body: "Library open." } }
+        : { type: "error", error: "The browser is unavailable." };
+      return streamResponse([JSON.stringify({ type: "thought", text: "Private thought" }) + "\n" + JSON.stringify(result) + "\n"])(url);
+    },
+  ]);
+  const storage = { [settingsModule.SETTINGS_STORAGE_KEY]: JSON.stringify({
+    plugins: { enabled: EXPERIMENTAL_PLUGINS_ON }, layout: { assistantPaneContent: "rem" },
+    assistant: { ...selection,
+      resources: { computer: true, shell: false, browser: true } },
+  }) };
+  const dom = await mountReact(React.createElement(appModule.default), fetchMock, { desktop, storage });
+  navigator.mediaDevices = { getUserMedia: async () => {
+    microphones++;
+    return { getTracks: () => [{ stop() { stopped++; } }] };
+  } };
+  window.AudioContext = audio.AudioContext;
+  const pane = () => allElements(dom.container).find(node => node.getAttribute?.("data-rem-pane") === "true");
+  const threads = allElements(dom.container).find(node => node.getAttribute?.("data-chat-pane") === "true");
+  const hidden = () => dom.ancestor(threads, node => node.getAttribute?.("aria-hidden") != null).getAttribute("aria-hidden");
+  // A phrase goes to Rem, who hands it to the queue; the next turn starts from there.
+  async function speak(phrase) {
+    const before = requests.length;
+    transcript = { text: "", phrase };
+    await audio.speak();
+    await dom.flush();
+    for (let tries = 0; tries < 40 && requests.length === before && !/^stop$/i.test(phrase); tries++) await dom.flush();
+  }
+  try {
+    for (let tries = 0; tries < 100; tries++) {
+      if (pane() && allElements(pane()).some(node => node.tagName === "TEXTAREA")) break;
+      await dom.wait(10);
+      await dom.flush();
+    }
+    const buttons = allElements(pane()).filter(node => node.tagName === "BUTTON");
+    const wave = buttons[buttons.findIndex(node => node.getAttribute("aria-label") === "Attach files") + 1];
+    assert.equal(wave.getAttribute("aria-label"), "Start RT Computer Use");
+    assert.equal(wave.getAttribute("title"), "Start RT Computer Use");
+    assert.doesNotMatch(dom.text(), /Start live voice/);
+    const box = allElements(pane()).find(node => node.tagName === "TEXTAREA");
+    await dom.change(box, "Private draft");
+    await dom.click(wave);
+    await dom.flush();
+    if (discovery) {
+      assert.deepEqual(calls, []);
+      assert.equal(microphones, 0);
+      assert.match(dom.text(), /still checking.*effort/i);
+      discovery.resolve(catalog("/api/provider/capabilities"));
+      await dom.flush();
+      assert.equal(microphones, 0, "discovery must not start recording automatically");
+      await dom.click(dom.byExactText("Try again"));
+      await dom.flush();
+      // A fresh snapshot can arrive after validation but before the first spoken request.
+      discovery = createDeferred();
+      await dom.dispatchWindow("raticode:providers-changed", { detail: { refresh: false } });
+      await dom.flush();
+    }
+    if (retryLookup) {
+      for (const expected of [1, 2]) {
+        assert.match(dom.text(), selection.computerEffort ? /couldn’t verify.*effort.*Settings.*Providers/i : /default model is unavailable.*Settings.*Providers/);
+        assert.equal(retries, expected);
+        assert.deepEqual(calls, []);
+        assert.equal(microphones, 0);
+        await dom.click(dom.byExactText("Try again"));
+        await dom.flush();
+      }
+      assert.equal(retries, 2);
+      assert.doesNotMatch(dom.text(), /default model is unavailable/);
+    }
+    assert.deepEqual(calls.map(call => call.action), ["start", "listening"]);
+    const shortcuts = await viteServer.ssrLoadModule("/src/lib/voiceShortcut.js");
+    assert.equal((await shortcuts.requestAnywhereDictation()).ok, false);
+    await speak("Open Library");
+    assert.equal(hidden(), "true");
+    assert.equal(box.value, "Private draft");
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].provider, "codex");
+    assert.equal(requests[0].model, expectedModel);
+    assert.equal(requests[0].effort, expectedEffort);
+    assert.equal(chatThreadsModule.loadChatThread(requests[0].conversationId).effort, expectedEffort || "");
+    if (discovery) {
+      discovery.resolve(catalog("/api/provider/capabilities"));
+      await dom.flush();
+    }
+    assert.equal(requests[0].machine, undefined);
+    assert.equal(requests[0].workflow.remResources.computer, true);
+    assert.equal(requests[0].workflow.remResources.shell, false);
+    assert.equal(requests[0].workflow.remComputerVoice, true);
+    // The words went to Rem, who handed them to the queue: the worker takes the instruction
+    // from there, and its message names no words.
+    assert.deepEqual(rem.said.map(({ body, voice, voice_session }) => [body, voice, voice_session]), [["Open Library", true, calls[0].id]]);
+    assert.deepEqual(requests[0].messages.map(m => m.body), ["Live voice: continue with the instruction queue."]);
+    assert.equal(requests[0].conversationId, calls[0].threadId);
+    assert.ok(calls.some(call => call.action === "reply" && call.message === "Library open."));
+    if (afterFirstReply) {
+      await afterFirstReply({ dom, calls, requests, box, speak, failOn: (action, message) => { failing = { action, message }; } });
+      assert.equal(stopped, microphones);
+      return;
+    }
+    await speak("Open Firefox");
+    assert.equal(requests[1].conversationId, requests[0].conversationId);
+    assert.equal(calls.find(call => call.action === "failure")?.message, "The browser is unavailable.");
+    assert.doesNotMatch(JSON.stringify(calls), /Private/);
+    assert.equal(hidden(), "true");
+    await React.act(() => listener({ id: calls[0].id, active: true, openThread: true }));
+    await dom.flush();
+    assert.equal(hidden(), "false");
+    assert.match(textOf(threads), /Library open/);
+    const picker = key => textOf(allElements(threads).find(node => node.getAttribute?.("data-picker-trigger") === key));
+    assert.equal(picker("provider"), "Codex");
+    assert.equal(picker("model"), expectedLabel);
+    const stored = chatThreadsModule.loadChatThread(requests[0].conversationId);
+    assert.equal(stored.model, expectedModel);
+    assert.equal(stored.effort, expectedEffort || "");
+    await speak("Keep going");
+    assert.equal(requests[2].model, expectedModel);
+    assert.equal(requests[2].effort, expectedEffort);
+    await speak("Stop");
+    assert.equal(stopped, 1);
+    await dom.dispatchWindow("keydown", { code: "KeyU", key: "u", ctrlKey: true, altKey: true });
+    await dom.flush();
+    const starts = calls.filter(call => call.action === "start");
+    assert.equal(starts.length, 2);
+    assert.notEqual(starts[0].threadId, starts[1].threadId);
+    await speak("Stop");
+    assert.equal(stopped, 2);
+  } finally {
+    delete window.AudioContext;
+    await dom.unmount();
+    remStore.resetRemHomeStore();
+    remComposer.resetRemComposer();
+  }
+}
+
+test("the wake word starts RT Computer Use from audio cached before it was heard, on a microphone that is already open", async () => {
+  const remStore = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const remComposer = await viteServer.ssrLoadModule("/src/lib/remComposer.js");
+  remStore.resetRemHomeStore();
+  remComposer.resetRemComposer();
+  const audio = fakeDictationAudio();
+  const calls = [], requests = [], starts = [], liveChunks = [], checkChunks = [];
+  let microphones = 0, stopped = 0, prepared = 0, session = 0, heardLive = false;
+  let voiceQueue = fakeVoiceQueue();
+  const desktop = {
+    features: { get: async () => ({ "computer-use": true }) },
+    computerVoice: {
+      async update(action, id, threadId, interruption, message) {
+        calls.push({ action, id, threadId, message });
+        if (action === "start") voiceQueue = fakeVoiceQueue();
+        return voiceQueue(action, id, message);
+      },
+      onState(fn) { listener = fn; return () => { listener = null; }; },
+    },
+  };
+  let listener;
+  const rem = fakeRemHandsOver({ session: () => calls.filter(call => call.action === "start").at(-1)?.id, queue: () => voiceQueue, notify: () => listener });
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/workflows", workflowsPayload([])),
+    rem,
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+    jsonResponse("/api/provider/capabilities", { providers: [
+      { id: "codex", displayName: "Codex", available: true, discoveryStatus: "ready", models: [{ id: "visual" }] },
+    ] }),
+    (url, options) => {
+      if (url === "/api/chat/transcribe/prepare") {
+        prepared++;
+        return { ok: true, json: async () => ({ ready: true, engine: "offline", loadMs: 0 }) };
+      }
+      if (url === "/api/chat/transcribe/start") {
+        starts.push(++session);
+        return { ok: true, status: 201, json: async () => ({ sessionId: `s${session}` }) };
+      }
+      if (url === "/api/chat/transcribe/cancel") return { ok: true, json: async () => ({ cancelled: true }) };
+      if (url === "/api/chat/transcribe/chunk") {
+        const body = JSON.parse(options.body);
+        const bytes = Buffer.from(body.data, "base64").length;
+        if (!body.liveVoice) {
+          checkChunks.push({ session: body.sessionId, bytes });
+          return { ok: true, json: async () => ({ text: "Computer, play some" }) };
+        }
+        liveChunks.push({ session: body.sessionId, bytes });
+        // The live session hears the whole cached phrase, wake word first.
+        const first = !heardLive;
+        heardLive = true;
+        return { ok: true, json: async () => (first ? { text: "", phrase: "Computer, play some music" } : { text: "", phrase: "" }) };
+      }
+      if (url !== "/api/chat/stream") return null;
+      requests.push(JSON.parse(options.body));
+      return streamResponse([JSON.stringify({ type: "final", message: { body: "Playing." } }) + "\n"])(url);
+    },
+  ]);
+  const storage = { [settingsModule.SETTINGS_STORAGE_KEY]: JSON.stringify({
+    plugins: { enabled: EXPERIMENTAL_PLUGINS_ON }, layout: { assistantPaneContent: "rem" },
+    assistant: { provider: "codex", model: "visual", computerWakeWord: "Computer",
+      resources: { computer: true, shell: false, browser: true } },
+  }) };
+  const dom = await mountReact(React.createElement(appModule.default), fetchMock, { desktop, storage });
+  navigator.mediaDevices = { getUserMedia: async () => {
+    microphones++;
+    return { getTracks: () => [{ stop() { stopped++; } }], getAudioTracks: () => [{ label: "Desk mic", addEventListener() {}, removeEventListener() {} }] };
+  } };
+  window.AudioContext = audio.AudioContext;
+  const until = async (check) => {
+    for (let tries = 0; tries < 200 && !check(); tries++) { await dom.wait(5); await dom.flush(); }
+    return check();
+  };
+  try {
+    assert.ok(await until(() => prepared >= 1), "the speech model is kept loaded while RT Computer Use is on");
+    // The wake word is off by default: no microphone until it's turned on.
+    await dom.flush(50);
+    assert.equal(microphones, 0);
+    assert.doesNotMatch(dom.text(), /Listening for/);
+    await openAppSettings(dom);
+    await dom.click(allElements(dom.container).find(el => el.tagName === "BUTTON" && textOf(el) === "Developer"));
+    const wakeSwitch = () => allElements(dom.container).find(node => node.getAttribute?.("aria-label") === "RT Computer Use wake word");
+    assert.ok(await until(() => wakeSwitch()), "the wake word switch sits with the RT Computer Use settings");
+    assert.equal(wakeSwitch().getAttribute("aria-checked"), "false");
+    await dom.click(wakeSwitch());
+    await dom.click(dom.byLabel("Open settings"));
+    assert.ok(await until(() => audio.processors.length === 1 && /Listening for “Computer”/.test(dom.text())),
+      `the toolbar says the microphone is listening for the wake word (mics ${microphones}, processors ${audio.processors.length}, prepared ${prepared}): ${dom.text().slice(0, 300)}`);
+    assert.equal(microphones, 1, "the wake word keeps one microphone open");
+    // A quiet room: no sound goes anywhere.
+    await audio.silence(4);
+    await dom.flush();
+    assert.deepEqual(starts, [], "silence never reaches the recognizer");
+    // "Computer, play some music", in one breath.
+    await audio.speak();
+    assert.ok(await until(() => calls.some(call => call.action === "listening")), "live voice started from the wake word");
+    assert.equal(microphones, 1, "live voice reuses the open microphone instead of starting another");
+    assert.deepEqual(checkChunks.map(chunk => chunk.session), ["s1"]);
+    assert.ok(fetchMock.calls.some(call => call.url === "/api/chat/transcribe/cancel" && JSON.parse(call.options.body).sessionId === "s1"),
+      "the wake check's session ends once the wake word is heard");
+    // The live session's first audio is the cache: the speech from before the wake word
+    // was recognized (one 0.34 s buffer, 10,922 bytes at 16 kHz) plus a little lead.
+    assert.ok(await until(() => liveChunks.length > 0));
+    assert.equal(liveChunks[0].session, "s2");
+    assert.ok(liveChunks[0].bytes > 10_922, `the cached phrase was transcribed (${liveChunks[0].bytes} bytes)`);
+    assert.ok(await until(() => requests.length === 1));
+    // The wake word itself isn't part of what Rem gets and hands to the queue.
+    assert.deepEqual(rem.said.map(message => message.body), ["play some music"]);
+    assert.deepEqual(requests[0].messages.map(message => message.body), ["Live voice: continue with the instruction queue."]);
+    assert.equal(requests[0].workflow.remComputerVoice, true);
+  } finally {
+    delete window.AudioContext;
+    await dom.unmount();
+    remStore.resetRemHomeStore();
+    remComposer.resetRemComposer();
+  }
+  assert.equal(stopped, 1, "closing the window stops the microphone");
+});
+
+// A desk microphone shared through a KVM switch: switching the KVM to the other computer
+// ends its track and takes it off the device list; switching back lists it again with the
+// same device ID. Nothing fires devicechange here, as on systems that don't send it.
+function kvmMicrophone(audio) {
+  const mic = { present: true, opened: [], stopped: 0, ended: null };
+  mic.mediaDevices = {
+    async enumerateDevices() {
+      return mic.present ? [{ deviceId: "kvm-mic", kind: "audioinput", label: "Desk mic" }] : [];
+    },
+    async getUserMedia(constraints) {
+      mic.opened.push(constraints.audio.deviceId);
+      if (!mic.present) throw Object.assign(new Error("Requested device not found"), { name: "OverconstrainedError" });
+      const track = {
+        label: "Desk mic", stop() { mic.stopped++; },
+        addEventListener(type, handler) { if (type === "ended") mic.ended = handler; }, removeEventListener() {},
+      };
+      return { getTracks: () => [track], getAudioTracks: () => [track] };
+    },
+  };
+  mic.install = () => {
+    navigator.mediaDevices = mic.mediaDevices;
+    window.AudioContext = audio.AudioContext;
+  };
+  return mic;
+}
+
+test("the wake word's chosen microphone, switched away through a KVM and back, is found again on its own and stays chosen", async () => {
+  const audio = fakeDictationAudio();
+  const mic = kvmMicrophone(audio);
+  const states = [];
+  const wake = { wakeWord: "Computer", onWakeState: state => states.push(state) };
+  const until = async (dom, check, ms = 5000) => {
+    for (const end = Date.now() + ms; !check() && Date.now() < end;) { await dom.wait(20); await dom.flush(); }
+    return check();
+  };
+  const mount = () => mountReact(React.createElement(composerHarness("", { audioInputDeviceId: "kvm-mic", backgroundVoice: wake })),
+    createFetchMock([]), { setup: mic.install });
+  let dom = await mount();
+  try {
+    assert.ok(await until(dom, () => states.at(-1)?.listening), `the wake word listens: ${JSON.stringify(states)}`);
+    assert.deepEqual(mic.opened, [{ exact: "kvm-mic" }]);
+
+    // The KVM switches to the other computer.
+    mic.present = false;
+    await React.act(async () => { mic.ended(); });
+    const paused = states.at(-1)?.error || "";
+    assert.ok(paused, "the toolbar says the wake word is paused");
+    assert.equal(mic.stopped, 1, "the ended microphone is let go");
+    await dom.wait(2500);
+    await dom.flush();
+    assert.equal(mic.opened.length, 1, "while it is away, nothing tries to open it");
+    assert.equal(states.at(-1)?.listening, undefined);
+
+    // And back. No devicechange: the periodic check finds it.
+    mic.present = true;
+    assert.ok(await until(dom, () => states.at(-1)?.listening), `listening resumes on its own: ${JSON.stringify(states.slice(-3))}`);
+    assert.deepEqual(mic.opened, [{ exact: "kvm-mic" }, { exact: "kvm-mic" }], "the same chosen microphone is opened again");
+    assert.match(paused, /disconnected\. Listening resumes when it reconnects\./, "while paused it said it would come back");
+    await dom.unmount();
+    dom = null;
+    assert.equal(mic.stopped, 2, "closing stops the reopened microphone");
+
+    // Away when the app starts: the wake word waits for it rather than giving up.
+    mic.present = false;
+    mic.opened = [];
+    states.length = 0;
+    dom = await mount();
+    assert.ok(await until(dom, () => states.at(-1)?.error), "the toolbar says the wake word is paused");
+    assert.match(states.at(-1).error, /Listening resumes when it reconnects/);
+    mic.present = true;
+    assert.ok(await until(dom, () => states.at(-1)?.listening), `it starts once the microphone is there: ${JSON.stringify(states)}`);
+    assert.ok(mic.opened.length >= 2 && mic.opened.every(id => id.exact === "kvm-mic"), JSON.stringify(mic.opened));
+  } finally {
+    delete window.AudioContext;
+    await dom?.unmount();
+  }
+});
+
+// Muted live voice on the wake word's microphone, which then goes to the other computer
+// through a KVM switch. Before, live voice ended there and RT Computer Use stopped with it.
+test("muted live voice outlasts the wake word's microphone going away through a KVM, and hears “unmute” once it is back", async () => {
+  const remStore = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const remComposer = await viteServer.ssrLoadModule("/src/lib/remComposer.js");
+  remStore.resetRemHomeStore();
+  remComposer.resetRemComposer();
+  const audio = fakeDictationAudio();
+  const mic = kvmMicrophone(audio);
+  const calls = [];
+  let session = 0, listener;
+  let checkText = "Computer, play some music";
+  const livePhrases = ["Computer, play some music"];
+  const heardBy = new Map();
+  let voiceQueue = fakeVoiceQueue();
+  const desktop = {
+    features: { get: async () => ({ "computer-use": true }) },
+    computerVoice: {
+      async update(action, id, threadId, interruption, message) {
+        calls.push({ action, id, threadId, message });
+        if (action === "start") voiceQueue = fakeVoiceQueue();
+        return voiceQueue(action, id, message);
+      },
+      onState(fn) { listener = fn; return () => { listener = null; }; },
+    },
+  };
+  const rem = fakeRemHandsOver({ session: () => calls.filter(call => call.action === "start").at(-1)?.id, queue: () => voiceQueue, notify: () => listener });
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/workflows", workflowsPayload([])),
+    rem,
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+    jsonResponse("/api/provider/capabilities", { providers: [
+      { id: "codex", displayName: "Codex", available: true, discoveryStatus: "ready", models: [{ id: "visual" }] },
+    ] }),
+    (url, options) => {
+      if (url === "/api/chat/transcribe/prepare") return { ok: true, json: async () => ({ ready: true, engine: "offline", loadMs: 0 }) };
+      if (url === "/api/chat/transcribe/start") return { ok: true, status: 201, json: async () => ({ sessionId: `s${++session}` }) };
+      if (url === "/api/chat/transcribe/cancel") return { ok: true, json: async () => ({ cancelled: true }) };
+      if (url === "/api/chat/transcribe/chunk") {
+        const body = JSON.parse(options.body);
+        if (!body.liveVoice) return { ok: true, json: async () => ({ text: checkText }) };
+        if (!heardBy.has(body.sessionId)) heardBy.set(body.sessionId, livePhrases.shift() || "");
+        const phrase = heardBy.get(body.sessionId);
+        heardBy.set(body.sessionId, "");
+        return { ok: true, json: async () => ({ text: "", phrase }) };
+      }
+      if (url !== "/api/chat/stream") return null;
+      return streamResponse([JSON.stringify({ type: "final", message: { body: "Done." } }) + "\n"])(url);
+    },
+  ]);
+  const storage = { [settingsModule.SETTINGS_STORAGE_KEY]: JSON.stringify({
+    plugins: { enabled: EXPERIMENTAL_PLUGINS_ON }, layout: { assistantPaneContent: "rem" }, devices: { audioInputId: "kvm-mic" },
+    assistant: { provider: "codex", model: "visual", computerWakeWordOn: true, computerWakeWord: "Computer",
+      resources: { computer: true, shell: false, browser: true } },
+  }) };
+  const dom = await mountReact(React.createElement(appModule.default), fetchMock, { desktop, storage, setup: mic.install });
+  const until = async (check, ms = 6000) => {
+    for (const end = Date.now() + ms; !check() && Date.now() < end;) { await dom.wait(20); await dom.flush(); }
+    return check();
+  };
+  const actions = () => calls.map(call => call.action);
+  const quietMoment = async () => {
+    await audio.silence(1);
+    await dom.wait(1300);
+    await audio.silence(1);
+    await dom.flush();
+  };
+  try {
+    assert.ok(await until(() => audio.processors.length === 1 && /Listening for “Computer”/.test(dom.text())), dom.text().slice(0, 300));
+    await audio.speak();
+    assert.ok(await until(() => rem.said.length === 1), "the wake word started live voice");
+    await dom.dispatchWindow("keydown", { code: "KeyM", key: "m" });
+    await dom.flush();
+    assert.deepEqual(calls.filter(call => call.action === "mute").map(call => call.message.muted), [true]);
+
+    // The KVM switches to the other computer.
+    mic.present = false;
+    await React.act(async () => { mic.ended(); });
+    await dom.wait(2500); await dom.flush();
+    assert.equal(actions().includes("stop"), false, "live voice and Rem go on");
+
+    // Back: the wake word's microphone opens again and hears “unmute” for muted live voice.
+    mic.present = true;
+    assert.ok(await until(() => audio.processors.length === 2), "the wake word's microphone is open again");
+    await quietMoment();
+    checkText = "Unmute and open";
+    livePhrases.push("Unmute and open Mail");
+    await audio.speak();
+    assert.ok(await until(() => rem.said.length === 2), `the request reached Rem: ${JSON.stringify(rem.said.map(m => m.body))}`);
+    assert.equal(rem.said[1].body, "open Mail");
+    assert.equal(actions().includes("stop"), false);
+    assert.ok(mic.opened.every(id => id.exact === "kvm-mic"), JSON.stringify(mic.opened));
+  } finally {
+    delete window.AudioContext;
+    await dom.unmount();
+  }
+});
+
+test("muted live voice stops listening except for the wake word, and one breath can unmute, ask and mute again", async () => {
+  const remStore = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const remComposer = await viteServer.ssrLoadModule("/src/lib/remComposer.js");
+  remStore.resetRemHomeStore();
+  remComposer.resetRemComposer();
+  const audio = fakeDictationAudio();
+  const calls = [], starts = [], cancelled = [], liveChunks = [], checks = [], startBodies = [];
+  let session = 0, listener;
+  // What the wake word's check hears, and the one phrase each live recognizer session hears.
+  let checkText = "Computer, play some music";
+  const livePhrases = ["Computer, play some music"];
+  const heardBy = new Map();
+  let voiceQueue = fakeVoiceQueue();
+  const desktop = {
+    features: { get: async () => ({ "computer-use": true }) },
+    computerVoice: {
+      async update(action, id, threadId, interruption, message) {
+        calls.push({ action, id, threadId, message });
+        if (action === "start") voiceQueue = fakeVoiceQueue();
+        return voiceQueue(action, id, message);
+      },
+      onState(fn) { listener = fn; return () => { listener = null; }; },
+    },
+  };
+  const rem = fakeRemHandsOver({ session: () => calls.filter(call => call.action === "start").at(-1)?.id, queue: () => voiceQueue, notify: () => listener });
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/workflows", workflowsPayload([])),
+    rem,
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+    jsonResponse("/api/provider/capabilities", { providers: [
+      { id: "codex", displayName: "Codex", available: true, discoveryStatus: "ready", models: [{ id: "visual" }] },
+    ] }),
+    (url, options) => {
+      if (url === "/api/chat/transcribe/prepare") return { ok: true, json: async () => ({ ready: true, engine: "offline", loadMs: 0 }) };
+      if (url === "/api/chat/transcribe/start") {
+        starts.push(`s${++session}`);
+        startBodies.push(JSON.parse(options.body));
+        return { ok: true, status: 201, json: async () => ({ sessionId: `s${session}` }) };
+      }
+      if (url === "/api/chat/transcribe/cancel") {
+        cancelled.push(JSON.parse(options.body).sessionId);
+        return { ok: true, json: async () => ({ cancelled: true }) };
+      }
+      if (url === "/api/chat/transcribe/chunk") {
+        const body = JSON.parse(options.body);
+        if (!body.liveVoice) {
+          checks.push(body.sessionId);
+          return { ok: true, json: async () => ({ text: checkText }) };
+        }
+        liveChunks.push(body.sessionId);
+        // Each live session hears its phrase once, as one endpoint.
+        if (!heardBy.has(body.sessionId)) heardBy.set(body.sessionId, livePhrases.shift() || "");
+        const phrase = heardBy.get(body.sessionId);
+        heardBy.set(body.sessionId, "");
+        return { ok: true, json: async () => ({ text: "", phrase }) };
+      }
+      if (url !== "/api/chat/stream") return null;
+      return streamResponse([JSON.stringify({ type: "final", message: { body: "Done." } }) + "\n"])(url);
+    },
+  ]);
+  const storage = { [settingsModule.SETTINGS_STORAGE_KEY]: JSON.stringify({
+    plugins: { enabled: EXPERIMENTAL_PLUGINS_ON }, layout: { assistantPaneContent: "rem" },
+    assistant: { provider: "codex", model: "visual", computerWakeWordOn: true, computerWakeWord: "Computer",
+      resources: { computer: true, shell: false, browser: true } },
+  }) };
+  // The wake word opens its microphone as the app starts.
+  const microphone = { getUserMedia: async () => ({
+    getTracks: () => [{ stop() {} }], getAudioTracks: () => [{ label: "Desk mic", addEventListener() {}, removeEventListener() {} }],
+  }) };
+  const dom = await mountReact(React.createElement(appModule.default), fetchMock, { desktop, storage, setup() {
+    navigator.mediaDevices = microphone;
+    window.AudioContext = audio.AudioContext;
+  } });
+  const until = async (check) => {
+    for (let tries = 0; tries < 300 && !check(); tries++) { await dom.wait(5); await dom.flush(); }
+    return check();
+  };
+  const mutes = () => calls.filter(call => call.action === "mute").map(call => call.message);
+  // The wake word's listener waits for a quiet moment before it checks speech again.
+  const quietMoment = async () => {
+    await audio.silence(1);
+    await dom.wait(1300);
+    await audio.silence(1);
+    await dom.flush();
+  };
+  try {
+    assert.ok(await until(() => audio.processors.length === 1 && /Listening for “Computer”/.test(dom.text())), `the wake word listens (${audio.processors.length}): ${dom.text().slice(0, 300)}`);
+    await audio.speak();
+    assert.ok(await until(() => rem.said.length === 1), "the wake word started live voice");
+    const live = calls.find(call => call.action === "start").id;
+    const liveSession = starts.at(-1);
+    // The recognizer is told to listen for the wake word: in the check, and in live voice,
+    // which hears the wake phrase again.
+    assert.deepEqual(startBodies.slice(0, 2), [{ purpose: "wake", listenFor: ["Computer"] }, { listenFor: ["Computer"] }]);
+
+    // M in Raticode's window mutes: the live recognizer session ends, and the bar hears so.
+    await dom.dispatchWindow("keydown", { code: "KeyM", key: "m" });
+    await dom.flush();
+    assert.deepEqual(mutes(), [{ muted: true, spoken: true }], "muted, and the wake word can still hear “unmute”");
+    assert.ok(cancelled.includes(liveSession), "the live recognizer session ended");
+    // M typed in a text field is just a letter.
+    const box = document.createElement("textarea");
+    await dom.dispatchWindow("keydown", { code: "KeyM", key: "m", target: box });
+    await dom.flush();
+    assert.equal(mutes().length, 1);
+
+    // Muted, speech without the wake word or "unmute" goes nowhere: the wake check drops it.
+    await quietMoment();
+    checkText = "Read my messages aloud";
+    const sentBefore = liveChunks.length;
+    await audio.speak();
+    await dom.flush(50);
+    await audio.speak();
+    await dom.flush(50);
+    assert.equal(liveChunks.length, sentBefore, "nothing reached live voice's recognizer");
+    assert.equal(rem.said.length, 1);
+
+    // One breath: unmute, a request, mute again. The wake check hears "unmute" at the start
+    // and live voice picks up from the start of that phrase.
+    await quietMoment();
+    checkText = "Unmute and open";
+    livePhrases.push("Unmute and open Mail, then mute");
+    await audio.speak();
+    assert.ok(await until(() => rem.said.length === 2), `the request reached Rem: ${JSON.stringify(rem.said.map(m => m.body))}`);
+    assert.equal(rem.said[1].body, "open Mail");
+    // Muted, the checks listen for "unmute" as well.
+    assert.deepEqual(startBodies.filter(body => body.purpose === "wake").at(-1), { purpose: "wake", listenFor: ["Computer", "unmute", "un mute"] });
+    assert.ok(await until(() => mutes().length === 3));
+    assert.deepEqual(mutes().slice(1), [{ muted: false, spoken: true }, { muted: true, spoken: true }]);
+
+    // The bar's microphone button unmutes: live voice listens again on the open microphone.
+    const before = starts.length;
+    await React.act(() => listener({ id: live, active: true, muteRequest: false }));
+    assert.ok(await until(() => starts.length === before + 1), "a new live recognizer session started");
+    assert.deepEqual(mutes().at(-1), { muted: false, spoken: true });
+    assert.equal(audio.processors.length, 1, "the wake word's microphone was reused, never a second one");
+  } finally {
+    delete window.AudioContext;
+    await dom.unmount();
+    remStore.resetRemHomeStore();
+    remComposer.resetRemComposer();
+  }
+});
+
+test("background voice directs an unsupported inherited provider to the voice setting without starting", async () => {
+  const providers = [
+    { id: "antigravity", displayName: "Antigravity", available: true, defaultPermissionMode: "default", models: [] },
+    { id: "codex", displayName: "Codex", available: true, models: [] },
+  ];
+  const assistant = { provider: "antigravity", resources: { computer: true } };
+  const desktop = { features: { get: async () => ({ "computer-use": true }) },
+    computerVoice: { update: assert.fail, onState: assert.fail } };
+  const storage = { [settingsModule.SETTINGS_STORAGE_KEY]: JSON.stringify({ assistant }) };
+  const dom = await mountReact(React.createElement(appModule.default), createFetchMock([
+    jsonResponse("/api/workflows", workflowsPayload([])),
+    jsonResponse("/api/provider/capabilities", { providers }),
+  ]), { desktop, storage });
+  try {
+    await dom.flush();
+    await dom.dispatchWindow("keydown", { code: "KeyU", key: "u", ctrlKey: true, altKey: true });
+    await dom.flush(160);
+    const choices = dom.byLabel("RT Computer Use provider").options.map(option => option.value);
+    assert.deepEqual(choices, ["", "codex"]);
+    assert.match(dom.text(), /Antigravity.*background voice/);
+    await dom.change(dom.byLabel("RT Computer Use provider"), "codex");
+    await dom.flush();
+    assert.doesNotMatch(dom.text(), /Antigravity needs a permission choice/);
+    assert.equal(reactProps(dom.byLabel("Default provider")).value, "antigravity");
+    assert.equal(reactProps(dom.byLabel("RT Computer Use provider")).value, "codex");
+  } finally { await dom.unmount(); }
+});
+
+test("live voice checks desktop support before requesting the mic and cleans up denied and late starts", async () => {
+  for (const failure of ["unsupported", "denied", "late"]) {
+    const actions = [];
+    let micRequests = 0, stopped = 0, listener;
+    const mic = createDeferred();
+    const desktop = {
+      computerVoice: {
+        async update(action, id) {
+          actions.push(action);
+          if (action === "start" && failure === "unsupported") throw new Error("RT Computer Use needs X11.");
+          return { id, active: action !== "stop" };
+        },
+        onState(callback) { listener = callback; return () => { listener = null; }; },
+      },
+    };
+    const computerVoice = {
+      start: () => ({ threadId: "thread", id: "test" }), stop() {}, send: () => assert.fail("no message"),
+    };
+    const dom = await mountReact(React.createElement(composerHarness("Keep this", { computerVoice })), createFetchMock([]), { desktop });
+    window.AudioContext = fakeDictationAudio().AudioContext;
+    navigator.mediaDevices = { getUserMedia: async () => {
+      micRequests++;
+      if (failure === "denied") throw new DOMException("denied", "NotAllowedError");
+      return mic.promise;
+    } };
+    try {
+      await dom.click(dom.byLabel("Start RT Computer Use")); await dom.flush();
+      if (failure === "unsupported") {
+        assert.equal(micRequests, 0);
+        assert.match(dom.text(), /needs X11/);
+      } else if (failure === "denied") {
+        assert.match(dom.text(), /Microphone access was denied/);
+      } else {
+        await React.act(() => listener({ id: "test", active: false, reason: "escape" }));
+        mic.resolve({ getTracks: () => [{ stop() { stopped++; } }] });
+        await dom.flush();
+        assert.equal(stopped, 1);
+      }
+      assert.deepEqual(actions, ["start", "stop"]);
+      assert.equal(listener, null);
+      assert.equal(dom.first("textarea").value, "Keep this");
+    } finally {
+      delete window.AudioContext;
+      await dom.unmount();
+    }
+  }
+});
+
+test("live voice keeps words said while the speech recognizer is still starting", async () => {
+  const transcription = createDeferred();
+  const chunks = [];
+  const desktop = {
+    computerVoice: {
+      async update(action, id) { return { id, active: action !== "stop" }; },
+      onState() { return () => {}; },
+    },
+  };
+  const computerVoice = { start: () => ({ threadId: "thread", id: "early" }), stop() {}, send: () => assert.fail("no message") };
+  const fetchMock = createFetchMock([(url, options) => {
+    if (url === "/api/chat/transcribe/start") return transcription.promise;
+    if (url !== "/api/chat/transcribe/chunk") return null;
+    chunks.push(Buffer.from(JSON.parse(options.body).data, "base64").length);
+    return { ok: true, status: 200, json: async () => ({ text: "" }) };
+  }]);
+  const dom = await mountReact(React.createElement(composerHarness("", { computerVoice })), fetchMock, { desktop });
+  const audio = fakeDictationAudio();
+  window.AudioContext = audio.AudioContext;
+  let stopped = 0;
+  navigator.mediaDevices = { getUserMedia: async () => ({ getTracks: () => [{ stop() { stopped++; } }] }) };
+  try {
+    await dom.click(dom.byLabel("Start RT Computer Use"));
+    await dom.flush();
+    // The microphone records the moment it is open, before the recognizer answers.
+    assert.equal(audio.processors.length, 1);
+    await audio.speak();
+    await audio.speak();
+    assert.deepEqual(chunks, [], "nothing leaves the window before the recognizer started");
+    transcription.resolve({ ok: true, status: 201, json: async () => ({ sessionId: "mic" }) });
+    await dom.flush();
+    // 0.68 s said while starting (2 × 16384 samples at 48 kHz), as 16 kHz 16-bit sound.
+    assert.deepEqual(chunks, [2 * 10922]);
+    await audio.speak();
+    await dom.flush();
+    assert.deepEqual(chunks, [2 * 10922, 10922]);
+    assert.equal(stopped, 0);
+  } finally {
+    delete window.AudioContext;
+    await dom.unmount();
+  }
+});
+
+test("live voice that ends while the speech recognizer starts stops the microphone and keeps no sound", async () => {
+  const transcription = createDeferred();
+  const chunks = [];
+  let listener;
+  const desktop = {
+    computerVoice: {
+      async update(action, id) { return { id, active: action !== "stop" }; },
+      onState(callback) { listener = callback; return () => { listener = null; }; },
+    },
+  };
+  const computerVoice = { start: () => ({ threadId: "thread", id: "gone" }), stop() {}, send: () => assert.fail("no message") };
+  const cancelled = [];
+  const fetchMock = createFetchMock([(url, options) => {
+    if (url === "/api/chat/transcribe/start") return transcription.promise;
+    if (url === "/api/chat/transcribe/cancel") {
+      cancelled.push(JSON.parse(options.body).sessionId);
+      return { ok: true, status: 200, json: async () => ({ cancelled: true }) };
+    }
+    if (url === "/api/chat/transcribe/chunk") chunks.push(url);
+    return null;
+  }]);
+  const dom = await mountReact(React.createElement(composerHarness("", { computerVoice })), fetchMock, { desktop });
+  const audio = fakeDictationAudio();
+  window.AudioContext = audio.AudioContext;
+  let stopped = 0;
+  navigator.mediaDevices = { getUserMedia: async () => ({ getTracks: () => [{ stop() { stopped++; } }] }) };
+  try {
+    await dom.click(dom.byLabel("Start RT Computer Use"));
+    await dom.flush();
+    await audio.speak();
+    await React.act(() => listener({ id: "gone", active: false, reason: "escape" }));
+    await dom.flush();
+    assert.equal(stopped, 1, "Stop turns the microphone off at once");
+    transcription.resolve({ ok: true, status: 201, json: async () => ({ sessionId: "late" }) });
+    await dom.flush();
+    assert.deepEqual(chunks, []);
+    assert.deepEqual(cancelled, ["late"]);
+    assert.equal(stopped, 1);
+  } finally {
+    delete window.AudioContext;
+    await dom.unmount();
+  }
+});
+
+test("fast unmute and mute while the microphone or the recognizer is still starting keeps every sound from the recognizer", async () => {
+  const updates = [];
+  let listener;
+  const desktop = {
+    computerVoice: {
+      async update(action, id, threadId, interruption, message) {
+        updates.push({ action, message });
+        return { id, active: action !== "stop" };
+      },
+      onState(callback) { listener = callback; return () => { listener = null; }; },
+    },
+  };
+  const computerVoice = { start: () => ({ threadId: "thread", id: "fast" }), stop() {}, send: () => assert.fail("no message") };
+  const starts = [], cancelled = [], chunks = [];
+  let transcription = null;
+  const fetchMock = createFetchMock([(url, options) => {
+    if (url === "/api/chat/transcribe/start") {
+      const sessionId = `s${starts.length + 1}`;
+      starts.push(sessionId);
+      const answer = { ok: true, status: 201, json: async () => ({ sessionId }) };
+      return transcription ? transcription.promise.then(() => answer) : answer;
+    }
+    if (url === "/api/chat/transcribe/cancel") {
+      cancelled.push(JSON.parse(options.body).sessionId);
+      return { ok: true, status: 200, json: async () => ({ cancelled: true }) };
+    }
+    if (url === "/api/chat/transcribe/chunk") {
+      chunks.push(JSON.parse(options.body).sessionId);
+      return { ok: true, status: 200, json: async () => ({ text: "" }) };
+    }
+    return null;
+  }]);
+  const dom = await mountReact(React.createElement(composerHarness("", { computerVoice })), fetchMock, { desktop });
+  const audio = fakeDictationAudio();
+  window.AudioContext = audio.AudioContext;
+  let opened = 0, stopped = 0, mic = null;
+  const stream = () => ({ getTracks: () => [{ stop() { stopped++; } }] });
+  navigator.mediaDevices = { getUserMedia: async () => {
+    opened++;
+    return mic ? mic.promise : stream();
+  } };
+  const ask = async (muteRequest, muteAsk) => {
+    await React.act(() => listener({ id: "fast", active: true, muteRequest, muteAsk }));
+    await dom.flush();
+  };
+  const answers = () => updates.filter(update => update.action === "mute").map(update => update.message);
+  try {
+    await dom.click(dom.byLabel("Start RT Computer Use"));
+    await dom.flush();
+    assert.deepEqual(starts, ["s1"]);
+    await audio.speak();
+    await dom.flush();
+    assert.deepEqual(chunks, ["s1"]);
+
+    // Muted: the microphone closes and the recognizer session ends.
+    await ask(true, 1);
+    assert.equal(stopped, 1);
+    assert.deepEqual(cancelled, ["s1"]);
+
+    // Unmute, then mute again before the microphone has opened.
+    mic = createDeferred();
+    await ask(false, 2);
+    assert.equal(opened, 2, "unmuting opens the microphone");
+    await ask(true, 3);
+    mic.resolve(stream());
+    await dom.flush();
+    assert.equal(stopped, 2, "the late microphone closes as soon as it opens");
+    assert.equal(audio.processors.length, 1, "it never records");
+    assert.deepEqual(starts, ["s1"], "no recognizer starts for it");
+
+    // Unmute, then mute again while the recognizer is still starting: the words said
+    // meanwhile never leave the window.
+    mic = null;
+    transcription = createDeferred();
+    await ask(false, 4);
+    assert.equal(audio.processors.length, 2);
+    await audio.speak();
+    await ask(true, 5);
+    assert.equal(stopped, 3, "the microphone closes at the mute");
+    transcription.resolve();
+    await dom.flush();
+    assert.deepEqual(starts, ["s1", "s2"]);
+    assert.deepEqual(cancelled, ["s1", "s2"], "the late recognizer session is ended");
+    assert.deepEqual(chunks, ["s1"], "no sound reached the recognizer while muted");
+
+    // Every click got its answer, in order, and unmuting still works.
+    transcription = null;
+    await ask(false, 6);
+    await audio.speak();
+    await dom.flush();
+    assert.deepEqual(starts, ["s1", "s2", "s3"]);
+    assert.deepEqual(chunks, ["s1", "s3"]);
+    assert.deepEqual(answers().map(answer => [answer.muted, answer.ask]),
+      [[true, 1], [false, 2], [true, 3], [false, 4], [true, 5], [false, 6]]);
+  } finally {
+    delete window.AudioContext;
+    await dom.unmount();
+  }
+});
+
+test("live voice Stop cancels a typed send waiting for history before any upload or chat request", async () => {
+  const history = createDeferred();
+  const thread = { id: "existing", title: "Existing thread", projectRoot: "/repo", provider: "codex",
+    resources: { computer: true }, updatedAt: new Date().toISOString() };
+  const desktop = {
+    features: { get: async () => ({ "computer-use": true }) },
+    computerVoice: {
+      async update(action, id) { return { id, active: action !== "stop" }; },
+      onState() { return () => {}; },
+    },
+  };
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/provider/capabilities", { providers: [{ id: "codex", available: true, models: [] }] }),
+    jsonResponse("/api/chat/transcribe/start", { sessionId: "mic" }, { method: "POST" }),
+    jsonResponse("/api/chat/attachments", { attachments: [{ id: "stored", name: "notes.txt" }] }, { method: "POST" }),
+    url => url === "/api/chat/stream" ? streamResponse(['{"type":"final","message":{"body":"Unexpected turn"}}\n'])(url) : null,
+  ]);
+  const dom = await mountReact(React.createElement(chatPaneModule.ChatPane, {
+    width: 380, activeProjectRoot: thread.projectRoot,
+  }), fetchMock, { desktop, storage: { "gofer-flow-chat-threads": JSON.stringify([thread]) } });
+  const { conversationRepository } = await viteServer.ssrLoadModule("/src/lib/conversationRepository.js");
+  const repository = conversationRepository();
+  const { page, durable } = repository;
+  window.AudioContext = fakeDictationAudio().AudioContext;
+  navigator.mediaDevices = { getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }) };
+  try {
+    await dom.flush();
+    repository.durable = true;
+    repository.page = () => history.promise;
+    await dom.click(dom.ancestor(dom.byText(thread.title), "BUTTON")); await dom.flush();
+    assert.match(dom.text(), /Loading earlier messages/);
+    await dom.click(dom.byLabel("Start RT Computer Use")); await dom.flush();
+    await attachComposerFile(dom, { name: "notes.txt", type: "text/plain", size: 5, text: async () => "notes" });
+    await dom.change(dom.first("textarea"), "Read this");
+    await dom.click(dom.byTitle("Send message")); await dom.flush();
+    assert.match(dom.text(), /Sends when the thread finishes loading/);
+    assert.equal(dom.first("textarea").value, "");
+    await dom.change(dom.first("textarea"), "Next question");
+    await dom.click(dom.byLabel("Stop live voice and Rem")); await dom.flush();
+    const assertRestored = () => {
+      assert.doesNotMatch(dom.text(), /Sends when the thread finishes loading|Uploading files/);
+      assert.equal(dom.first("textarea").value, "Read this\n\nNext question");
+      assert.ok(dom.byLabel("Remove notes.txt"));
+      assert.equal(reactProps(dom.byTitle("Send message")).disabled, false);
+    };
+    assertRestored();
+    history.resolve({ messages: [{ id: "earlier", role: "user", body: "Earlier message" }], thoughts: [], hasMore: false, before: 0 });
+    await dom.flush();
+    assert.match(dom.text(), /Earlier message/);
+    assertRestored();
+    assert.deepEqual(fetchMock.calls.filter(call => ["/api/chat/attachments", "/api/chat/stream", "/api/chat/steer"].includes(call.url)), []);
+  } finally {
+    repository.page = page;
+    repository.durable = durable;
+    delete window.AudioContext;
+    await dom.unmount();
+  }
+});
+
+test("live voice keeps typed uploads independent and restores files if the send is cancelled", async () => {
+  for (const outcome of ["sent", "disconnected", "stopped", "failed"]) {
+    const upload = createDeferred();
+    let owner, disconnect, stopped = 0;
+    const desktop = {
+      features: { get: async () => ({ "computer-use": true }) },
+      computerVoice: {
+        async update(action, id, threadId) {
+          if (action === "start") owner = threadId;
+          return { id, active: action !== "stop" };
+        },
+        onState() { return () => {}; },
+      },
+    };
+    const fetchMock = createFetchMock([
+      jsonResponse("/api/provider/capabilities", { providers: [{ id: "codex", available: true, models: [] }] }),
+      jsonResponse("/api/chat/transcribe/start", { sessionId: "mic" }, { method: "POST" }),
+      url => url === "/api/chat/attachments" ? upload.promise : null,
+      url => url === "/api/chat/stream" ? streamResponse(['{"type":"final","message":{"body":"Read it"}}\n'])(url) : null,
+    ]);
+    const dom = await mountReact(React.createElement(chatPaneModule.ChatPane, {
+      width: 380, assistantDefaults: { provider: "codex", resources: { computer: true } },
+    }), fetchMock, { desktop });
+    window.AudioContext = fakeDictationAudio().AudioContext;
+    navigator.mediaDevices = { getUserMedia: async () => ({
+      getTracks: () => [{ stop() { stopped++; } }],
+      getAudioTracks: () => [{ addEventListener(event, callback) { if (event === "ended") disconnect = callback; } }],
+    }) };
+    try {
+      await dom.flush();
+      await dom.click(dom.byLabel("Start RT Computer Use")); await dom.flush();
+      await attachComposerFile(dom, { name: "notes.txt", type: "text/plain", size: 5, text: async () => "notes" });
+      await dom.change(dom.first("textarea"), "Read this");
+      if (outcome === "sent") await dom.click(dom.byTitle("Send message"));
+      else await dom.keyDown(dom.first("textarea"), "Enter");
+      await dom.flush();
+      assert.match(dom.text(), /Uploading files…/);
+      assert.equal(stopped, 0, "uploading must not close the microphone");
+      assert.match(dom.text(), /Only “Stop” works by voice/);
+      await dom.change(dom.first("textarea"), "Next question");
+      if (outcome === "disconnected") await React.act(() => disconnect());
+      if (outcome === "stopped") {
+        await dom.click(dom.byLabel("Stop live voice and Rem")); await dom.flush();
+        assert.doesNotMatch(dom.text(), /Uploading files…/);
+      }
+      const file = { id: "stored", name: "notes.txt", type: "text/plain", size: 5, storageName: "stored-notes.txt" };
+      upload.resolve({ ok: outcome !== "failed", json: async () => ({ attachments: [file], error: "Upload failed" }) });
+      await dom.flush();
+      assert.doesNotMatch(dom.text(), /Uploading files…/);
+      const requests = fetchMock.calls.filter(call => call.url === "/api/chat/stream");
+      if (outcome === "stopped" || outcome === "failed") {
+        assert.equal(requests.length, 0);
+        assert.equal(dom.first("textarea").value, "Read this\n\nNext question");
+        assert.ok(dom.byLabel("Remove notes.txt"));
+      } else {
+        assert.equal(requests.length, 1);
+        const body = JSON.parse(requests[0].options.body);
+        assert.equal(body.conversationId, owner);
+        assert.equal(body.messages.at(-1).body, "Read this");
+        assert.equal(body.messages.at(-1).attachments[0].name, "notes.txt");
+        assert.equal(dom.first("textarea").value, "Next question");
+      }
+      assert.equal(stopped, Number(["disconnected", "stopped"].includes(outcome)));
+    } finally {
+      delete window.AudioContext;
+      await dom.unmount();
+    }
+  }
+});
+
+test("live voice reopens a microphone that disconnects instead of ignoring everything said after it", async () => {
+  const audio = fakeDictationAudio();
+  const commands = [];
+  const desktop = {
+    features: { get: async () => ({ "computer-use": true }) },
+    computerVoice: {
+      async update(action, id, threadId, interruption, message) {
+        commands.push({ action, message });
+        return { id, active: action !== "stop", queue: { instructions: [], finished: [] } };
+      },
+      onState() { return () => {}; },
+    },
+  };
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/provider/capabilities", { providers: [{ id: "codex", available: true, models: [] }] }),
+    jsonResponse("/api/chat/transcribe/start", { sessionId: "mic" }, { method: "POST" }),
+    jsonResponse("/api/chat/transcribe/chunk", { text: "", phrase: "" }, { method: "POST" }),
+  ]);
+  const dom = await mountReact(React.createElement(chatPaneModule.ChatPane, {
+    width: 380, assistantDefaults: { provider: "codex", resources: { computer: true } },
+  }), fetchMock, { desktop });
+  window.AudioContext = audio.AudioContext;
+  const disconnects = [];
+  let stopped = 0;
+  navigator.mediaDevices = { getUserMedia: async () => ({
+    getTracks: () => [{ stop() { stopped++; } }],
+    getAudioTracks: () => [{ label: "USB Mic", addEventListener(event, callback) { if (event === "ended") disconnects.push(callback); } }],
+  }) };
+  const mic = () => commands.filter(command => command.action === "mic").map(command => command.message.problem);
+  try {
+    await dom.flush();
+    await dom.click(dom.byLabel("Start RT Computer Use")); await dom.flush();
+    await audio.speak(); await dom.flush();
+    assert.equal(disconnects.length, 1);
+    // The headset drops out: before, live voice ended here and the words went nowhere.
+    await React.act(() => disconnects[0]()); await dom.flush();
+    assert.equal(disconnects.length, 2, "the microphone is opened again");
+    assert.equal(stopped, 1, "the old one is closed");
+    assert.deepEqual(mic(), ["reconnecting"]);
+    assert.equal(commands.some(command => command.action === "stop"), false);
+    // Sound from the new microphone reaches the recognizer and clears the bar's warning.
+    const chunks = fetchMock.calls.filter(call => call.url === "/api/chat/transcribe/chunk").length;
+    await audio.speak(); await dom.flush();
+    assert.ok(fetchMock.calls.filter(call => call.url === "/api/chat/transcribe/chunk").length > chunks);
+    assert.deepEqual(mic(), ["reconnecting", ""]);
+    assert.equal(commands.some(command => command.action === "stop"), false);
+  } finally {
+    delete window.AudioContext;
+    await dom.unmount();
+  }
+});
+
+// The user's report: RT Computer Use stopped when the desk microphone, shared through a KVM
+// switch, went to the other computer. The microphone only feeds live voice: losing it must
+// never stop Rem's turn or live voice, and switching back must bring listening back on its own.
+test("a KVM microphone switched away while Rem works leaves Rem working, and listening comes back on its own when it returns", async () => {
+  const audio = fakeDictationAudio();
+  const mic = kvmMicrophone(audio);
+  const chunks = ["", '{"type":"stopped"}\n'];
+  const stream = controlledStreamResponse(chunks);
+  const commands = [];
+  const sessions = [];
+  const voiceQueue = fakeVoiceQueue();
+  let transcript = { text: "", phrase: "" };
+  const desktop = {
+    features: { get: async () => ({ "computer-use": true }) },
+    computerVoice: {
+      async update(action, id, threadId, interruption, message) {
+        commands.push({ action, message });
+        return voiceQueue(action, id, message);
+      },
+      onState() { return () => {}; },
+    },
+  };
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/provider/capabilities", { providers: [{ id: "codex", available: true, models: [] }] }),
+    (url, options) => {
+      if (url === "/api/chat/transcribe/start") {
+        sessions.push(`s${sessions.length + 1}`);
+        return { ok: true, status: 201, json: async () => ({ sessionId: sessions.at(-1) }) };
+      }
+      if (url === "/api/chat/transcribe/chunk") return { ok: true, json: async () => transcript };
+      if (url === "/api/chat/computer-queue") {
+        const body = JSON.parse(options.body);
+        return { ok: true, json: async () => ({ instructions: [...body.queue.instructions, { id: null, text: body.heard }], reason: "" }) };
+      }
+      if (url === "/api/chat/stream") {
+        chunks[0] = JSON.stringify({ type: "turn", turnId: JSON.parse(options.body).turnId, generation: 0 }) + "\n";
+        return stream.response(url);
+      }
+      return null;
+    },
+  ]);
+  const dom = await mountReact(React.createElement(chatPaneModule.ChatPane, {
+    width: 380, audioInputDeviceId: "kvm-mic", assistantDefaults: { provider: "codex", resources: { computer: true } },
+  }), fetchMock, { desktop, setup: mic.install });
+  const actions = () => commands.map(command => command.action);
+  const micReports = () => commands.filter(command => command.action === "mic").map(command => command.message);
+  const calls = url => fetchMock.calls.filter(call => call.url === url);
+  const until = async (check, ms = 6000) => {
+    for (const end = Date.now() + ms; !check() && Date.now() < end;) { await dom.wait(20); await dom.flush(); }
+    return check();
+  };
+  async function say(phrase) {
+    transcript = { text: "", phrase };
+    await audio.speak(); await dom.flush();
+    transcript = { text: "", phrase: "" };
+  }
+  try {
+    await dom.flush();
+    await dom.click(dom.byLabel("Start RT Computer Use")); await dom.flush();
+    assert.deepEqual(actions(), ["start", "listening"]);
+    await say("Open Mail");
+    assert.equal(calls("/api/chat/stream").length, 1, "Rem is using the computer");
+
+    // The KVM switches to the other computer mid-turn.
+    mic.present = false;
+    await React.act(async () => { mic.ended(); });
+    assert.ok(await until(() => micReports().some(report => report.problem === "away")), JSON.stringify(micReports()));
+    assert.deepEqual(micReports().at(-1), { problem: "away", label: "Desk mic" });
+    assert.equal(actions().includes("stop"), false, "the desktop never hears a stop");
+    assert.equal(calls("/api/chat/stop").length, 0, "Rem's turn is never stopped");
+    assert.ok(dom.byLabel("Stop live voice and Rem"), "live voice stays on");
+    const opened = mic.opened.length;
+    await dom.wait(2500); await dom.flush();
+    assert.equal(mic.opened.length, opened, "while it is away, nothing tries to open it");
+    assert.equal(actions().includes("stop"), false);
+
+    // Switched back. No devicechange: the periodic check finds it, the same chosen microphone.
+    mic.present = true;
+    assert.ok(await until(() => micReports().at(-1)?.problem === ""), JSON.stringify(micReports()));
+    assert.ok(mic.opened.length > opened && mic.opened.every(id => id.exact === "kvm-mic"), JSON.stringify(mic.opened));
+    assert.equal(sessions.length, 2, "a fresh recognizer hears it");
+    // What is said now reaches the queue, while Rem's first turn still runs.
+    const updates = calls("/api/chat/computer-queue").length;
+    await say("Then open Calendar");
+    assert.equal(calls("/api/chat/computer-queue").length, updates + 1);
+    assert.equal(JSON.parse(calls("/api/chat/computer-queue").at(-1).options.body).heard, "Then open Calendar");
+    assert.equal(calls("/api/chat/stop").length, 0);
+
+    // Rem's turn ends as it would have; explicit Stop still stops everything.
+    stream.releaseNext();
+    chunks[1] = JSON.stringify({ type: "final", message: { body: "Opened." } }) + "\n";
+    stream.releaseNext(); await dom.flush();
+    await dom.click(dom.byLabel("Stop live voice and Rem")); await dom.flush();
+    assert.equal(actions().includes("stop"), true);
+  } finally {
+    delete window.AudioContext;
+    await dom.unmount();
+  }
+});
+
+// The microphone goes away, the user mutes, it comes back while muted, and the user
+// unmutes: live voice hears it again, so the bar's warning goes and the quiet timeout
+// (here 1 minute) can end a silent session again.
+test("a microphone that came back while live voice was muted clears its warning once unmuted, and the quiet timeout applies again", async () => {
+  const audio = fakeDictationAudio();
+  const mic = kvmMicrophone(audio);
+  const commands = [];
+  const voiceQueue = fakeVoiceQueue();
+  const desktop = {
+    features: { get: async () => ({ "computer-use": true }) },
+    computerVoice: {
+      async update(action, id, threadId, interruption, message) {
+        commands.push({ action, message });
+        return voiceQueue(action, id, message);
+      },
+      onState() { return () => {}; },
+    },
+  };
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/provider/capabilities", { providers: [{ id: "codex", available: true, models: [] }] }),
+    jsonResponse("/api/chat/transcribe/start", { sessionId: "mic" }, { method: "POST" }),
+    jsonResponse("/api/chat/transcribe/chunk", { text: "", phrase: "" }, { method: "POST" }),
+  ]);
+  const dom = await mountReact(React.createElement(chatPaneModule.ChatPane, {
+    width: 380, audioInputDeviceId: "kvm-mic",
+    assistantDefaults: { provider: "codex", computerQuiet: "1", resources: { computer: true } },
+  }), fetchMock, { desktop, setup: mic.install });
+  const actions = () => commands.map(command => command.action);
+  const micReports = () => commands.filter(command => command.action === "mic").map(command => command.message);
+  const mutes = () => commands.filter(command => command.action === "mute").map(command => command.message.muted);
+  const until = async (check, ms = 6000) => {
+    for (const end = Date.now() + ms; !check() && Date.now() < end;) { await dom.wait(20); await dom.flush(); }
+    return check();
+  };
+  const realNow = Date.now;
+  try {
+    await dom.flush();
+    await dom.click(dom.byLabel("Start RT Computer Use")); await dom.flush();
+    await audio.speak(); await dom.flush();
+
+    // Away, then muted while away.
+    mic.present = false;
+    await React.act(async () => { mic.ended(); });
+    assert.ok(await until(() => micReports().at(-1)?.problem === "away"), JSON.stringify(micReports()));
+    await dom.dispatchWindow("keydown", { code: "KeyM", key: "m" }); await dom.flush();
+    assert.deepEqual(mutes(), [true]);
+
+    // Back while muted: nothing opens it yet.
+    mic.present = true;
+    await dom.wait(2500); await dom.flush();
+    const opened = mic.opened.length;
+    assert.equal(micReports().at(-1).problem, "away");
+
+    // Unmuted: it is heard again, and the bar hears so.
+    await dom.dispatchWindow("keydown", { code: "KeyM", key: "m" }); await dom.flush();
+    assert.deepEqual(mutes(), [true, false]);
+    assert.ok(await until(() => mic.opened.length > opened && micReports().at(-1)?.problem === ""), JSON.stringify(micReports()));
+    assert.deepEqual(micReports().at(-1), { problem: "" });
+    assert.equal(actions().includes("stop"), false);
+
+    // Two silent minutes later, the 1-minute quiet timeout ends live voice, as without the KVM.
+    // Live voice's timers are the page's, run by flush.
+    Date.now = () => realNow() + 30_000;
+    await dom.flush(1000);
+    assert.equal(actions().includes("stop"), false, "half a minute of silence is under the timeout");
+    Date.now = () => realNow() + 120_000;
+    await dom.flush(1000);
+    assert.equal(actions().includes("stop"), true, "the quiet timeout ends a silent session again");
+    assert.match(dom.text(), /Live voice ended after 1 minute of silence/);
+  } finally {
+    Date.now = realNow;
+    delete window.AudioContext;
+    await dom.unmount();
+  }
+});
+
+test("live voice rewrites the queue with each phrase, wakes one worker turn at a time, holds input on a correction and handles spoken Stop locally", async () => {
+  const audio = fakeDictationAudio();
+  const chunks = ["", '{"type":"stopped"}\n'];
+  let stream = controlledStreamResponse(chunks);
+  const commands = [];
+  const requests = [];
+  const updates = [];
+  let listener, stopped = 0, transcript;
+  const voiceQueue = fakeVoiceQueue();
+  const desktop = {
+    features: { get: async () => ({ "computer-use": true }) },
+    computerVoice: {
+      async update(action, id, threadId, interruption, message) {
+        commands.push({ action, id, threadId, message });
+        return voiceQueue(action, id, message);
+      },
+      onState(callback) { listener = callback; return () => { listener = null; }; },
+    },
+  };
+  // What the fast model answers: each phrase becomes its own instruction, except
+  // "Use Calendar instead", which replaces whatever waits.
+  const rewrite = (queue, heard) => heard === "Use Calendar instead"
+    ? [{ id: null, text: "Open Calendar" }]
+    : [...queue.instructions.map(({ id, text }) => ({ id, text })), { id: null, text: heard.replace(/^Then /, "") }];
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/provider/capabilities", { providers: [{ id: "codex", available: true, models: [] }] }),
+    jsonResponse("/api/chat/transcribe/start", { sessionId: "mic" }, { method: "POST" }),
+    (url, options) => {
+      if (url === "/api/chat/transcribe/chunk") {
+        assert.equal(JSON.parse(options.body).liveVoice, true);
+        return { ok: true, json: async () => transcript };
+      }
+      if (url === "/api/chat/computer-queue") {
+        const body = JSON.parse(options.body);
+        updates.push(body);
+        return { ok: true, json: async () => ({ instructions: rewrite(body.queue, body.heard), updated: true, reason: "", ms: 900 }) };
+      }
+      if (!["/api/chat/stream", "/api/chat/steer", "/api/chat/stop"].includes(url)) return null;
+      const body = JSON.parse(options.body);
+      requests.push({ url, body });
+      if (url === "/api/chat/stream") {
+        chunks[0] = JSON.stringify({ type: "turn", turnId: body.turnId, generation: 0 }) + "\n";
+        return stream.response(url);
+      }
+      return { ok: true, json: async () => ({ receipt: { ...body, status: "interrupting", provider: "codex" } }) };
+    },
+  ]);
+  const dom = await mountReact(React.createElement(chatPaneModule.ChatPane, {
+    width: 380, assistantDefaults: { provider: "codex", resources: { computer: true, web: false, shell: false } },
+  }), fetchMock, { desktop });
+  navigator.mediaDevices = { getUserMedia: async () => ({ getTracks: () => [{ stop() { stopped++; } }] }) };
+  window.AudioContext = audio.AudioContext;
+  const cues = [];
+  window.SpeechSynthesisUtterance = class { constructor(text) { this.text = text; } };
+  window.speechSynthesis = {
+    getVoices: () => [{ lang: "en-US", localService: false }, { lang: "en-US", localService: true }],
+    addEventListener() {}, removeEventListener() {}, speak: cue => cues.push(cue), cancel() {},
+  };
+  async function speak(text, phrase = "") {
+    transcript = { text, phrase };
+    await audio.speak();
+    await dom.flush();
+  }
+  try {
+    await dom.flush();
+    await dom.click(dom.byLabel("Start RT Computer Use"));
+    await dom.flush();
+    assert.match(dom.text(), /Listening/);
+    assert.deepEqual(commands.map(c => c.action), ["start", "listening"]);
+    await speak("Open");
+    assert.equal(requests.length, 0);
+    assert.equal(updates.length, 0, "a partial phrase doesn't update the queue");
+    assert.ok(fetchMock.calls.some(call => call.url === "/api/provider/capabilities?provider=codex"));
+    await speak("", "Open Mail");
+    // One quick update call per finished phrase, with the thread's provider.
+    assert.equal(updates.length, 1);
+    assert.equal(updates[0].heard, "Open Mail");
+    assert.equal(updates[0].provider, "codex");
+    assert.deepEqual(updates[0].queue.instructions, []);
+    assert.equal(requests.length, 1, "the first instruction wakes the worker");
+    const { body } = requests[0];
+    assert.equal(body.messages.at(-1).body, "Live voice: “Open Mail”");
+    assert.equal(body.workflow.remResources.computer, true);
+    assert.equal(body.workflow.remComputerVoice, true);
+    assert.equal(body.workflow.remVoiceEarly, undefined);
+    assert.equal(body.workflow.remVoicePlan, commands[0].id + ":" + commands.find(c => c.action === "dispatch").message.sequence);
+    // More speech while Rem works joins the queue; no second turn starts.
+    await speak("", "Then find the invitation");
+    assert.equal(updates.length, 2);
+    assert.match(dom.text(), /find the invitation/);
+    assert.equal(requests.length, 1);
+    stream.releaseNext(); await dom.flush();
+    chunks[1] = JSON.stringify({ type: "final", message: { body: "Opened." } }) + "\n";
+    const first = stream;
+    stream = controlledStreamResponse(chunks);
+    first.releaseNext(); await dom.flush();
+    // The worker rests once its turn ends and wakes for what is waiting.
+    assert.equal(requests[1].url, "/api/chat/stream");
+    assert.equal(requests[1].body.conversationId, body.conversationId);
+    assert.equal(requests[1].body.messages.at(-1).body, "Live voice: “Then find the invitation”");
+    assert.ok(requests[1].body.messages.some(message => message.body === "Opened."));
+    stream.releaseNext(); await dom.flush();
+    assert.equal(body.workflow.remResources.shell, false);
+    assert.equal(body.conversationId, commands[0].threadId);
+    await dom.change(dom.first("textarea"), "Private draft");
+    await dom.click(dom.byLabel("Speak status"));
+    await React.act(() => listener({ id: commands[0].id, active: true, waiting: true }));
+    assert.equal(cues.length, 1);
+    assert.equal(cues[0].voice.localService, true);
+    assert.equal(cues[0].text, "Rem needs your answer.");
+    await speak("", "Allow");
+    assert.equal(requests.length, 2);
+    await React.act(() => listener({ id: commands[0].id, active: true }));
+    for (const reason of ["waiting", "paused"]) {
+      await React.act(() => listener({ id: commands[0].id, active: true, [reason]: true }));
+      // The offline model can buffer the entire word until after the bar clears.
+      await speak("");
+      // While Rem waits on the user, the recognizer ends a short answer after a short pause.
+      const waitingChunk = fetchMock.calls.filter(call => call.url === "/api/chat/transcribe/chunk").at(-1);
+      assert.equal(JSON.parse(waitingChunk.options.body).answering, true, reason);
+      await React.act(() => listener({ id: commands[0].id, active: true }));
+      assert.match(dom.text(), /Pause before speaking/);
+      transcript = { text: "Y", phrase: "" };
+      await audio.silence(); await dom.flush();
+      transcript = { text: "", phrase: "Yes" };
+      await audio.silence(); await dom.flush();
+      assert.equal(requests.length, 2, "blocked speech must never steer");
+      assert.equal(updates.length, 2, "blocked speech never reaches the queue");
+      const chunk = fetchMock.calls.filter(call => call.url === "/api/chat/transcribe/chunk").at(-1);
+      assert.equal(JSON.parse(chunk.options.body).discardPhrase, true);
+      assert.equal(JSON.parse(chunk.options.body).answering, undefined, "Rem carries on: no longer answering");
+      assert.match(dom.text(), /Listening/);
+    }
+    // "Wait" holds desktop input at once; the turn keeps running and is steered by the queue.
+    await speak("Wait, use Calendar");
+    const hold = commands.find(command => command.action === "hold");
+    assert.ok(hold);
+    assert.ok(!requests.some(request => request.url === "/api/chat/stop"), "a correction doesn't end the turn");
+    await speak("", "Use Calendar instead");
+    const applied = commands.findLast(command => command.action === "update-queue");
+    assert.ok(applied.message.release >= hold.message, "the update releases the hold");
+    assert.deepEqual(applied.message.items, [{ id: null, text: "Open Calendar" }]);
+    assert.doesNotMatch(JSON.stringify([requests, updates]), /Private draft/);
+    assert.equal(dom.first("textarea").value, "Private draft");
+    await speak("Stop!");
+    assert.equal(requests.at(-1).url, "/api/chat/stop");
+    assert.equal(requests.at(-1).body.turnId, requests.findLast(request => request.url === "/api/chat/stream").body.turnId);
+    assert.equal(commands.at(-1).action, "stop");
+    assert.equal(listener, null);
+    assert.equal(stopped, 1);
+    assert.ok(fetchMock.calls.some(call => call.url === "/api/chat/transcribe/cancel"));
+    stream.releaseNext(); await dom.flush();
+    assert.equal(dom.first("textarea").value, "Private draft");
+  } finally {
+    delete window.speechSynthesis;
+    delete window.SpeechSynthesisUtterance;
+    delete window.AudioContext;
+    await dom.unmount();
+  }
+});
+
+test("live voice sends development work to Rem's chat as a normal message and runs only desktop requests through computer use", async () => {
+  const remStore = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  remStore.resetRemHomeStore();
+  remStore.setRemHomeContext(null);
+  const audio = fakeDictationAudio();
+  const chunks = ["", '{"type":"stopped"}\n'];
+  const stream = controlledStreamResponse(chunks);
+  const commands = [];
+  const streams = [];
+  const sentToRem = [];
+  let transcript;
+  const voiceQueue = fakeVoiceQueue();
+  const desktop = {
+    features: { get: async () => ({ "computer-use": true }) },
+    computerVoice: {
+      async update(action, id, threadId, interruption, message) {
+        commands.push({ action, id, message });
+        return voiceQueue(action, id, message);
+      },
+      onState() { return () => {}; },
+    },
+  };
+  const devWork = "Find out why the backend tests fail on dev and fix it";
+  const onScreen = "Play me some tunes on YouTube Music";
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/provider/capabilities", { providers: [{ id: "codex", available: true, models: [] }] }),
+    jsonResponse("/api/chat/transcribe/start", { sessionId: "mic" }, { method: "POST" }),
+    jsonResponse("/api/rem/conversation", { conversation: { id: "rem", turn_state: "idle" }, messages: [] }),
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+    (url, options) => {
+      if (url === "/api/chat/transcribe/chunk") return { ok: true, json: async () => transcript };
+      if (url === "/api/chat/computer-queue") {
+        // The update call names project work as Rem's and leaves the queue alone.
+        const { queue, heard } = JSON.parse(options.body);
+        const kept = queue.instructions.map(({ id, text }) => ({ id, text }));
+        const reply = heard === devWork ? { instructions: kept, rem: heard } : { instructions: [...kept, { id: null, text: heard }], rem: "" };
+        return { ok: true, json: async () => ({ ...reply, updated: true, reason: "", ms: 900 }) };
+      }
+      if (url === "/api/rem/messages" && options.method === "POST") {
+        sentToRem.push(JSON.parse(options.body));
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (url === "/api/chat/stream") {
+        const body = JSON.parse(options.body);
+        streams.push(body);
+        chunks[0] = JSON.stringify({ type: "turn", turnId: body.turnId, generation: 0 }) + "\n";
+        return stream.response(url);
+      }
+      return null;
+    },
+  ]);
+  const dom = await mountReact(React.createElement(chatPaneModule.ChatPane, {
+    width: 380, assistantDefaults: { provider: "codex", resources: { computer: true, web: false, shell: false } },
+  }), fetchMock, { desktop });
+  navigator.mediaDevices = { getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }) };
+  window.AudioContext = audio.AudioContext;
+  async function speak(text, phrase = "") {
+    transcript = { text, phrase };
+    await audio.speak();
+    await dom.flush();
+  }
+  try {
+    await remStore.refreshRemHome();
+    await dom.flush();
+    await dom.click(dom.byLabel("Start RT Computer Use"));
+    await dom.flush();
+    assert.match(dom.text(), /Listening/);
+    await speak("", devWork);
+    for (let tries = 0; tries < 100 && !sentToRem.length; tries++) { await dom.wait(5); await dom.flush(); }
+    assert.equal(sentToRem.length, 1, "Rem's chat gets the words");
+    assert.equal(sentToRem[0].body, devWork);
+    assert.match(sentToRem[0].request_id, /^rem-msg/);
+    assert.equal(sentToRem[0].voice, true);
+    assert.equal(sentToRem[0].voice_session, commands[0].id, "Rem keeps this live voice session's words in one conversation");
+    assert.equal(streams.length, 0, "no computer use turn starts for project work");
+    assert.ok(!commands.some(command => command.action === "dispatch"), "Computer access is never asked for");
+    assert.deepEqual(commands.filter(command => command.action === "reply").map(command => command.message), [`Sent to Rem: “${devWork}”`]);
+    // A request that needs the desktop still goes to the computer use worker.
+    await speak("", onScreen);
+    assert.equal(streams.length, 1);
+    assert.equal(streams[0].messages.at(-1).body, `Live voice: “${onScreen}”`);
+    assert.equal(streams[0].workflow.remResources.computer, true);
+    assert.equal(sentToRem.length, 1);
+    assert.doesNotMatch(JSON.stringify(streams), /backend tests/, "the worker never hears the words sent to Rem");
+    await dom.click(dom.byLabel("Stop live voice and Rem"));
+    await dom.flush();
+    stream.releaseNext(); await dom.flush();
+  } finally {
+    delete window.AudioContext;
+    await dom.unmount();
+    remStore.resetRemHomeStore();
+  }
+});
+
+test("Thread tools offer Computer only while RT Computer Use is on, and the turn carries it", async () => {
+  for (const on of [false, true]) {
+    const fetchMock = createFetchMock([
+      jsonResponse("/api/provider/capabilities", { providers: [{ id: "codex", available: true, models: [] }] }),
+      url => url === "/api/chat/stream" ? streamResponse(['{"type":"final","message":{"body":"Done"}}\n'])(url) : null,
+    ]);
+    const features = { get: async () => ({ "device-network": false, "computer-use": on }) };
+    const dom = await mountReact(React.createElement(chatPaneModule.ChatPane, {
+      width: 380, assistantDefaults: { provider: "codex", resources: { shell: false, web: false, skills: [], mcpServers: [] } },
+    }), fetchMock, { desktop: { features } });
+    try {
+      await dom.flush();
+      await dom.click(dom.byLabel("New thread tools, skills & MCP"));
+      for (let n = 0; n < 200 && !allElements(dom.container).some(node => node.getAttribute?.("aria-label") === "Browser"); n++) { await dom.wait(10); await dom.flush(); }
+      // The preview state arrives from the desktop bridge after the menu opens.
+      for (let n = 0; n < 20; n++) { await dom.wait(5); await dom.flush(); }
+      const computer = allElements(dom.container).find(node => node.getAttribute?.("aria-label") === "Computer");
+      if (!on) {
+        assert.equal(computer, undefined, "no Computer switch while the preview is off");
+        assert.doesNotMatch(dom.text(), /RT Computer Use/);
+        continue;
+      }
+      assert.ok(computer, "the Computer switch shows while the preview is on");
+      assert.equal(reactProps(computer).checked, false, "Computer starts off");
+      await dom.change(computer, true);
+      assert.match(dom.text(), /Computer/);
+      await dom.change(dom.first("textarea"), "Open the settings dialog");
+      await dom.keyDown(dom.first("textarea"), "Enter", { ctrlKey: true });
+      await dom.flush();
+      const request = JSON.parse(fetchMock.calls.filter(call => call.url === "/api/chat/stream").at(-1).options.body);
+      assert.equal(request.workflow.remResources.computer, true);
+    } finally { await dom.unmount(); }
+  }
 });
 
 test("the resource menu reports backend size limits before starting a provider", async () => {
@@ -21241,7 +26109,7 @@ test("Each provider's accounts sit inside its settings behind Add account, which
   ];
   const sent = [];
   const fetchMock = createFetchMock([(url, options = {}) => {
-    if (!url.startsWith("/api/provider/accounts")) return null;
+    if (url !== "/api/provider/accounts" && url !== "/api/provider/accounts?refresh=1") return null;
     const body = options.body ? JSON.parse(options.body) : null;
     if (body) sent.push(body);
     if (body?.action === "rename") accounts = accounts.map(account => account.name === body.name ? { ...account, name: body.newName } : account);
@@ -21271,6 +26139,7 @@ test("Each provider's accounts sit inside its settings behind Add account, which
     const claudeSection = dom.ancestor(claude, "SECTION");
     assert.match(textOf(claudeSection), /^Claude Code/);
     assert.match(textOf(claude), /Claude Code accounts.*work.*Signed in/);
+    assert.ok(label("Copy my setup again into work"));
     // Grok isn't among this computer's account providers here, so its section has no Add account button.
     assert.equal(label("Add Grok account"), undefined);
     // A provider with accounts but no section of its own still lists them.
@@ -21430,20 +26299,74 @@ test("Jev settings save a key without echoing it, check it, list models and remo
     await dom.click(dom.byText("Check key")); await dom.flush();
     assert.match(dom.text(), /Jev accepted the key/);
     assert.match(dom.text(), /jev-latest, jev-preview/);
-    await dom.click(dom.byText("Remove key")); await dom.flush();
+    // Remove key asks first, says every jev node stops and points at Disabled; Keep as is keeps the key.
+    await dom.click(dom.byText("Remove key"));
+    assert.equal(await confirmTone(dom), "danger");
+    const asked = await answerConfirm(dom, false);
+    assert.deepEqual(asked, {
+      confirmLabel: "Remove key",
+      message: "Remove the Jev key from the system keychain? Every jev node stops until you paste a key again. To pause Jev and keep the key, choose Disabled instead.",
+    });
+    assert.equal(confirmDialogIn(dom), undefined);
+    assert.equal(sent.some(call => call.method === "DELETE"), false, "Keep as is sends no DELETE");
+    assert.equal(textOf(allElements(dom.container).find(el => el.getAttribute?.("role") === "status")), "Key saved in the system keychain.");
+    await dom.click(dom.byText("Remove key"));
+    await answerConfirm(dom, true);
     assert.ok(sent.some(call => call.method === "DELETE" && call.url === "/api/classifiers/jev/key"));
     assert.match(dom.text(), /No key saved/);
   } finally { await dom.unmount(); }
 });
 
-test("local model server settings list, check, add with a keychain key and remove servers", async () => {
-  const { default: LocalModelServerSettings, isLoopbackAddress, keySecretName } = await viteServer.ssrLoadModule("/src/components/LocalModelServerSettings.jsx");
-  assert.equal(isLoopbackAddress("http://127.0.0.1:11434/v1"), true);
-  assert.equal(isLoopbackAddress("http://localhost:8080/v1"), true);
-  assert.equal(isLoopbackAddress("http://[::1]:1234/v1"), true);
-  assert.equal(isLoopbackAddress("http://192.168.1.20:11434/v1"), false);
-  assert.equal(isLoopbackAddress("http://127.0.0.1.example.com/v1"), false);
-  assert.equal(keySecretName("gpu-box"), "GPU_BOX_API_KEY");
+test("a Settings section draws its last answer at once on the next visit, and a save's answer outlasts an older read", async () => {
+  const { default: JevProviderSettings } = await viteServer.ssrLoadModule("/src/components/JevProviderSettings.jsx");
+  const { forgetLastKnown } = await viteServer.ssrLoadModule("/src/lib/lastKnown.js");
+  forgetLastKnown("settings:");
+  const base = { provider: "jev", configured: true, enabled: true, models: [], checkedAt: null, checkError: null, defaultModel: "jev-1.14.0" };
+  let held = null;
+  const fetchMock = createFetchMock([(url, options = {}) => {
+    if (!url.startsWith("/api/classifiers/jev")) return null;
+    const method = options.method || "GET";
+    if (method === "DELETE") return { ok: true, json: async () => ({ ...base, configured: false }) };
+    // A held read answers with the key still saved, as it was before the removal.
+    if (held) return new Promise(resolve => held.push(() => resolve({ ok: true, json: async () => ({ ...base }) })));
+    return { ok: true, json: async () => ({ ...base }) };
+  }]);
+  const skeleton = dom => allElements(dom.container).some(node => node.getAttribute?.("class") === "settings-skeleton");
+  try {
+    held = [];
+    let dom = await mountReact(React.createElement(JevProviderSettings), fetchMock);
+    // The first visit has nothing to show yet: a placeholder the height of the status line.
+    assert.equal(skeleton(dom), true);
+    assert.doesNotMatch(dom.text(), /No key saved|Key saved/);
+    await React.act(async () => held.shift()());
+    await dom.flush();
+    assert.match(dom.text(), /Key saved in the system keychain/);
+    assert.equal(skeleton(dom), false);
+    await dom.unmount();
+
+    dom = await mountReact(React.createElement(JevProviderSettings), fetchMock);
+    // The next visit shows the last answer before the read answers, with no placeholder.
+    assert.match(dom.text(), /Key saved in the system keychain/);
+    assert.equal(skeleton(dom), false);
+    assert.equal(held.length, 1);
+    await dom.click(dom.byText("Remove key"));
+    await answerConfirm(dom, true);
+    assert.match(dom.text(), /No key saved/);
+    await React.act(async () => held.shift()());
+    await dom.flush();
+    // The read began before the removal, so its answer doesn't bring the key back.
+    assert.match(dom.text(), /No key saved/);
+    await dom.unmount();
+
+    dom = await mountReact(React.createElement(JevProviderSettings), fetchMock);
+    assert.match(dom.text(), /No key saved/);
+    await dom.unmount();
+    for (const release of held.splice(0)) release();
+  } finally { forgetLastKnown("settings:"); }
+});
+
+async function mountLocalModelServers(keys = new Map(), { locked = false, unlisted = "" } = {}) {
+  const { default: LocalModelServerSettings } = await viteServer.ssrLoadModule("/src/components/LocalModelServerSettings.jsx");
   let profiles = [
     { name: "ollama", subscription: "openai_api", local: true, loopback: true, api_base_url: "http://127.0.0.1:11434/v1" },
     { name: "api", subscription: "openai_api" },
@@ -21455,6 +26378,10 @@ test("local model server settings list, check, add with a keychain key and remov
     if (url.startsWith("/api/provider/profiles") || url.startsWith("/api/rattish/secrets")) sent.push({ url, method, body });
     if (url === "/api/provider/profiles" && method === "GET") return { ok: true, json: async () => ({ profiles }) };
     if (url === "/api/provider/profiles" && method === "POST") {
+      if (body.api_base_url === "invalid") return { ok: false, status: 400, json: async () => ({ error: "Invalid server address." }) };
+      if (locked && body.api_key_source === "keychain") {
+        return { ok: false, status: 400, json: async () => ({ error: `Unlock the system keychain to use ${body.api_key_secret}.` }) };
+      }
       const warning = body.api_base_url.includes("192.168") ? "This server isn't on this computer." : undefined;
       profiles = [...profiles, { ...body, loopback: !warning, ...(warning ? { warning } : {}) }];
       return { ok: true, json: async () => ({ profile: body }) };
@@ -21469,10 +26396,38 @@ test("local model server settings list, check, add with a keychain key and remov
       profiles = profiles.filter(profile => `/api/provider/profiles/${profile.name}` !== url);
       return { ok: true, json: async () => ({ deleted: true }) };
     }
-    if (url === "/api/rattish/secrets") return { ok: true, json: async () => ({ saved: true }) };
+    if (url === "/api/rattish/secrets") {
+      if (method === "POST") {
+        if (keys.has(body.name) && body.replace !== true) {
+          const error = body.name === unlisted
+            ? `${body.name} is already in the keychain. Restore workflow-secrets.json in the data folder to use Replace, or choose another name.`
+            : `${body.name} is already saved.`;
+          return { ok: false, status: 409, json: async () => ({ error }) };
+        }
+        keys.set(body.name, body.value);
+      }
+      return { ok: true, json: async () => ({ secrets: [...keys.keys()].filter(name => name !== unlisted).map(name => ({ name })) }) };
+    }
     return null;
   }]);
   const dom = await mountReact(React.createElement(LocalModelServerSettings), fetchMock);
+  const submit = async () => {
+    const form = dom.first("form");
+    await React.act(async () => { await reactProps(form).onSubmit(testEvent(form)); });
+    await dom.flush();
+  };
+  return { dom, sent, submit, keys };
+}
+
+test("local model server settings list, check, add with a keychain key and remove servers", async () => {
+  const { isLoopbackAddress, keySecretName } = await viteServer.ssrLoadModule("/src/components/LocalModelServerSettings.jsx");
+  assert.equal(isLoopbackAddress("http://127.0.0.1:11434/v1"), true);
+  assert.equal(isLoopbackAddress("http://localhost:8080/v1"), true);
+  assert.equal(isLoopbackAddress("http://[::1]:1234/v1"), true);
+  assert.equal(isLoopbackAddress("http://192.168.1.20:11434/v1"), false);
+  assert.equal(isLoopbackAddress("http://127.0.0.1.example.com/v1"), false);
+  assert.equal(keySecretName("gpu-box"), "GPU_BOX_API_KEY");
+  const { dom, sent, submit, keys } = await mountLocalModelServers();
   try {
     await dom.flush();
     assert.match(dom.text(), /Local model servers/);
@@ -21483,10 +26438,7 @@ test("local model server settings list, check, add with a keychain key and remov
     assert.match(dom.text(), /Models: qwen3:8b, llama3\.2:latest/);
 
     // The default name is taken, so adding it again is refused before any request.
-    await React.act(async () => {
-      const form = allElements(dom.container).find(element => element.tagName === "FORM");
-      reactProps(form).onSubmit(testEvent(form));
-    });
+    await submit();
     assert.match(dom.text(), /named ollama already exists/);
 
     await dom.change(dom.byLabel("Local model server profile name"), "gpu-box");
@@ -21495,22 +26447,145 @@ test("local model server settings list, check, add with a keychain key and remov
     assert.equal(reactProps(dom.byLabel("Local model server API key")).type, "password");
     assert.equal(reactProps(dom.byText("Add server")).disabled, true);
     await dom.change(dom.byLabel("Local model server API key"), "fake-box-key-456");
-    await React.act(async () => {
-      const form = allElements(dom.container).find(element => element.tagName === "FORM");
-      reactProps(form).onSubmit(testEvent(form));
-    });
-    await dom.flush();
+    await submit();
     const posts = sent.filter(call => call.method === "POST" && !call.url.endsWith("/check"));
     assert.deepEqual(posts[0], { url: "/api/rattish/secrets", method: "POST", body: { name: "GPU_BOX_API_KEY", value: "fake-box-key-456" } });
-    assert.deepEqual(posts[1].body, { name: "gpu-box", subscription: "openai_api", local: true, api_base_url: "http://192.168.1.20:11434/v1", api_key_secret: "GPU_BOX_API_KEY" });
+    assert.deepEqual(posts[1].body, { name: "gpu-box", subscription: "openai_api", local: true, api_base_url: "http://192.168.1.20:11434/v1", api_key_secret: "GPU_BOX_API_KEY", api_key_source: "keychain" });
     assert.doesNotMatch(dom.text(), /fake-box-key-456/);
     assert.match(dom.text(), /On another computer/);
     assert.match(dom.text(), /didn't answer/);
 
-    const removeButtons = allElements(dom.container).filter(element => element.tagName === "BUTTON" && element.textContent === "Remove");
-    await dom.click(removeButtons[1]); await dom.flush();
+    const removeGpuBox = () => dom.click(allElements(dom.container).filter(element => element.tagName === "BUTTON" && element.textContent === "Remove")[1]);
+    // Remove asks first, naming the server, its address and where its saved key stays.
+    await removeGpuBox();
+    assert.equal(await confirmTone(dom), "danger");
+    assert.deepEqual(await answerConfirm(dom, false), {
+      confirmLabel: "Remove server",
+      message: "Remove the local model server gpu-box (http://192.168.1.20:11434/v1)? Agent nodes with profile: gpu-box stop passing their pre-run check until you add it again. Its saved key stays in Settings › Secrets.",
+    });
+    assert.equal(sent.some(call => call.method === "DELETE"), false, "Keep as is sends no DELETE");
+    assert.match(dom.text(), /192\.168\.1\.20:11434/);
+    await removeGpuBox();
+    await answerConfirm(dom, true);
     assert.ok(sent.some(call => call.method === "DELETE" && call.url === "/api/provider/profiles/gpu-box"));
     assert.doesNotMatch(dom.text(), /192\.168\.1\.20:11434/);
+
+    // Removing a profile leaves its workflow secret available for explicit reuse.
+    assert.match(dom.text(), /GPU_BOX_API_KEY is already saved/);
+    assert.equal(reactProps(dom.byText("Add server")).disabled, true);
+    await dom.change(dom.controlAfterLabel("Use saved key"), true);
+    await submit();
+    assert.match(dom.text(), /On another computer/);
+    assert.equal(sent.filter(call => call.url === "/api/rattish/secrets" && call.method === "POST").length, 1);
+    assert.equal(keys.get("GPU_BOX_API_KEY"), "fake-box-key-456");
+    assert.deepEqual(sent.filter(call => call.url === "/api/provider/profiles" && call.method === "POST").at(-1).body, posts[1].body);
+  } finally { await dom.unmount(); }
+});
+
+test("local model server skips the check when the saved key is locked", async () => {
+  const keys = new Map([["GPU_BOX_API_KEY", "fake-locked-key"]]);
+  const { dom, sent, submit } = await mountLocalModelServers(keys, { locked: true });
+  try {
+    await dom.change(dom.byLabel("Local model server profile name"), "gpu-box");
+    await dom.change(dom.byLabel("Local model server address"), "https://models.example.test/v1");
+    await dom.change(dom.controlAfterLabel("Use saved key"), true);
+    await submit();
+    assert.match(dom.text(), /Unlock the system keychain to use GPU_BOX_API_KEY/);
+    assert.deepEqual(sent.filter(call => call.method === "POST").map(call => call.url), ["/api/provider/profiles"]);
+    assert.doesNotMatch(dom.text() + JSON.stringify(sent), /fake-locked-key/);
+  } finally { await dom.unmount(); }
+});
+
+test("local model server can retry a failed profile save without resaving the key", async () => {
+  const { dom, sent, submit } = await mountLocalModelServers();
+  try {
+    await dom.change(dom.byLabel("Local model server profile name"), "gpu-box");
+    await dom.change(dom.byLabel("Local model server address"), "invalid");
+    await dom.change(dom.byLabel("Local model server API key"), "fake-first-key");
+    await submit();
+    assert.match(dom.text(), /Invalid server address/);
+    assert.match(dom.text(), /GPU_BOX_API_KEY is already saved/);
+    await dom.change(dom.controlAfterLabel("Use saved key"), true);
+    await dom.change(dom.byLabel("Local model server address"), "https://192.168.1.20/v1");
+    assert.equal(reactProps(dom.byText("Add server")).disabled, true);
+    await dom.change(dom.controlAfterLabel("Use saved key"), true);
+    await submit();
+    assert.match(dom.text(), /On another computer/);
+    assert.doesNotMatch(dom.text(), /Invalid server address|fake-first-key/);
+    assert.equal(sent.filter(call => call.url === "/api/rattish/secrets" && call.method === "POST").length, 1);
+    const profiles = sent.filter(call => call.url === "/api/provider/profiles" && call.method === "POST");
+    assert.equal(profiles.length, 2);
+    assert.equal(profiles[1].body.api_key_secret, "GPU_BOX_API_KEY");
+    assert.equal(profiles[1].body.api_key_source, "keychain");
+    assert.doesNotMatch(JSON.stringify(profiles), /fake-first-key/);
+  } finally { await dom.unmount(); }
+});
+
+test("local model server asks before using a key saved in another window during Add server", async () => {
+  const { dom, keys, sent, submit } = await mountLocalModelServers();
+  try {
+    await dom.change(dom.byLabel("Local model server profile name"), "gpu-box");
+    await dom.change(dom.byLabel("Local model server address"), "https://192.168.1.20/v1");
+    await dom.flush();
+    await dom.change(dom.byLabel("Local model server API key"), "fake-conflict");
+    keys.set("GPU_BOX_API_KEY", "fake-other-window");
+    await submit();
+    assert.equal(keys.get("GPU_BOX_API_KEY"), "fake-other-window");
+    assert.match(dom.text(), /GPU_BOX_API_KEY is already saved/);
+    assert.equal(reactProps(dom.byText("Add server")).disabled, true);
+    assert.equal(sent.some(call => call.url === "/api/provider/profiles" && call.method === "POST"), false);
+    await dom.change(dom.controlAfterLabel("Use saved key"), true);
+    await submit();
+    assert.match(dom.text(), /On another computer/);
+    assert.doesNotMatch(dom.text(), /fake-conflict|fake-other-window/);
+  } finally { await dom.unmount(); }
+});
+
+test("local model server shows recovery instructions when a conflicting key stays unlisted", async () => {
+  const unlisted = "GPU_BOX_API_KEY";
+  const keys = new Map([[unlisted, "fake-existing-key"]]);
+  const { dom, sent, submit } = await mountLocalModelServers(keys, { unlisted });
+  try {
+    await dom.change(dom.byLabel("Local model server profile name"), "gpu-box");
+    await dom.change(dom.byLabel("Local model server address"), "https://models.example.test/v1");
+    await dom.flush();
+    await dom.change(dom.byLabel("Local model server API key"), "fake-attempted-key");
+    await submit();
+    assert.match(dom.text(), /GPU_BOX_API_KEY is already in the keychain\. Restore workflow-secrets\.json/);
+    assert.doesNotMatch(dom.text(), /fake-existing-key|fake-attempted-key|Use saved key|Replace saved key/);
+    assert.equal(keys.get(unlisted), "fake-existing-key");
+    assert.deepEqual(sent.filter(call => call.method === "POST").map(call => call.url), ["/api/rattish/secrets"]);
+    assert.equal(sent.at(-1).method, "GET");
+    assert.equal(sent.at(-1).url, "/api/rattish/secrets");
+    await dom.change(dom.byLabel("Local model server profile name"), "another-server");
+    assert.doesNotMatch(dom.text(), /Restore workflow-secrets/);
+    assert.equal(dom.byLabel("Local model server API key").value, "");
+  } finally { await dom.unmount(); }
+});
+
+test("local model server replaces a saved workflow secret only after an explicit choice", async () => {
+  const keys = new Map([["GPU_BOX_API_KEY", "fake-original"]]);
+  const { dom, sent, submit } = await mountLocalModelServers(keys);
+  try {
+    await dom.change(dom.byLabel("Local model server profile name"), "gpu-box");
+    await dom.change(dom.byLabel("Local model server address"), "https://192.168.1.20/v1");
+    await dom.flush();
+    assert.match(dom.text(), /GPU_BOX_API_KEY is already saved/);
+    await submit();
+    assert.equal(sent.some(call => call.method === "POST"), false);
+    await dom.change(dom.controlAfterLabel("Replace saved key"), true);
+    assert.equal(reactProps(dom.byText("Add server")).disabled, true);
+    await dom.change(dom.byLabel("Local model server API key"), "fake-new-key");
+    await dom.change(dom.byLabel("Local model server profile name"), "gpu_box");
+    assert.equal(reactProps(dom.byText("Add server")).disabled, true);
+    await dom.change(dom.controlAfterLabel("Replace saved key"), true);
+    assert.equal(dom.byLabel("Local model server API key").value, "");
+    await dom.change(dom.byLabel("Local model server API key"), "fake-new-key");
+    await submit();
+    assert.equal(keys.get("GPU_BOX_API_KEY"), "fake-new-key");
+    assert.equal(sent.find(call => call.method === "POST").body.replace, true);
+    assert.match(dom.text(), /On another computer/);
+    assert.doesNotMatch(dom.text(), /fake-original|fake-new-key/);
   } finally { await dom.unmount(); }
 });
 
@@ -22099,6 +27174,60 @@ test("provider model checklist searches long model lists and says when none are 
   } finally { await dom.unmount(); }
 });
 
+function commitSettings(changes = {}) {
+  return { template: "Summary", defaultTemplate: "Summary", autoCommit: false, stripCoAuthors: false, ...changes };
+}
+
+test("commit settings wait for a successful retry and keep the saved values when a later refresh fails", async () => {
+  const { default: CommitMessageSettings } = await viteServer.ssrLoadModule("/src/components/CommitMessageSettings.jsx");
+  const capabilities = [{ id: "codex", available: true, models: [{ id: "sol" }, { id: "astra" }] }];
+  const saved = { provider: "codex", model: "astra", template: "Summary and changes", defaultTemplate: "Summary", autoCommit: true, stripCoAuthors: true };
+  const retry = Promise.withResolvers();
+  const failed = () => Response.json({ error: "Settings service unavailable" }, { status: 503 });
+  const reads = [failed(), new Response("invalid JSON"), retry.promise, failed()];
+  const fetchMock = createFetchMock([(url, options) => {
+    if (url !== "/api/provider/commit-settings") return null;
+    return options.method === "POST" ? Response.json({ saved: true }) : reads.shift();
+  }]);
+  const open = () => mountReact(React.createElement(CommitMessageSettings, { capabilities }), fetchMock);
+  let dom = await open();
+  const checkUnavailable = () => {
+    assert.ok(!allElements(dom.container).some(node => ["INPUT", "SELECT", "TEXTAREA"].includes(node.tagName)));
+    assert.doesNotMatch(dom.text(), /Reset commit template/);
+    assert.ok(!fetchMock.calls.some(call => call.options.method === "POST"));
+  };
+  const checkSaved = () => {
+    for (const [label, value] of [["Commit message provider", saved.provider], ["Commit message model", saved.model], ["Commit message template", saved.template]]) {
+      const field = reactProps(dom.byLabel(label));
+      assert.equal(field.value, value, label);
+      assert.equal(field.disabled, false, label);
+    }
+    for (const label of ["Auto commit changes", "Remove Co-authored-by lines"]) {
+      const box = reactProps(dom.byLabel(label));
+      assert.equal(box.checked, true, label);
+      assert.equal(box.disabled, false, label);
+    }
+  };
+  try {
+    assert.match(dom.text(), /Settings service unavailable/);
+    checkUnavailable();
+    await dom.click(dom.byExactText("Retry"));
+    assert.match(dom.text(), /Could not load commit settings/);
+    checkUnavailable();
+    await dom.click(dom.byExactText("Retry"));
+    checkUnavailable();
+    await React.act(() => retry.resolve(Response.json(saved)));
+    assert.doesNotMatch(dom.text(), /Settings service unavailable|Retry/);
+    checkSaved();
+    await dom.unmount();
+    dom = await open();
+    assert.match(dom.text(), /Could not refresh commit settings/);
+    assert.match(dom.text(), /Settings service unavailable/);
+    checkSaved();
+    assert.ok(!fetchMock.calls.some(call => call.options.method === "POST"));
+  } finally { await dom.unmount(); }
+});
+
 test("dedicated commit provider and model persist independently, report failures, and reset", async () => {
   const settings = await viteServer.ssrLoadModule("/src/components/CommitMessageSettings.jsx");
   let stored = {};
@@ -22114,7 +27243,7 @@ test("dedicated commit provider and model persist independently, report failures
       stored = JSON.parse(options.body);
       return { ok: true, json: async () => ({ saved: true }) };
     }
-    return { ok: true, json: async () => stored };
+    return { ok: true, json: async () => commitSettings(stored) };
   }]);
   let dom = await mountReact(React.createElement(settings.default, { capabilities: providerState.capabilities }), fetchMock);
   try {
@@ -22189,6 +27318,138 @@ test("voice tidy settings start from the default provider's fast model and expla
   } finally { await dom.unmount(); }
 });
 
+for (const refresh of ["delayed", "failed"]) {
+  test(`voice tidy keeps Codex selected through a ${refresh} model refresh`, async () => {
+    const settings = await viteServer.ssrLoadModule("/src/components/VoiceTidySettings.jsx");
+    const capabilities = [
+      { id: "claude_code", displayName: "Claude Code", available: true, models: [{ id: "sonnet", displayName: "Sonnet" }] },
+      { id: "codex", displayName: "Codex", available: true, models: [{ id: "gpt-6-astra", displayName: "Astra" }] },
+    ];
+    let stored = { enabled: true, provider: "claude_code", model: "" };
+    const saves = [];
+    const pending = Promise.withResolvers();
+    const resolved = (providerName, model, label) => Response.json({
+      ...stored, selection: { provider: stored.provider, providerName, available: true, model, label },
+    });
+    const reads = [resolved("Claude Code", "haiku", "Haiku")];
+    if (refresh === "failed") reads.push(Response.json({ error: "Could not load models" }, { status: 503 }));
+    reads.push(pending.promise);
+    const fetchMock = createFetchMock([(url, options) => {
+      if (!url.startsWith("/api/provider/voice-tidy")) return null;
+      if (options.method !== "POST") return reads.shift() ?? resolved("Codex", stored.model, "Astra");
+      const changes = JSON.parse(options.body);
+      saves.push(changes);
+      stored = { ...stored, model: "", ...changes };
+      return Response.json({ saved: true, ...stored });
+    }]);
+    const dom = await mountReact(React.createElement(settings.default, { capabilities }), fetchMock);
+    const model = () => dom.byLabel("Voice tidy model");
+    const checkUnavailable = async () => {
+      assert.equal(reactProps(dom.byLabel("Voice tidy provider")).value, "codex");
+      assert.equal(reactProps(model()).disabled, true);
+      assert.doesNotMatch(textOf(model()), /Sonnet|Haiku/);
+      assert.doesNotMatch(dom.text(), /What you dictate goes to Claude Code/);
+      await dom.change(model(), "sonnet");
+      assert.deepEqual(saves, [{ provider: "codex" }]);
+    };
+    try {
+      assert.match(dom.text(), /What you dictate goes to Claude Code/);
+      assert.match(textOf(model()), /Sonnet/);
+      await dom.change(dom.byLabel("Voice tidy provider"), "codex");
+      if (refresh === "failed") {
+        assert.match(dom.text(), /Could not load models/);
+        await checkUnavailable();
+        await dom.click(dom.byExactText("Retry"));
+        assert.doesNotMatch(dom.text(), /Could not load models/);
+      }
+      await checkUnavailable();
+      await React.act(() => pending.resolve(resolved("Codex", "gpt-6-luna", "GPT-6 Luna")));
+      assert.equal(reactProps(model()).disabled, false);
+      assert.match(textOf(model()), /Astra/);
+      assert.match(dom.text(), /What you dictate goes to Codex/);
+      await dom.change(model(), "gpt-6-astra");
+      assert.deepEqual(saves.at(-1), { provider: "codex", model: "gpt-6-astra" });
+      assert.equal(stored.provider, "codex");
+    } finally { await dom.unmount(); }
+  });
+}
+
+async function mountVoiceTidyFollowingDefault(fetchMock) {
+  const settings = await viteServer.ssrLoadModule("/src/components/VoiceTidySettings.jsx");
+  const capabilities = [
+    { id: "claude_code", displayName: "Claude Code", available: true, models: [{ id: "sonnet", displayName: "Sonnet" }] },
+    { id: "codex", displayName: "Codex", available: true, models: [{ id: "astra", displayName: "Astra" }] },
+  ];
+  function Harness() {
+    const [defaultProvider, setDefaultProvider] = React.useState("claude_code");
+    return React.createElement(React.Fragment, null,
+      React.createElement("button", { onClick: () => setDefaultProvider("codex") }, "Change default"),
+      React.createElement("button", { onClick: () => setDefaultProvider("claude_code") }, "Restore default"),
+      React.createElement(settings.default, { capabilities, defaultProvider }));
+  }
+  return mountReact(React.createElement(Harness), fetchMock);
+}
+
+test("voice tidy waits for the new default provider and rejects a mismatched selection", async () => {
+  const pending = Promise.withResolvers();
+  const claude = () => Response.json({ provider: "", model: "", selection: {
+    provider: "claude_code", available: true, providerName: "Claude Code", label: "Haiku",
+  } });
+  const dom = await mountVoiceTidyFollowingDefault(createFetchMock([
+    url => url.endsWith("defaultProvider=codex") ? pending.promise : claude(),
+  ]));
+  try {
+    assert.match(dom.text(), /What you dictate goes to Claude Code/);
+    await dom.click(dom.byText("Change default"));
+    assert.equal(reactProps(dom.byLabel("Voice tidy model")).disabled, true);
+    assert.doesNotMatch(dom.text(), /What you dictate goes to Claude Code/);
+    await React.act(() => pending.resolve(claude()));
+    assert.equal(reactProps(dom.byLabel("Voice tidy model")).disabled, true);
+    assert.doesNotMatch(dom.text(), /What you dictate goes to Claude Code/);
+    assert.match(dom.text(), /Retry/);
+  } finally { await dom.unmount(); }
+});
+
+test("voice tidy keeps the previous default unavailable when switching back through pending and failed reads", async () => {
+  const codexRetry = Promise.withResolvers();
+  const restored = Promise.withResolvers();
+  const retry = Promise.withResolvers();
+  const selection = (provider, providerName, label) => Response.json({
+    provider: "", model: "", selection: { provider, providerName, label, available: true },
+  });
+  const failed = () => Response.json({ error: "Could not load models" }, { status: 503 });
+  const reads = [selection("claude_code", "Claude Code", "Haiku"), failed(), codexRetry.promise, restored.promise, retry.promise];
+  const fetchMock = createFetchMock([() => reads.shift()]);
+  const dom = await mountVoiceTidyFollowingDefault(fetchMock);
+  const model = () => dom.byLabel("Voice tidy model");
+  const checkUnavailable = async () => {
+    assert.equal(reactProps(model()).disabled, true);
+    assert.doesNotMatch(textOf(model()), /Sonnet|Haiku|Astra/);
+    assert.doesNotMatch(dom.text(), /What you dictate goes to/);
+    await dom.change(model(), "sonnet");
+    assert.ok(!fetchMock.calls.some(call => call.options.method === "POST"));
+  };
+  try {
+    assert.match(dom.text(), /What you dictate goes to Claude Code/);
+    assert.match(textOf(model()), /Sonnet/);
+    await dom.click(dom.byText("Change default"));
+    await checkUnavailable();
+    await dom.click(dom.byExactText("Retry"));
+    await dom.click(dom.byText("Restore default"));
+    await checkUnavailable();
+    await React.act(() => codexRetry.resolve(selection("codex", "Codex", "Astra")));
+    await checkUnavailable();
+    await React.act(() => restored.resolve(failed()));
+    assert.match(dom.text(), /Could not load models/);
+    await checkUnavailable();
+    await dom.click(dom.byExactText("Retry"));
+    await checkUnavailable();
+    await React.act(() => retry.resolve(selection("claude_code", "Claude Code", "Sonnet")));
+    assert.equal(reactProps(model()).disabled, false);
+    assert.match(dom.text(), /Uses Sonnet\. What you dictate goes to Claude Code/);
+  } finally { await dom.unmount(); }
+});
+
 test("Remove Co-authored-by lines checkbox saves, survives a reload and says when agents' commits can't be checked", async () => {
   const settings = await viteServer.ssrLoadModule("/src/components/CommitMessageSettings.jsx");
   let stored = { stripCoAuthors: false };
@@ -22201,7 +27462,7 @@ test("Remove Co-authored-by lines checkbox saves, survives a reload and says whe
       stored = { ...stored, ...saves.at(-1) };
       return { ok: true, json: async () => ({ saved: true, ...stored }) };
     }
-    return { ok: true, json: async () => ({ ...stored, stripCoAuthorsStatus: status }) };
+    return { ok: true, json: async () => commitSettings({ ...stored, stripCoAuthorsStatus: status }) };
   }]);
   let dom = await mountReact(React.createElement(settings.default, { capabilities: [] }), fetchMock);
   try {
@@ -22242,7 +27503,7 @@ test("commit template drafts survive clear and type, persist on blur, and reset 
       if (!stored.template.trim()) stored.template = defaultTemplate;
       return { ok: true, json: async () => ({ saved: true, ...stored }) };
     }
-    return { ok: true, json: async () => ({ ...stored, defaultTemplate }) };
+    return { ok: true, json: async () => commitSettings({ ...stored, defaultTemplate }) };
   }]);
   let dom = await mountReact(React.createElement(settings.default, { capabilities: providerState.capabilities }), fetchMock);
   try {
@@ -22531,7 +27792,7 @@ test("auto commit checkbox persists and keeps its saved value on failure", async
       if (fail) return { ok: false, json: async () => ({ error: "Save failed" }) };
       stored = { ...stored, ...JSON.parse(options.body) };
     }
-    return { ok: true, json: async () => stored };
+    return { ok: true, json: async () => commitSettings(stored) };
   }]);
   const props = { capabilities: [] };
   let dom = await mountReact(React.createElement(settings.default, props), fetchMock);
@@ -22737,6 +27998,233 @@ function remProviderCapabilities({ codexOff = false } = {}) {
   ] };
 }
 
+function remProviderChecks() {
+  const { providers } = remProviderCapabilities();
+  providers[0].models.push({ id: "sonnet", displayName: "Sonnet" });
+  providers.push({ id: "cursor", displayName: "Cursor", available: true, discoveryStatus: "pending", models: [] });
+  const snapshot = createDeferred(), cursor = createDeferred(), refresh = createDeferred(), claude = createDeferred();
+  const reply = request => ({ ok: true, json: () => request.promise });
+  const snapshots = [snapshot, refresh];
+  const handle = url => {
+    if (url === "/api/provider/capabilities?snapshot=1") return reply(snapshots.shift());
+    if (url.startsWith("/api/provider/capabilities?provider=cursor")) return reply(cursor);
+    if (url === "/api/provider/capabilities?provider=claude_code&refresh=1") return reply(claude);
+    if (url === "/api/provider/capabilities?provider=codex&refresh=1") return { ok: true, json: async () => ({ providers }) };
+    return null;
+  };
+  return { handle, providers, snapshot, cursor, refresh, claude };
+}
+
+async function mountRemDefaults(thread) {
+  const { providers } = remProviderCapabilities();
+  const efforts = [{ id: "medium", displayName: "Medium" }, { id: "xhigh", displayName: "Extra high" }];
+  providers[1] = { ...providers[1], available: true, enabled: true, discoveryStatus: "ready", defaultModel: "mini", models: [
+    { id: "gpt-5", displayName: "GPT-5", defaultEffort: "medium", efforts },
+    { id: "mini", displayName: "Mini", defaultEffort: "medium", efforts },
+    { id: "basic", displayName: "Basic", efforts: [] },
+    { id: "gpt-6.1-terra", displayName: "GPT-6.1 Terra", efforts },
+    { id: "gpt-6.1-terra@fast", displayName: "GPT-6.1 Terra · Fast", efforts, baseModel: "gpt-6.1-terra", speed: "fast" },
+  ] };
+  const assistant = { provider: "codex", model: "gpt-5", effort: "xhigh", chatProvider: "codex", chatModel: "mini", chatEffort: "medium" };
+  const storage = { [settingsModule.SETTINGS_STORAGE_KEY]: JSON.stringify({ assistant }) };
+  if (thread) storage["gofer-flow-chat-threads"] = JSON.stringify([thread]);
+  function Harness() {
+    const { settings, changeSetting } = appSettingsModule.useAppSettings();
+    return React.createElement(React.Fragment, null,
+      thread && React.createElement(chatPaneModule.ChatPane, { width: 380, assistantDefaults: settings.assistant }),
+      React.createElement(settingsPopoverModule.default, {
+        open: true, initialCategory: "assistant", settings, onChange: changeSetting, onClose() {}, onResetAll() {},
+      }));
+  }
+  const desktop = { features: { get: async () => ({ "computer-use": true }) } };
+  const dom = await mountReact(React.createElement(Harness), createFetchMock([jsonResponse("/api/provider/capabilities", { providers })]), { storage, desktop });
+  const select = key => dom.byLabel(key === "model" ? "Default model" : "Default reasoning effort");
+  const saved = async () => {
+    await dom.flush(120);
+    return settingsModule.loadAppSettings().assistant;
+  };
+  return { dom, select, saved };
+}
+
+test("RT Computer Use saves Fast separately from effort and clears it on model change", async () => {
+  const { dom, saved } = await mountRemDefaults();
+  try {
+    await dom.flush();
+    await dom.change(dom.byLabel("RT Computer Use provider"), "codex");
+    await dom.change(dom.byLabel("RT Computer Use model"), "gpt-6.1-terra");
+    await dom.change(dom.byLabel("RT Computer Use reasoning effort"), "medium");
+    const fast = () => dom.byLabel("RT Computer Use speed: Fast");
+    await dom.click(fast());
+    const settings = await saved();
+    assert.equal(settings.computerModel, "gpt-6.1-terra@fast");
+    assert.equal(settings.computerEffort, "medium");
+    assert.equal(settings.model, "gpt-5");
+    assert.equal(reactProps(fast())["aria-pressed"], true);
+    assert.doesNotMatch(textOf(dom.container), /Ultrafast/);
+    await dom.click(dom.byLabel("RT Computer Use speed: Provider default"));
+    assert.equal((await saved()).computerModel, "gpt-6.1-terra");
+    await dom.click(fast());
+    await dom.change(dom.byLabel("RT Computer Use model"), "basic");
+    assert.equal((await saved()).computerModel, "basic");
+    assert.doesNotMatch(textOf(dom.container), /Higher speeds/);
+  } finally { await dom.unmount(); }
+});
+
+test("Settings › Rem groups provider, model and effort and saves only supported RT Computer Use choices", async () => {
+  const { dom, saved } = await mountRemDefaults();
+  const provider = () => dom.byLabel("RT Computer Use provider");
+  const model = () => dom.byLabel("RT Computer Use model");
+  const effort = () => dom.byLabel("RT Computer Use reasoning effort");
+  try {
+    await dom.flush();
+    for (const field of ["provider", "chatProvider", "computerProvider"]) {
+      const row = allElements(dom.container).find(node => node.getAttribute?.("data-setting-row") === field);
+      assert.equal(allElements(row).filter(node => node.tagName === "SELECT").length, 3);
+    }
+    assert.equal(reactProps(model()).disabled, true);
+    assert.equal(reactProps(effort()).disabled, true);
+    assert.equal(reactProps(effort()).value, "xhigh");
+    await dom.change(provider(), "codex");
+    assert.equal(reactProps(model()).value, "");
+    assert.equal(reactProps(effort()).disabled, false);
+    assert.deepEqual(effort().options.map(option => option.value), ["", "medium", "xhigh"]);
+    await dom.change(effort(), "medium");
+    assert.equal((await saved()).computerEffort, "medium", "an explicit choice can match today's default");
+    await dom.change(effort(), "");
+    assert.equal((await saved()).computerEffort, "");
+    await dom.change(effort(), "xhigh");
+    assert.equal((await saved()).computerEffort, "xhigh");
+    await dom.change(model(), "gpt-5");
+    await dom.dispatchWindow("raticode:providers-changed", { detail: { refresh: true } });
+    const refreshed = await saved();
+    assert.deepEqual([refreshed.computerProvider, refreshed.computerModel, refreshed.computerEffort], ["codex", "gpt-5", "xhigh"]);
+    await dom.change(model(), "basic");
+    assert.equal((await saved()).computerEffort, "");
+    assert.equal(reactProps(effort()).disabled, true);
+    assert.equal(effort().options[0].textContent, "Not supported");
+    await dom.change(model(), "mini");
+    await dom.change(effort(), "medium");
+    await dom.change(provider(), "claude_code");
+    const changed = await saved();
+    assert.deepEqual([changed.computerProvider, changed.computerModel, changed.computerEffort], ["claude_code", "", ""]);
+    assert.deepEqual([changed.model, changed.effort, changed.chatModel, changed.chatEffort], ["gpt-5", "xhigh", "mini", "medium"]);
+    await dom.change(dom.byLabel("Search settings"), "RT Computer Use effort");
+    assert.ok(effort());
+    await dom.change(provider(), "");
+    assert.equal(reactProps(effort()).value, "xhigh");
+  } finally { await dom.unmount(); }
+});
+
+test("Settings › Rem preserves explicit choices on refresh and resets only the defaults when switching providers", async () => {
+  const thread = { id: "existing", title: "Existing thread", scopeMode: "global", updatedAt: new Date().toISOString(),
+    provider: "codex", model: "mini", effort: "xhigh" };
+  const { dom, select, saved } = await mountRemDefaults(thread);
+  try {
+    await dom.click(dom.ancestor(dom.byText(thread.title), "BUTTON"));
+    await dom.dispatchWindow("raticode:providers-changed", { detail: { refresh: true } });
+    const before = await saved();
+    assert.ok(dom.fetchCalls.some(call => call.url === "/api/provider/capabilities?provider=codex&refresh=1"));
+    assert.deepEqual([before.provider, before.model, before.effort], ["codex", "gpt-5", "xhigh"]);
+    assert.equal(reactProps(select("model")).value, "gpt-5");
+    assert.equal(reactProps(select("effort")).value, "xhigh");
+
+    await dom.change(dom.byLabel("Default provider"), "claude_code");
+    const after = await saved();
+    assert.deepEqual([after.provider, after.model, after.effort], ["claude_code", "", ""]);
+    assert.equal(reactProps(select("model")).value, "");
+    assert.equal(select("model").options[0].textContent, "Automatic (opus)");
+    assert.deepEqual([after.chatProvider, after.chatModel, after.chatEffort], ["codex", "mini", "medium"]);
+    const picker = key => textOf(allElements(dom.container).find(node => node.getAttribute?.("data-picker-trigger") === key));
+    assert.deepEqual(["provider", "model", "effort"].map(picker), ["Codex", "Mini", "Extra high"]);
+    const existing = chatThreadsModule.loadChatThread(thread.id);
+    assert.deepEqual([existing.provider, existing.model, existing.effort], ["codex", "mini", "xhigh"]);
+  } finally { await dom.unmount(); }
+});
+
+test("Settings › Rem clears effort on a default model change even when the new model has no effort choices", async () => {
+  const { dom, select, saved } = await mountRemDefaults();
+  try {
+    await dom.change(select("model"), "mini");
+    assert.equal((await saved()).effort, "");
+    assert.equal(reactProps(select("effort")).value, "");
+    assert.equal(select("effort").options[0].textContent, "Default (Medium)");
+    await dom.change(select("effort"), "xhigh");
+    assert.equal((await saved()).effort, "xhigh");
+    await dom.change(select("model"), "basic");
+    const after = await saved();
+    assert.deepEqual([after.provider, after.model, after.effort], ["codex", "basic", ""]);
+    assert.equal(reactProps(select("effort")).disabled, true);
+    assert.equal(after.chatEffort, "medium");
+  } finally { await dom.unmount(); }
+});
+
+test("Settings › Rem keeps ready providers selectable while another check is pending or fails", async () => {
+  const checks = remProviderChecks();
+  function Harness() {
+    const [settings, setSettings] = React.useState(() => settingsModule.normalizeAppSettings({ assistant: { provider: "codex" } }));
+    return React.createElement(settingsPopoverModule.default, {
+      open: true, initialCategory: "assistant", settings, onClose() {}, onResetAll() {},
+      onChange: (key, value) => setSettings(current => settingsModule.updateSetting(current, key, value)),
+    });
+  }
+  const dom = await mountReact(React.createElement(Harness), createFetchMock([checks.handle]));
+  const labels = ["Default provider", "Rem chat provider"];
+  try {
+    for (const label of labels) assert.ok(reactProps(dom.byLabel(label)).disabled);
+    checks.snapshot.resolve({ providers: checks.providers });
+    await dom.flush();
+    assert.match(dom.text(), /Codex isn't installed on this computer/);
+    assert.equal(reactProps(dom.byLabel("Default provider")).value, "codex");
+    for (const label of labels) {
+      const select = dom.byLabel(label);
+      assert.equal(reactProps(select).disabled, false, label);
+      assert.match(textOf(select), /Cursor \(checking…\)/);
+      await dom.change(select, "claude_code");
+    }
+    await dom.dispatchWindow("raticode:providers-changed", { detail: { refresh: true } });
+    for (const label of labels) assert.equal(reactProps(dom.byLabel(label)).disabled, false);
+    checks.refresh.resolve({ providers: checks.providers });
+    await dom.flush();
+    for (const label of labels) {
+      assert.equal(reactProps(dom.byLabel(label)).disabled, false);
+      assert.match(textOf(dom.byLabel(label)), /Claude Code \(checking…\)/);
+    }
+    checks.claude.reject(new Error("Offline"));
+    await dom.flush();
+    for (const label of labels) {
+      const select = dom.byLabel(label);
+      assert.equal(reactProps(select).value, "claude_code");
+      assert.doesNotMatch(textOf(select), /Claude Code \(checking/);
+      assert.match(textOf(select), /Cursor \(checking/);
+    }
+    checks.cursor.reject(new Error("Offline"));
+    await dom.flush();
+    for (const label of labels) assert.doesNotMatch(textOf(dom.byLabel(label)), /checking/);
+  } finally { await dom.unmount(); }
+});
+
+test("Settings › Rem keeps saved choices and stops showing cancelled checks when a refresh snapshot fails", async () => {
+  const checks = remProviderChecks();
+  const assistant = { provider: "claude_code", model: "sonnet", chatProvider: "codex" };
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, initialCategory: "assistant", settings: settingsModule.normalizeAppSettings({ assistant }),
+    onChange() { assert.fail("a provider check cannot change a setting"); }, onClose() {}, onResetAll() {},
+  }), createFetchMock([checks.handle]));
+  try {
+    checks.snapshot.resolve({ providers: checks.providers });
+    await dom.flush();
+    assert.match(textOf(dom.byLabel("Default provider")), /Cursor \(checking/);
+    await dom.dispatchWindow("raticode:providers-changed", { detail: { refresh: true } });
+    checks.refresh.reject(new Error("Offline"));
+    await dom.flush();
+    assert.doesNotMatch(textOf(dom.byLabel("Default provider")), /checking/);
+    assert.equal(reactProps(dom.byLabel("Default provider")).disabled, false);
+    assert.equal(reactProps(dom.byLabel("Rem chat provider")).value, "codex");
+    assert.match(dom.text(), /Codex isn't installed on this computer/);
+    assert.match(dom.text(), /Sonnet/);
+  } finally { await dom.unmount(); }
+});
+
 test("Settings › Rem shows Rem's saved provider when it isn't installed instead of the first available one", async () => {
   const props = (assistant) => ({
     open: true, initialCategory: "assistant", settings: settingsModule.normalizeAppSettings({ assistant }),
@@ -22850,6 +28338,73 @@ test("Settings rows name and describe their controls by the row's label and desc
   } finally { await browser.unmount(); }
 });
 
+// Unlike the test DOM's plain keyDown, run window capture before the field and
+// fire blur synchronously, while the key handler's state updates are still queued.
+async function pressSettingKey(input, key) {
+  const blur = input.blur;
+  input.blur = () => {
+    blur.call(input);
+    reactProps(input).onBlur(testEvent(input));
+  };
+  try {
+    await React.act(async () => {
+      const event = testEvent(input, { key, stopPropagation() { this.stopped = true; } });
+      const listeners = document.listeners.keydown ?? [];
+      for (const listener of listeners) if (document.captureListeners?.has(listener)) listener(event);
+      reactProps(input).onKeyDown(event);
+      if (!event.stopped) {
+        for (const listener of listeners) if (!document.captureListeners?.has(listener)) listener(event);
+      }
+    });
+  } finally { input.blur = blur; }
+}
+
+for (const [kind, row, draft] of [["text", "homepage", "https://example.org/"], ["number", "discardAfterMinutes", "9"]]) {
+  test(`Settings Escape discards a ${kind} edit without saving and the next Escape closes Settings`, async () => {
+    const changes = [];
+    let closed = 0;
+    const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+      open: true, initialCategory: "browser", settings: settingsModule.normalizeAppSettings({}),
+      onChange: (...args) => changes.push(args), onClose: () => { closed += 1; }, onResetAll() {},
+    }), createFetchMock([]));
+    try {
+      const setting = allElements(dom.container).find(el => el.getAttribute("data-setting-row") === row);
+      const input = allElements(setting).find(el => el.tagName === "INPUT");
+      const saved = input.value;
+      await dom.focus(input);
+      await dom.change(input, "");
+      await dom.change(input, draft);
+      assert.equal(input.value, draft);
+      await pressSettingKey(input, "Escape");
+      assert.deepEqual(changes, []);
+      assert.equal(input.value, saved);
+      assert.notEqual(document.activeElement, input);
+      assert.equal(closed, 0);
+      await dom.dispatchWindow("keydown", { key: "Escape", target: document.body });
+      assert.equal(closed, 1);
+    } finally { await dom.unmount(); }
+  });
+}
+
+test("Terminal line height accepts a fractional edit on Enter", async () => {
+  const changes = [];
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, initialCategory: "terminal", settings: settingsModule.normalizeAppSettings({}),
+    onChange: (key, value) => changes.push([key, value]), onClose() {}, onResetAll() {},
+  }), createFetchMock([]));
+  try {
+    const row = allElements(dom.container).find(el => el.getAttribute("data-setting-row") === "lineHeight");
+    const input = allElements(row).find(el => el.tagName === "INPUT");
+    await dom.focus(input);
+    await dom.change(input, "");
+    assert.equal(input.value, "");
+    await dom.change(input, "1.35");
+    assert.deepEqual(changes, []);
+    await pressSettingKey(input, "Enter");
+    assert.deepEqual(changes, [["terminal.lineHeight", 1.35]]);
+  } finally { await dom.unmount(); }
+});
+
 test("Rem settings point to the worker limit in Settings > Computers and set command slots", async () => {
   const changes = [];
   const props = {
@@ -22883,7 +28438,7 @@ test("Rem settings point to the worker limit in Settings > Computers and set com
   assert.doesNotMatch(off, /Test runs at once/);
 });
 
-function selfWorkFixture({ board = true, enabled = true, maxThreads = 2, autoPull = false, revision = 3 } = {}) {
+function selfWorkFixture({ board = true, enabled = true, maxThreads = 2, autoPull = false, revision = 3, retryBlocked } = {}) {
   const report = { since: "2026-11-10T10:00:00Z", updated_at: "2026-11-10T11:00:00Z", unseen: false, summary: "Researched 1 project.",
     tickets_added: [], duplicates_merged: [], notes: [],
     work_done: [{ ticket_id: "", title: "Research new features for app", state: "researched", summary: "Found 1 idea: Voice shortcuts.", thread_id: "t1", at: "2026-11-10T11:00:00Z" }] };
@@ -22895,7 +28450,7 @@ function selfWorkFixture({ board = true, enabled = true, maxThreads = 2, autoPul
       projects: [{ root: "/work/app", name: "app", available: true }, { root: "/work/site", name: "site", available: true }],
     },
     self_work: {
-      settings: { enabled, max_threads: maxThreads, auto_pull_backlog: autoPull, idle_minutes: 15, revision },
+      settings: { enabled, max_threads: maxThreads, auto_pull_backlog: autoPull, idle_minutes: 15, revision, ...(retryBlocked === undefined ? {} : { retry_blocked: retryBlocked }) },
       limits: { max_threads_min: 1, max_threads_max: 16 },
       state: { mode: enabled ? "waiting" : "off", active_threads: 0, thread_limit: maxThreads, todo_remaining: 0, proposals_waiting: 0, assigned_projects: 1, outside_projects: 0, board_enabled: board, activity: [], last_prompt_at: "", starts_at: "x", detail: "" },
       report,
@@ -22930,6 +28485,20 @@ test("A Rem's self-work is set up in its settings pane and saves to Rem's backen
     const threads = allElements(section).find(el => el.tagName === "INPUT" && el.getAttribute("type") !== "checkbox");
     await dom.focus(threads);
     await dom.change(threads, "");
+    await dom.blur(threads);
+    assert.equal(threads.value, "2");
+    await dom.focus(threads);
+    await dom.change(threads, "0");
+    await pressSettingKey(threads, "Enter");
+    assert.equal(threads.value, "2");
+    assert.match(textOf(section), /whole number from 1 to 16/);
+    await dom.focus(threads);
+    await dom.change(threads, "9");
+    await pressSettingKey(threads, "Escape");
+    assert.equal(threads.value, "2");
+    assert.ok(!fetchMock.calls.some(call => call.options.method === "PUT"));
+    await dom.focus(threads);
+    await dom.change(threads, "");
     assert.equal(threads.value, "");
     await dom.change(threads, "4");
     await dom.blur(threads);
@@ -22943,6 +28512,39 @@ test("A Rem's self-work is set up in its settings pane and saves to Rem's backen
     for (let attempt = 0; attempt < 30 && !sent(call => call.url === "/api/rem/kanban/participant?only=self_work"); attempt += 1) await dom.flush();
     const participant = sent(call => call.url === "/api/rem/kanban/participant?only=self_work");
     assert.deepEqual(JSON.parse(participant.options.body), { participant_id: "rem", projects: ["/work/app", "/work/site"], expected_revision: 4 });
+  } finally { await dom.unmount(); }
+});
+
+test("Retry blocked tasks is a self-work switch, on by default, that saves to Rem's backend; an older backend shows none", async () => {
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/rem/kanban?only=self_work", selfWorkFixture({ retryBlocked: true })),
+    jsonResponse("/api/rem/kanban/settings?only=self_work", selfWorkFixture({ retryBlocked: false, revision: 4 }), { method: "PUT" }),
+  ]);
+  const section = dom => allElements(dom.container).find(node => node.getAttribute?.("data-testid") === "self-work-settings");
+  const toggle = dom => allElements(section(dom) || dom.container).find(el => el.getAttribute?.("aria-label") === "Retry blocked tasks");
+  const hint = dom => allElements(dom.container).find(el => el.getAttribute?.("data-testid") === "self-work-retry-blocked-hint");
+  const until = async (dom, predicate) => { for (let attempt = 0; attempt < 60 && !predicate(); attempt += 1) { await dom.wait(5); await dom.flush(); } };
+  let dom = await mountReact(React.createElement(selfWorkSettingsModule.default, {}), fetchMock);
+  try {
+    await until(dom, () => toggle(dom));
+    assert.equal(toggle(dom).getAttribute("aria-checked"), "true");
+    assert.match(textOf(hint(dom)), /blocked in the last 24 hours, at most twice each/);
+    await dom.click(toggle(dom));
+    assert.equal(toggle(dom).getAttribute("aria-checked"), "false", "the switch moves at once");
+    const put = () => fetchMock.calls.find(call => call.url === "/api/rem/kanban/settings?only=self_work" && call.options.method === "PUT");
+    await until(dom, () => put());
+    assert.deepEqual(JSON.parse(put().options.body), { retry_blocked: false, expected_revision: 3 });
+    await until(dom, () => /^Off:/.test(textOf(hint(dom))));
+    assert.match(textOf(hint(dom)), /^Off: Rem leaves its blocked tasks as they are/);
+  } finally { await dom.unmount(); }
+  // A backend without the setting sends no retry_blocked, so there is no switch to show.
+  dom = await mountReact(React.createElement(selfWorkSettingsModule.default, {}), createFetchMock([
+    jsonResponse("/api/rem/kanban?only=self_work", selfWorkFixture()),
+  ]));
+  try {
+    await until(dom, () => section(dom));
+    assert.ok(section(dom));
+    assert.equal(toggle(dom), undefined);
   } finally { await dom.unmount(); }
 });
 
@@ -23249,6 +28851,77 @@ test("Settings > Rem asks before self-work may approve its own tickets, and an o
   } finally { await dom.unmount(); }
 });
 
+function assertPictureChoice(form, color) {
+  const group = allElements(form).find(node => node.getAttribute("role") === "radiogroup");
+  const legend = allElements(group.parentNode).find(node => node.tagName === "LEGEND");
+  assert.equal(textOf(legend), `Picture ${color}`);
+  const radios = allElements(group).filter(node => node.getAttribute("role") === "radio");
+  const selected = radios.find(node => node.getAttribute("aria-label") === color.toLowerCase());
+  assert.ok(selected);
+  for (const radio of radios) {
+    assert.equal(radio.getAttribute("aria-checked"), String(radio === selected));
+    assert.equal(radio.getAttribute("tabindex"), radio === selected ? "0" : "-1");
+    const checks = allElements(radio).filter(node => node.getAttribute("class")?.includes("lucide-check"));
+    assert.equal(checks.length, radio === selected ? 1 : 0);
+    if (radio === selected) assert.equal(checks[0].getAttribute("aria-hidden"), "true");
+  }
+}
+
+test("Add a Rem balances twelve accepted pictures and keeps the draft across listing refreshes", async () => {
+  const { default: RemsSettings } = await viteServer.ssrLoadModule("/src/components/RemsSettings.jsx");
+  const pictures = ["teal", "amber", "rose", "violet", "lime", "sky", "coral", "slate"];
+  const first = { id: "rem", name: "Rem", picture: "rem", default: true };
+  let listing = { pictures, rems: [first], revision: 0, suggested_name: "Rat1" };
+  const saved = [];
+  const fetchMock = createFetchMock([(url, options) => {
+    if (url !== "/api/rem/rems") return null;
+    if (options.method === "POST") {
+      const body = JSON.parse(options.body);
+      saved.push(body);
+      const added = { id: `rat-${saved.length}`, name: body.suggested_name, picture: body.picture };
+      listing = { ...listing, rems: [...listing.rems, added], revision: listing.revision + 1, suggested_name: `Rat${saved.length + 1}` };
+    }
+    return { ok: true, status: 200, json: async () => listing };
+  }]);
+  const dom = await mountReact(React.createElement(RemsSettings), fetchMock);
+  const open = () => dom.click(allElements(dom.container).find(node => node.getAttribute?.("id") === "settings-rems-add"));
+  const form = () => allElements(dom.container).find(node => node.tagName === "FORM");
+  const picture = color => allElements(form()).find(node => node.getAttribute?.("aria-label") === color);
+  const submit = async () => {
+    await React.act(async () => { reactProps(form()).onSubmit({ preventDefault() {} }); });
+    await dom.flush();
+  };
+  try {
+    await dom.flush();
+    for (let i = 0; i < 12; i++) {
+      await open();
+      await submit();
+    }
+    assert.deepEqual(saved.map(body => body.picture).slice(0, 8).sort(), [...pictures].sort());
+    for (const color of pictures) assert.ok([1, 2].includes(saved.filter(body => body.picture === color).length));
+
+    const teal = { id: "pax", name: "Pax", picture: "teal" };
+    listing = { pictures: ["teal", "amber"], rems: [first, teal], revision: 13, suggested_name: "Juno" };
+    await dom.flush(10000);
+    await open();
+    assertPictureChoice(form(), "Amber");
+    const amber = { id: "cody", name: "Cody", picture: "amber" };
+    listing = { ...listing, rems: [first, teal, amber, { ...amber, id: "kit", name: "Kit" }], revision: 14, suggested_name: "Milo" };
+    await dom.flush(10000);
+    assertPictureChoice(form(), "Amber");
+    await dom.keyDown(picture("amber"), "ArrowRight");
+    assert.equal(document.activeElement, picture("teal"));
+    assertPictureChoice(form(), "Teal");
+    listing = { ...listing, rems: [first, teal], revision: 15 };
+    await dom.flush(10000);
+    assertPictureChoice(form(), "Teal");
+    await submit();
+    assert.equal(saved.at(-1).revision, 15);
+    assert.equal(saved.at(-1).picture, "teal");
+    assert.equal(saved.at(-1).suggested_name, "Juno");
+  } finally { await dom.unmount(); }
+});
+
 // One added Rem's profile in its settings pane, read from the Rems listing as the pane reads
 // it, with the Rems list from Settings › Rem below it when [withList].
 async function remProfileHarness(id, { withList = false } = {}) {
@@ -23343,6 +29016,195 @@ test("The side pane shows an added Rem's own objectives, globally and per projec
   } finally { await dom.unmount(); }
 });
 
+async function mountRemTextFields() {
+  const listing = (revision, name, instructions) => ({ revision, pictures: ["teal"], rems: [{ id: "pax", name, picture: "teal", instructions }] });
+  let saved = listing(4, "Pax", "Review tests");
+  const patches = [];
+  const fetchMock = createFetchMock([(url, options) => {
+    if (url === "/api/rem/rems/pax" && options.method === "PATCH") {
+      const { revision, ...change } = JSON.parse(options.body);
+      patches.push({ revision, ...change });
+      if (revision !== saved.revision) return { ok: false, status: 400, json: async () => ({ detail: "The Rems changed." }) };
+      if (change.name) change.name = change.name.replace(/^@+/, "");
+      saved = { ...saved, revision: revision + 1, rems: [{ ...saved.rems[0], ...change }] };
+    } else if (url !== "/api/rem/rems") return null;
+    return { ok: true, status: 200, json: async () => saved };
+  }]);
+  const dom = await mountReact(React.createElement(await remProfileHarness("pax")), fetchMock);
+  const field = id => allElements(dom.container).find(el => el.getAttribute?.("id") === id);
+  for (let i = 0; i < 30 && !field("rem-for-pax"); i++) await dom.wait(5);
+  return { dom, patches, field, name: field("rem-name-pax"), about: field("rem-for-pax"),
+    refresh: (revision, name, instructions) => { saved = listing(revision, name, instructions); } };
+}
+
+test("A Rem rename to @Finn keeps the raw draft until the reply and accepts Finn without a second write", async () => {
+  const { dom, patches, refresh, name } = await mountRemTextFields();
+  try {
+    await dom.focus(name);
+    await dom.change(name, "");
+    await dom.change(name, "@Finn");
+    assert.equal(name.value, "@Finn");
+    assert.deepEqual(patches, []);
+    await dom.blur(name);
+    assert.equal(name.value, "Finn");
+    assert.doesNotMatch(textOf(dom.container), /Name changed elsewhere|Name not saved|Save draft/);
+    await dom.focus(name);
+    await dom.blur(name);
+    await dom.flush(10000);
+    assert.deepEqual(patches, [{ name: "@Finn", revision: 4 }]);
+    refresh(6, "Kit", "Review tests");
+    await dom.flush(10000);
+    assert.equal(name.value, "Kit", "the acknowledged draft no longer masks a new name");
+  } finally { await dom.unmount(); }
+});
+
+test("A refresh that matches a Rem draft exactly or after trimming cannot acknowledge it", async () => {
+  const { dom, patches, refresh, about } = await mountRemTextFields();
+  try {
+    await dom.focus(about);
+    await dom.change(about, "Review docs ");
+    refresh(5, "Pax", "Review docs");
+    await dom.flush(10000);
+    assert.equal(about.value, "Review docs ");
+    refresh(6, "Pax", "Investigate testing");
+    await dom.flush(10000);
+    assert.equal(about.value, "Review docs ");
+    assert.match(textOf(dom.container), /Investigate testing/);
+    await dom.change(about, "Review docs now");
+    refresh(7, "Pax", "Review docs now");
+    await dom.flush(10000);
+    refresh(8, "Pax", "Check the tests");
+    await dom.flush(10000);
+    await dom.blur(about);
+    assert.equal(about.value, "Review docs now");
+    assert.match(textOf(dom.container), /Check the tests/);
+    assert.deepEqual(patches, []);
+  } finally { await dom.unmount(); }
+});
+
+test("A rejected Rem instructions save stays visibly unsaved across polls until a deliberate retry succeeds", async () => {
+  const { dom, patches, refresh, about } = await mountRemTextFields();
+  try {
+    await dom.focus(about);
+    await dom.change(about, "Review docs ");
+    refresh(5, "Kit", "Review tests");
+    await dom.blur(about);
+    assert.deepEqual(patches, [{ instructions: "Review docs", revision: 4 }]);
+    assert.match(textOf(dom.container), /Instructions not saved/);
+    refresh(6, "Ash", "Review tests");
+    await dom.flush(10000);
+    assert.equal(about.value, "Review docs ");
+    assert.match(textOf(dom.container), /Instructions not saved/);
+    await dom.focus(about);
+    await dom.blur(about);
+    assert.equal(patches.length, 1);
+    await dom.click(dom.byText("Try again"));
+    assert.deepEqual(patches[1], { instructions: "Review docs", revision: 6 });
+    assert.equal(about.value, "Review docs");
+    assert.doesNotMatch(textOf(dom.container), /Instructions not saved|Try again/);
+    refresh(8, "Ash", "Review the CLI");
+    await dom.flush(10000);
+    assert.equal(about.value, "Review the CLI");
+  } finally { await dom.unmount(); }
+});
+
+test("Discarding a rejected Rem draft restores the saved name without sending another change", async () => {
+  const { dom, patches, refresh, name } = await mountRemTextFields();
+  try {
+    await dom.focus(name);
+    await dom.change(name, "Finn");
+    refresh(5, "Pax", "Review docs");
+    await dom.blur(name);
+    await dom.flush(10000);
+    assert.match(textOf(dom.container), /Name not saved/);
+    await dom.click(dom.byText("Discard draft"));
+    assert.equal(name.value, "Pax");
+    assert.deepEqual(patches, [{ name: "Finn", revision: 4 }]);
+    assert.doesNotMatch(textOf(dom.container), /Name not saved|Try again/);
+  } finally { await dom.unmount(); }
+});
+
+test("An added Rem's text fields follow refreshes, keep conflicting drafts and only replace the version shown", async () => {
+  const { dom, patches, refresh, field, name, about } = await mountRemTextFields();
+  const conflict = input => field(input.getAttribute("aria-describedby"));
+  const choose = (input, label) => dom.click(allElements(conflict(input)).find(el => el.tagName === "BUTTON" && textOf(el) === label));
+  try {
+    await dom.focus(about);
+    assert.equal(about.value, "Review tests");
+    refresh(5, "Kit", "Review docs");
+    await dom.flush(10000);
+    assert.equal(about.value, "Review docs");
+    assert.equal(name.value, "Kit");
+    await dom.blur(about);
+    assert.deepEqual(patches, []);
+
+    await dom.focus(name);
+    await dom.change(name, "");
+    await dom.change(name, "Finn");
+    refresh(6, "Ash", "Review docs");
+    await dom.flush(10000);
+    assert.equal(name.value, "Finn");
+    assert.match(textOf(conflict(name)), /Ash/);
+    await dom.blur(name);
+    await dom.focus(about);
+    await dom.change(about, "Review the Android app");
+    refresh(7, "Ash", "Review the website");
+    await dom.flush(10000);
+    assert.equal(about.value, "Review the Android app");
+    assert.match(textOf(conflict(about)), /Review the website/);
+    await dom.blur(about);
+    await choose(name, "Keep saved");
+    assert.equal(name.value, "Ash");
+    assert.deepEqual(patches, []);
+
+    // A change on the phone beats this click to the server. The refusal refreshes the comparison.
+    refresh(8, "Ash", "Review the CLI");
+    await choose(about, "Save draft");
+    await dom.flush();
+    assert.deepEqual(patches, [{ instructions: "Review the Android app", revision: 7 }]);
+    assert.equal(about.value, "Review the Android app");
+    assert.match(textOf(conflict(about)), /Review the CLI/);
+    await choose(about, "Save draft");
+    assert.deepEqual(patches[1], { instructions: "Review the Android app", revision: 8 });
+    assert.equal(about.getAttribute("aria-describedby"), null);
+    refresh(10, "Ash", "Review tests");
+    await dom.flush(10000);
+    assert.equal(about.value, "Review tests");
+    await dom.blur(about);
+    assert.equal(patches.length, 2);
+  } finally { await dom.unmount(); }
+});
+
+test("A queued Rem text save cannot use a newer revision that changed the same field", async () => {
+  const listing = (revision, name) => ({ revision, pictures: ["teal", "amber"], rems: [{ id: "pax", name, picture: "teal" }] });
+  let saved = listing(4, "Pax");
+  const picture = createDeferred();
+  const patches = [];
+  const fetchMock = createFetchMock([(url, options) => {
+    if (url === "/api/rem/rems") return { ok: true, status: 200, json: async () => saved };
+    if (url !== "/api/rem/rems/pax" || options.method !== "PATCH") return null;
+    const body = JSON.parse(options.body);
+    patches.push(body);
+    if (body.picture) return picture.promise;
+    return { ok: false, status: 400, json: async () => ({ detail: "The Rems changed." }) };
+  }]);
+  const dom = await mountReact(React.createElement(await remProfileHarness("pax")), fetchMock);
+  const find = (key, value) => allElements(dom.container).find(el => el.getAttribute?.(key) === value);
+  try {
+    for (let i = 0; i < 30 && !find("id", "rem-name-pax"); i++) await dom.wait(5);
+    const name = find("id", "rem-name-pax");
+    await dom.click(find("aria-label", "amber"));
+    await dom.change(name, "Finn");
+    await dom.blur(name);
+    saved = listing(6, "Kit");
+    await React.act(async () => { picture.resolve({ ok: true, status: 200, json: async () => saved }); });
+    await dom.flush();
+    assert.deepEqual(patches, [{ picture: "amber", revision: 4 }]);
+    assert.equal(name.value, "Finn");
+    assert.match(textOf(dom.container), /Kit/);
+  } finally { await dom.unmount(); }
+});
+
 test("An added Rem's settings pane shows a change before the backend answers and sends the next with the newest revision", async () => {
   const rem = (id, name, picture, fields = {}) => ({ id, name, picture, default: id === "rem", instructions: "", projects: [], max_threads: 2,
     self_work: { enabled: false, auto_pull_backlog: false }, config: {}, running: 0, ...fields });
@@ -23366,8 +29228,9 @@ test("An added Rem's settings pane shows a change before the backend answers and
   const until = async predicate => { for (let attempt = 0; attempt < 60 && !predicate(); attempt += 1) { await dom.wait(5); await dom.flush(); } };
   try {
     await until(() => profile());
+    assertPictureChoice(profile(), "Teal");
     await dom.click(picture("amber"));
-    assert.equal(picture("amber").getAttribute("aria-checked"), "true", "the picture changes at once");
+    assertPictureChoice(profile(), "Amber");
     const about = allElements(profile()).find(el => el.tagName === "TEXTAREA");
     await dom.change(about, "Reviews security.");
     await dom.blur(about);
@@ -23378,9 +29241,139 @@ test("An added Rem's settings pane shows a change before the backend answers and
     assert.deepEqual(JSON.parse(patches()[1].options.body), { instructions: "Reviews security.", revision: 5 }, "sent with the revision the first change left");
     answers[1].resolve({ ok: true, status: 200, json: async () => listing(6, { picture: "amber", instructions: "Reviews security." }) });
     await until(() => patches().length === 2 && !allElements(dom.container).some(el => el.getAttribute?.("role") === "alert"));
-    assert.equal(picture("amber").getAttribute("aria-checked"), "true");
+    assertPictureChoice(profile(), "Amber");
   } finally { await dom.unmount(); }
 });
+test("Removing an added Rem asks with its open tickets, tasks, objectives, projects and self-work, leaving out what it has none of", async () => {
+  const rem = (id, name, fields = {}) => ({ id, name, picture: "teal", default: id === "rem", instructions: "", projects: [], max_threads: 2,
+    self_work: { enabled: false }, config: {}, running: 0, open_tickets: 0, open_objectives: 0, ...fields });
+  const listing = { revision: 2, rems: [rem("rem", "Rem"),
+    rem("hamtaro-1a2b", "Hamtaro", { projects: ["/work/a", "/work/b"], self_work: { enabled: true }, open_tickets: 3, tasks: 2, open_objectives: 5 }),
+    rem("pax-9f00", "Pax", { projects: ["/work/a"], open_tickets: 1 })], projects: [], pictures: ["teal"], accounts: [], providers: [], former: {} };
+  const cases = [
+    ["hamtaro-1a2b", "Hamtaro", [/Its 3 open tickets, 2 tasks and 5 objectives go to Rem\./, /Its list of 2 projects and its self-work settings are deleted and won't come back if you add a Rem with this name again\./], null],
+    // No tasks, objectives or self-work: those parts are left out.
+    ["pax-9f00", "Pax", [/Its 1 open ticket goes to Rem\./, /Its list of 1 project is deleted/], /task|objective|self-work/],
+  ];
+  for (const [id, name, expected, absent] of cases) {
+    const fetchMock = createFetchMock([
+      jsonResponse("/api/rem/rems", listing),
+      url => url.startsWith("/api/provider/capabilities") ? { ok: true, status: 200, json: async () => ({ providers: [] }) } : null,
+    ]);
+    const dom = await mountReact(React.createElement(await remProfileHarness(id)), fetchMock);
+    const find = predicate => allElements(dom.container).find(predicate);
+    try {
+      for (let attempt = 0; attempt < 60 && !find(el => el.getAttribute?.("data-testid") === "rem-profile"); attempt += 1) { await dom.wait(5); await dom.flush(); }
+      await dom.click(find(el => el.tagName === "BUTTON" && textOf(el) === `Remove ${name}…`));
+      const confirm = find(el => el.getAttribute?.("data-testid") === "rem-remove-confirm");
+      assert.ok(confirm, "Remove asks first");
+      const words = textOf(confirm);
+      assert.ok(words.startsWith(`Remove ${name}? `), words);
+      for (const part of expected) assert.match(words, part);
+      if (absent) assert.doesNotMatch(words, absent);
+      assert.match(words, /Running work finishes, and old messages keep its name\./);
+      // The button says whom it removes.
+      assert.ok(allElements(confirm).some(el => el.tagName === "BUTTON" && textOf(el) === `Remove ${name}`));
+    } finally { await dom.unmount(); }
+  }
+});
+test("An added Rem's What it's for says which Rem gets the tickets it files, as the backend reads it, and changes after a save", async () => {
+  const rem = (id, name, fields = {}) => ({ id, name, picture: "teal", default: id === "rem", instructions: "", projects: [], max_threads: 2,
+    self_work: { enabled: false }, config: {}, running: 0, open_tickets: 0, open_objectives: 0, tickets_go_to: null, ...fields });
+  const listing = (revision, pax = {}) => ({ revision, rems: [rem("rem", "Rem"),
+    rem("cody-f70f", "Cody", { instructions: "Security reviews that create tickets for Rem to handle.", tickets_go_to: "rem" }),
+    rem("pax-9f00", "Pax", { instructions: "Security review. File findings on the board; Rem fixes them.", ...pax })],
+  projects: [], pictures: ["teal"], accounts: [], providers: [], former: {} });
+  for (const [id, expected] of [["cody-f70f", "Tickets it files go to Rem."],
+    ["pax-9f00", "No Rem named: tickets it files stay with it, or go to a Rem that has their project."]]) {
+    const fetchMock = createFetchMock([
+      jsonResponse("/api/rem/rems", listing(3)),
+      jsonResponse(`/api/rem/rems/${id}`, listing(4, { instructions: "Assign every finding to Cody.", tickets_go_to: "cody-f70f" }), { method: "PATCH" }),
+      url => url.startsWith("/api/provider/capabilities") ? { ok: true, status: 200, json: async () => ({ providers: [] }) } : null,
+    ]);
+    const dom = await mountReact(React.createElement(await remProfileHarness(id)), fetchMock);
+    const find = predicate => allElements(dom.container).find(predicate);
+    const line = () => find(el => el.getAttribute?.("data-testid") === "rem-tickets-go-to");
+    const until = async predicate => { for (let attempt = 0; attempt < 60 && !predicate(); attempt += 1) { await dom.wait(5); await dom.flush(); } };
+    try {
+      await until(() => line());
+      assert.equal(textOf(line()), expected);
+      if (id !== "pax-9f00") continue;
+      // The field saves on blur; the line follows the backend's answer, not a guess in the window.
+      const about = find(el => el.tagName === "TEXTAREA");
+      await dom.change(about, "Assign every finding to Cody.");
+      await dom.blur(about);
+      await until(() => textOf(line()) === "Tickets it files go to Cody.");
+      assert.equal(textOf(line()), "Tickets it files go to Cody.");
+    } finally { await dom.unmount(); }
+  }
+  // A backend too old to send tickets_go_to shows no line rather than a wrong one.
+  const older = listing(3);
+  delete older.rems[1].tickets_go_to;
+  const fetchMock = createFetchMock([jsonResponse("/api/rem/rems", older),
+    url => url.startsWith("/api/provider/capabilities") ? { ok: true, status: 200, json: async () => ({ providers: [] }) } : null]);
+  const dom = await mountReact(React.createElement(await remProfileHarness("cody-f70f")), fetchMock);
+  try {
+    for (let attempt = 0; attempt < 60 && !allElements(dom.container).some(el => el.getAttribute?.("data-testid") === "rem-profile"); attempt += 1) { await dom.wait(5); await dom.flush(); }
+    assert.ok(allElements(dom.container).some(el => el.getAttribute?.("data-testid") === "rem-profile"));
+    assert.equal(allElements(dom.container).find(el => el.getAttribute?.("data-testid") === "rem-tickets-go-to"), undefined);
+  } finally { await dom.unmount(); }
+});
+test("An added Rem keeps Work and Chat models usable during provider checks and manual refresh", async () => {
+  const checks = remProviderChecks();
+  const rem = { id: "cody", name: "Cody", picture: "teal", config: { provider: "claude_code", model: "opus" } };
+  const listing = { revision: 1, defaults: { chat_provider: "claude_code", chat_model: "sonnet" }, rems: [rem], pictures: ["teal"] };
+  const fetchMock = createFetchMock([checks.handle, jsonResponse("/api/rem/rems", listing), (url, options) => {
+    if (url !== "/api/rem/rems/cody" || options.method !== "PATCH") return null;
+    rem.config = JSON.parse(options.body).config;
+    listing.revision += 1;
+    return { ok: true, json: async () => listing };
+  }]);
+  const dom = await mountReact(React.createElement(await remProfileHarness("cody")), fetchMock);
+  const row = key => allElements(dom.container).find(el => el.getAttribute?.("data-rem-selection") === key);
+  const model = key => allElements(row(key)).find(el => el.getAttribute?.("data-picker-trigger") === "model");
+  const same = key => allElements(row(key)).find(el => el.tagName === "INPUT");
+  const choose = async (key, name) => {
+    assert.equal(reactProps(model(key)).disabled, false);
+    await dom.click(model(key));
+    await dom.click(allElements(row(key)).find(el => el.getAttribute?.("role") === "option" && textOf(el).startsWith(name)));
+    await dom.flush();
+  };
+  try {
+    for (let n = 0; n < 40 && !row("provider"); n++) { await dom.wait(5); await dom.flush(); }
+    const skeletons = () => allElements(dom.container).filter(el => el.getAttribute?.("data-picker-skeleton") != null).length;
+    assert.equal(skeletons(), 2);
+    checks.snapshot.resolve({ providers: checks.providers });
+    await dom.flush();
+    assert.equal(skeletons(), 0);
+    assert.match(textOf(model("provider")), /Opus/);
+    assert.match(textOf(model("chat_provider")), /Sonnet/);
+    assert.ok(same("chat_provider").checked && reactProps(model("chat_provider")).disabled);
+    await choose("provider", "Sonnet");
+    assert.equal(rem.config.model, "sonnet");
+    await dom.dispatchWindow("raticode:providers-changed", { detail: { refresh: true } });
+    assert.equal(skeletons(), 0);
+    checks.refresh.resolve({ providers: checks.providers });
+    await dom.flush();
+    for (const key of ["provider", "chat_provider"]) {
+      assert.match(textOf(row(key)), /Checking Claude Code for models/);
+      assert.match(textOf(model(key)), /Sonnet/);
+    }
+    assert.ok(same("chat_provider").checked && reactProps(model("chat_provider")).disabled);
+    await dom.change(same("chat_provider"), false);
+    await choose("chat_provider", "Opus");
+    checks.claude.reject(new Error("Offline"));
+    await dom.flush();
+    assert.doesNotMatch(dom.text(), /Checking Claude Code/);
+    assert.match(textOf(model("provider")), /Sonnet/);
+    assert.match(textOf(model("chat_provider")), /Opus/);
+    assert.deepEqual([rem.config.model, rem.config.chat_model], ["sonnet", "opus"]);
+    await dom.change(same("chat_provider"), true);
+    assert.ok(same("chat_provider").checked && reactProps(model("chat_provider")).disabled);
+    assert.equal(rem.config.chat_provider, "");
+  } finally { await dom.unmount(); }
+});
+
 test("An added Rem's settings pane picks its provider, model and effort in the thread picker, and a new provider takes its own default model", async () => {
   const rem = (id, name, config = {}) => ({ id, name, picture: "teal", default: id === "rem", instructions: "", projects: [], max_threads: 2,
     self_work: { enabled: false }, config, running: 0 });
@@ -23471,6 +29464,7 @@ test("Settings › Rem folds into labeled groups with a short default view, keep
   const listing = { revision: 2, defaults: {}, projects: [{ root: "/work/app", name: "app", rems: ["Rem"] }], pictures: ["teal", "amber"], accounts: [], providers: [], former: {},
     rems: [rem("rem", "Rem", { projects: ["/work/app"], self_work: { enabled: true } }), rem("pax-9f00", "Pax", { config: { provider: "codex" }, running: 1 })] };
   const fetchMock = createFetchMock([
+    jsonResponse("/api/provider/commit-settings", commitSettings()),
     jsonResponse("/api/rem/kanban?only=self_work", selfWorkFixture()),
     jsonResponse("/api/rem/rems", listing),
   ]);
@@ -23506,7 +29500,7 @@ test("Settings › Rem folds into labeled groups with a short default view, keep
     assert.equal(fetchMock.calls.some(call => call.url.startsWith("/api/rem/kanban")), false, "Settings › Rem doesn't read self-work any more");
     // One line says where each Rem's own settings went, and opens them.
     const pointer = row("remSettingsPane");
-    assert.match(textOf(pointer), /self-work, projects, max threads, limits, allowance use and models are in its settings in the Rem plugin/);
+    assert.match(textOf(pointer), /self-work, projects, max threads, limits, allowance use, fallback providers and models are in its settings in the Rem plugin/);
     const opened = [];
     const listen = event => opened.push(event.detail);
     globalThis.window.addEventListener("raticode:open-rem-settings", listen);
@@ -23514,7 +29508,7 @@ test("Settings › Rem folds into labeled groups with a short default view, keep
 
     // Every setting Settings › Rem had is still here, in its group.
     const where = {
-      models: ["provider", "model", "effort", "chatProvider", "providerAccounts"],
+      models: ["provider", "chatProvider", "providerAccounts"],
       chat: ["defaultScope", "resources", "autoHideThoughts", "avatar", "avatarAnimation"],
       advanced: ["commandSlots", "testSlots", "buildSlots", "browserSlots", "workerLimit"],
     };
@@ -23552,6 +29546,69 @@ test("Settings › Rem folds into labeled groups with a short default view, keep
     assert.equal(group("models"), undefined, "groups without a match are left out");
   } finally { await dom.unmount(); }
 });
+
+for (const [key, label, saved, max] of [
+  ["rate_limit_percent", "Rate limit use", 80, 100],
+  ["session_token_limit", "Tokens per session", 50000, 1000000],
+  ["daily_token_limit", "Tokens per day", 150000, 1000000],
+]) {
+  test(`Self-work keeps the saved ${label} on invalid edits and accepts explicit zero`, async () => {
+    const view = (value, revision) => {
+      const base = selfWorkFixture({ revision });
+      Object.assign(base.self_work.settings, { session_token_limit: 0, daily_token_limit: 0, rate_limit_percent: 0, [key]: value });
+      Object.assign(base.self_work.limits, { token_limit_max: 1000000, rate_limit_percent_max: 100 });
+      return base;
+    };
+    const fetchMock = createFetchMock([
+      jsonResponse("/api/rem/kanban?only=self_work", view(saved, 3)),
+      jsonResponse("/api/rem/kanban/settings?only=self_work", view(0, 4), { method: "PUT" }),
+    ]);
+    const dom = await mountReact(React.createElement(selfWorkSettingsModule.default), fetchMock);
+    const writes = () => fetchMock.calls.filter(call => call.options.method === "PUT").map(call => JSON.parse(call.options.body));
+    try {
+      await dom.flush();
+      const row = dom.ancestor(dom.byExactText(label), el => allElements(el).some(child => child.tagName === "INPUT"));
+      const input = allElements(row).find(el => el.tagName === "INPUT");
+      const alert = () => allElements(row).find(el => el.getAttribute("role") === "alert");
+      const edit = async draft => {
+        const before = writes();
+        await dom.focus(input);
+        await dom.change(input, "");
+        assert.equal(input.value, "");
+        await dom.change(input, draft);
+        assert.equal(input.value, draft);
+        assert.deepEqual(writes(), before);
+      };
+      assert.equal(input.value, String(saved));
+      for (const draft of ["-1", "80.4", String(max + 1), "0.4", "1e-999", ""]) {
+        await edit(draft);
+        if (draft === "80.4") await pressSettingKey(input, "Enter");
+        else await dom.blur(input);
+        assert.deepEqual(writes(), [], draft);
+        assert.equal(input.value, String(saved));
+        assert.equal(input.getAttribute("aria-describedby"), alert().getAttribute("id"));
+        assert.match(textOf(alert()).replaceAll(",", ""), new RegExp(`whole number from 0 to ${max}\\b`));
+      }
+      await edit("0");
+      await pressSettingKey(input, "Escape");
+      assert.equal(input.value, String(saved));
+      assert.equal(alert(), undefined);
+      assert.deepEqual(writes(), []);
+      await edit("0");
+      if (key === "daily_token_limit") await dom.blur(input);
+      else await pressSettingKey(input, "Enter");
+      await dom.flush();
+      assert.deepEqual(writes(), [{ [key]: 0, expected_revision: 3 }]);
+      assert.equal(input.value, "0");
+      assert.equal(alert(), undefined);
+      await edit("0.4");
+      await dom.blur(input);
+      assert.equal(input.value, "0");
+      assert.ok(alert());
+      assert.equal(writes().length, 1);
+    } finally { await dom.unmount(); }
+  });
+}
 
 test("Settings > Rem sets a daily cap on the Claude Code weekly allowance and shows today's use", async () => {
   const withCap = (cap, revision, today) => {
@@ -23707,25 +29764,73 @@ test("Settings > Rem chooses which account self-work's runs use, per provider", 
   } finally { await dom.unmount(); }
 });
 
+const remAccountList = {
+  providers: [{ id: "codex", label: "Codex" }, { id: "claude_code", label: "Claude Code" }],
+  accounts: [
+    { provider: "claude_code", name: "work", label: "Claude Code · work", state: "signed_in" },
+    { provider: "codex", name: "home", label: "Codex · home", state: "needs_sign_in", needs_sign_in: true },
+  ],
+};
+
+function remAccountsRetry(dom) {
+  const row = allElements(dom.container).find(el => el.getAttribute?.("data-setting-row") === "providerAccounts");
+  const controls = allElements(row);
+  const alert = controls.find(el => el.getAttribute?.("role") === "alert");
+  assert.match(alert ? textOf(alert) : "", /could not load accounts/i);
+  assert.equal(controls.some(el => el.tagName === "SELECT"), false);
+  const retry = controls.find(el => el.tagName === "BUTTON" && textOf(el) === "Retry");
+  assert.ok(retry);
+  return retry;
+}
+
+for (const [reason, failedRead] of [
+  ["HTTP 503", () => Response.json(remAccountList, { status: 503 })],
+  ["a network failure", () => { throw new TypeError("Failed to fetch"); }],
+  ["a missing account list", () => Response.json({ providers: remAccountList.providers })],
+  ["a missing provider list", () => Response.json({ accounts: [] })],
+  ["an empty provider list", () => Response.json({ providers: [], accounts: [] })],
+  ["an incomplete provider", () => Response.json({ providers: [{}], accounts: [] })],
+  ["an incomplete account", () => Response.json({ ...remAccountList, accounts: [{}] })],
+]) {
+  test(`Settings > Rem retries Accounts after ${reason} without changing saved choices`, async () => {
+    const changes = [];
+    const reads = [];
+    const fetchMock = createFetchMock([(url, options) => {
+      if (url !== "/api/provider/accounts?setup=0") return null;
+      reads.push(options.method ?? "GET");
+      return reads.length === 1 ? failedRead() : Response.json(remAccountList);
+    }]);
+    const settings = settingsModule.normalizeAppSettings({ assistant: { providerAccounts: { codex: "auto", claude_code: "work" } } });
+    const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+      open: true, initialCategory: "assistant", settings, onChange: (...args) => changes.push(args),
+    }), fetchMock);
+    try {
+      await dom.click(allElements(dom.container).find(el => el.getAttribute?.("data-settings-group-toggle") === "models"));
+      await dom.click(remAccountsRetry(dom));
+      assert.deepEqual(reads, ["GET", "GET"]);
+      assert.equal(reactProps(dom.byLabel("Claude Code account")).value, "work");
+      assert.match(textOf(dom.byLabel("Claude Code account")), /Claude Code · work/);
+      assert.equal(reactProps(dom.byLabel("Codex account")).value, "auto");
+      assert.match(textOf(dom.byLabel("Codex account")), /Codex · home \(needs sign-in\)/);
+      assert.doesNotMatch(dom.text(), /Could not load accounts/);
+      assert.deepEqual(changes, []);
+    } finally { await dom.unmount(); }
+  });
+}
+
 // Settings > Providers with Claude Code's accounts, Rem's saved choice and self-work's own.
 // selfWork: self-work's provider_accounts, or null for a backend without self-work.
-async function mountProviderAccountUses({ remAccounts, selfWork, accounts }) {
+async function mountProviderAccountUses({ remAccounts, selfWork, accounts, readAccounts }) {
   const capabilities = [{ id: "claude_code", displayName: "Claude Code", available: true, enabled: true, detected: true,
     executable: "/bin/claude", discoveryStatus: "ready", models: [] }];
   const providers = [{ id: "claude_code", label: "Claude Code", cli: "claude", setup: "", can_copy_setup: false, setup_folder: "" }];
-  const kanban = () => {
-    const base = selfWorkFixture();
-    return { ...base, self_work: { ...base.self_work, settings: { ...base.self_work.settings, provider_accounts: selfWork },
-      accounts: [{ provider: "claude_code", label: "Claude Code", choice: selfWork.claude_code ?? "", rem_setting: remAccounts.claude_code ?? "",
-        rem_setting_label: "", accounts: accounts.map(account => account.name) }] } };
-  };
-  const fetchMock = createFetchMock([(url) => {
-    if (url.startsWith("/api/provider/settings")) return { ok: true, json: async () => ({ providers: capabilities }) };
-    if (url.startsWith("/api/provider/accounts")) return { ok: true, json: async () => ({ providers, accounts, warnings: [] }) };
-    // The providers page reads the whole board; Settings > Rem asks without its tickets.
-    if (url === "/api/rem/kanban" || url === "/api/rem/kanban?only=self_work") return selfWork ? { ok: true, json: async () => kanban() } : { ok: false, status: 404, json: async () => ({}) };
-    return null;
-  }]);
+  const fetchMock = createFetchMock([
+    selfWork
+      ? jsonResponse("/api/rem/kanban?only=self_work", { self_work: { settings: { provider_accounts: selfWork } } })
+      : jsonResponse("/api/rem/kanban?only=self_work", {}, { ok: false, status: 404 }),
+    url => url.startsWith("/api/provider/settings") ? { ok: true, json: async () => ({ providers: capabilities }) } : null,
+    url => url.startsWith("/api/provider/accounts") ? readAccounts?.() ?? Response.json({ providers, accounts, warnings: [] }) : null,
+  ]);
   const settings = settingsModule.normalizeAppSettings({ assistant: { providerAccounts: remAccounts } });
   const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
     open: true, initialCategory: "providers", settings, onChange() {}, onClose() {}, onResetAll() {},
@@ -23740,7 +29845,8 @@ async function mountProviderAccountUses({ remAccounts, selfWork, accounts }) {
   const uses = root => allElements(root).filter(el => el.getAttribute?.("data-account-use")).map(el => [el.getAttribute("data-account-use"), textOf(el)]);
   const row = name => allElements(section()).find(el => el.getAttribute?.("data-account") === name);
   const lines = () => allElements(section()).find(el => el.getAttribute?.("aria-label") === "Claude Code accounts in use");
-  return { dom, section, uses, row, lines };
+  const kanbanReads = fetchMock.calls.map(call => call.url).filter(url => url.startsWith("/api/rem/kanban"));
+  return { dom, section, uses, row, lines, kanbanReads };
 }
 
 // The test DOM has no selectors, so a Change link's reveal gets a small one for the duration:
@@ -23779,6 +29885,46 @@ async function clickChangeAndSettle(view, label, ready) {
 
 const currentCategory = dom => textOf(allElements(dom.container).find(el => el.tagName === "BUTTON" && el.getAttribute("aria-current") === "page"));
 
+async function assertSelfWorkChange(dom) {
+  const opened = [];
+  const listen = event => opened.push(event.detail);
+  globalThis.window.addEventListener("raticode:open-rem-settings", listen);
+  try { await dom.click(dom.byLabel("Change the Claude Code account self-work uses")); }
+  finally { globalThis.window.removeEventListener("raticode:open-rem-settings", listen); }
+  assert.deepEqual(opened, [{ remId: "rem" }]);
+}
+
+test("Settings > Providers Change focuses the requested Rem account after Retry", async () => {
+  const pending = createDeferred();
+  const replies = [
+    Response.json(remAccountList),
+    Response.json({}, { status: 503 }),
+    Response.json({ providers: [{ id: "codex", label: "Codex" }], accounts: [] }),
+    pending.promise,
+  ];
+  const view = await mountProviderAccountUses({
+    remAccounts: { claude_code: "work" }, selfWork: {}, accounts: remAccountList.accounts,
+    readAccounts: () => replies.shift(),
+  });
+  const { dom } = view;
+  try {
+    await clickChangeAndSettle(view, "Change the Claude Code account for threads, tasks and Rem’s replies",
+      () => document.activeElement?.textContent === "Retry");
+    assert.equal(currentCategory(dom), "Rem");
+    assert.equal(allElements(dom.container).find(el => el.getAttribute?.("data-settings-group") === "models").getAttribute("data-open"), "true");
+    const retry = remAccountsRetry(dom);
+    assert.ok(document.activeElement === retry);
+    await dom.click(retry);
+    // A partial list still lacks the requested provider. Don't settle for Codex.
+    await dom.click(remAccountsRetry(dom));
+    assert.match(dom.text(), /Loading accounts/);
+    await React.act(() => pending.resolve(Response.json(remAccountList)));
+    assert.equal(currentCategory(dom), "Rem");
+    assert.ok(document.activeElement === dom.byLabel("Claude Code account"));
+    assert.equal(reactProps(document.activeElement).value, "work");
+  } finally { await dom.unmount(); }
+});
+
 test("Settings > Providers labels the chosen accounts for Rem's work and self-work, and Change opens Rem's Accounts row", async () => {
   const accounts = [
     { name: "work", provider: "claude_code", label: "Claude Code · work", state: "signed_in", needs_sign_in: false },
@@ -23786,12 +29932,14 @@ test("Settings > Providers labels the chosen accounts for Rem's work and self-wo
   ];
   let view = await mountProviderAccountUses({ remAccounts: { claude_code: "work" }, selfWork: { claude_code: "home" }, accounts });
   try {
+    assert.deepEqual(view.kanbanReads, ["/api/rem/kanban?only=self_work"]);
     // Each label sits on its account's row; nothing needs a line of its own.
     assert.deepEqual(view.uses(view.row("work")), [["rem", "Threads, tasks and Rem’s repliesChange"]]);
     // A chosen account that's signed out keeps its label, with the existing wording.
     assert.deepEqual(view.uses(view.row("home")), [["self_work", "Self-work (needs sign-in)Change"]]);
     assert.equal(view.lines(), undefined);
     assert.equal(currentCategory(view.dom), "Providers");
+    await assertSelfWorkChange(view.dom);
     // Change goes to Settings > Rem and puts focus on Claude Code's Accounts picker.
     await clickChangeAndSettle(view, "Change the Claude Code account for threads, tasks and Rem’s replies",
       () => document.activeElement?.getAttribute?.("aria-label") === "Claude Code account");
@@ -23805,8 +29953,13 @@ test("Settings > Providers labels the chosen accounts for Rem's work and self-wo
   // account Rem still names gets its own line with the existing "removed" wording.
   view = await mountProviderAccountUses({ remAccounts: { claude_code: "work" }, selfWork: {}, accounts });
   try {
-    assert.deepEqual(view.uses(view.row("work")).map(([id]) => id), ["rem", "self_work"]);
+    assert.deepEqual(view.kanbanReads, ["/api/rem/kanban?only=self_work"]);
+    assert.deepEqual(view.uses(view.row("work")), [
+      ["rem", "Threads, tasks and Rem’s repliesChange"],
+      ["self_work", "Self-workChange"],
+    ]);
     assert.deepEqual(view.uses(view.row("home")), []);
+    await assertSelfWorkChange(view.dom);
   } finally { await view.dom.unmount(); }
   view = await mountProviderAccountUses({ remAccounts: { claude_code: "old" }, selfWork: { claude_code: "work" }, accounts });
   try {
@@ -23829,12 +29982,7 @@ test("Settings > Providers says Choose by usage on one line and labels no single
     assert.deepEqual(view.uses(view.row("work")), []);
     assert.deepEqual(view.uses(view.row("home")), []);
     // Self-work's Change opens Rem's settings in the Rem plugin, where its Accounts are.
-    const opened = [];
-    const listen = event => opened.push(event.detail);
-    globalThis.window.addEventListener("raticode:open-rem-settings", listen);
-    try { await view.dom.click(view.dom.byLabel("Change the Claude Code account self-work uses")); }
-    finally { globalThis.window.removeEventListener("raticode:open-rem-settings", listen); }
-    assert.deepEqual(opened, [{ remId: "rem" }]);
+    await assertSelfWorkChange(view.dom);
   } finally { await view.dom.unmount(); }
   // Choose by usage with no accounts yet: the line stays, and the no-accounts note doesn't
   // also claim the default sign-in.
@@ -23861,7 +30009,11 @@ test("Settings > Providers shows a Default sign-in line when no account is chose
   // Without self-work's settings (an older backend), only Rem's line shows.
   view = await mountProviderAccountUses({ remAccounts: {}, selfWork: null, accounts });
   try {
+    assert.deepEqual(view.kanbanReads, ["/api/rem/kanban?only=self_work"]);
     assert.deepEqual(view.uses(view.lines()), [["rem", "Threads, tasks and Rem’s replies:Default sign-inChange"]]);
+    await clickChangeAndSettle(view, "Change the Claude Code account for threads, tasks and Rem’s replies",
+      () => currentCategory(view.dom) === "Rem");
+    assert.equal(currentCategory(view.dom), "Rem");
   } finally { await view.dom.unmount(); }
   // No accounts and nothing chosen: the section's own note covers it, with no extra lines.
   view = await mountProviderAccountUses({ remAccounts: {}, selfWork: {}, accounts: [] });
@@ -23904,6 +30056,114 @@ test("The board marks a ticket self-work approved on its own and says so in its 
     assert.ok(dom.byExactText("To do"));
     assert.ok(!textOf(dom.container).includes("Approve for To do"));
   } finally { await dom.unmount(); }
+});
+
+test("Kanban opens again on the last board at once and a later start shows the saved board from the same data until the desktop answers", async () => {
+  const kanbanModule = await viteServer.ssrLoadModule("/src/components/KanbanWorkspace.jsx");
+  const base = selfWorkFixture();
+  const card = { ticket_id: "t-keep", scope: "rem", key: "REM-9", title: "Keep the last board", description: "", status: "todo", priority: "medium",
+    assignee_id: "rem", assignee: "Rem", proposed: false, created_at: "2026-11-10T11:00:00Z", updated_at: "2026-11-10T11:00:00Z", revision: 1, running: false,
+    paused: "", block_reason: "", summary: "", type: "develop", project_dir: "/work/app", project: "app", backlog_score: 0, skip_reason: "" };
+  const fixture = { ...base, version: "board-v1", board: { ...base.board, tickets: [card] } };
+  const find = (dom, name, value) => allElements(dom.container).find(el => el.getAttribute?.(name) === value);
+  const settle = async (dom, done) => { for (let n = 0; n < 40 && !done(); n += 1) { await dom.wait(10); await dom.flush(); } };
+  const kanbanReads = fetchMock => fetchMock.calls.filter(call => call.url === "/api/rem/kanban");
+
+  // A first start ever: the board's columns in soft blocks, not a line of text.
+  let firstRead = createDeferred();
+  let answers = [firstRead];
+  let fetchMock = createFetchMock([url => (url === "/api/rem/kanban" ? { ok: true, status: 200, json: () => answers.shift().promise } : null)]);
+  let setOpen;
+  function Harness() {
+    const [open, update] = React.useState(true); setOpen = update;
+    return open ? React.createElement(kanbanModule.default) : null;
+  }
+  let stored;
+  let dom = await mountReact(React.createElement(Harness), fetchMock);
+  try {
+    assert.ok(find(dom, "data-testid", "kanban-outline"), "the outline shows before the first board");
+    assert.ok(find(dom, "aria-label", "Loading the board"));
+    assert.doesNotMatch(textOf(dom.container), /Loading the board/);
+    firstRead.resolve(fixture);
+    await settle(dom, () => textOf(dom.container).includes("Keep the last board"));
+    assert.match(textOf(dom.container), /Keep the last board/);
+    assert.equal(find(dom, "data-testid", "kanban-outline"), undefined);
+    // Closed and opened again: the board is there at once, before its read answers, and that
+    // read sends the board's version so an unchanged board costs nothing.
+    await React.act(async () => setOpen(false));
+    const again = createDeferred(); answers = [again];
+    await React.act(async () => setOpen(true));
+    assert.match(textOf(dom.container), /Keep the last board/);
+    assert.equal(find(dom, "data-testid", "kanban-outline"), undefined);
+    assert.equal(find(dom, "data-testid", "kanban-updating"), undefined, "a board from this session isn't marked");
+    assert.equal(kanbanReads(fetchMock).at(-1).options.headers?.["X-Gofer-Known"], "board-v1");
+    again.resolve({ unchanged: true, version: "board-v1" }); await dom.flush();
+    assert.match(textOf(dom.container), /Keep the last board/);
+    stored = window.localStorage.getItem("raticode.kanban.lastBoard");
+  } finally { await dom.unmount(); }
+
+  // The next start reads the board saved on this computer and shows it marked Updating… until
+  // the desktop answers that it still holds.
+  assert.equal(JSON.parse(stored).result.version, "board-v1", "the board is saved on this computer");
+  assert.equal(JSON.parse(stored).result.saved, undefined);
+  assert.equal(JSON.parse(stored).source, "api:/api/", "with the data it came from");
+  const startRead = createDeferred();
+  answers = [startRead];
+  fetchMock = createFetchMock([url => (url === "/api/rem/kanban" ? { ok: true, status: 200, json: () => answers.shift().promise } : null)]);
+  dom = await mountReact(React.createElement(kanbanModule.default), fetchMock, { storage: { "raticode.kanban.lastBoard": stored } });
+  try {
+    assert.match(textOf(dom.container), /Keep the last board/);
+    assert.equal(find(dom, "data-testid", "kanban-outline"), undefined);
+    assert.match(textOf(find(dom, "data-testid", "kanban-updating")), /Updating…/);
+    assert.equal(kanbanReads(fetchMock)[0].options.headers?.["X-Gofer-Known"], "board-v1");
+    startRead.resolve({ unchanged: true, version: "board-v1" });
+    await settle(dom, () => !find(dom, "data-testid", "kanban-updating"));
+    assert.equal(find(dom, "data-testid", "kanban-updating"), undefined);
+    assert.match(textOf(dom.container), /Keep the last board/);
+  } finally { await dom.unmount(); }
+
+  // When that first read fails, the saved board stays and says it isn't up to date rather than
+  // Updating…, until a later read answers.
+  const failedRead = createDeferred();
+  const retryRead = createDeferred();
+  const replies = [failedRead, retryRead];
+  fetchMock = createFetchMock([url => (url === "/api/rem/kanban" ? replies.shift().promise : null)]);
+  dom = await mountReact(React.createElement(kanbanModule.default), fetchMock, { storage: { "raticode.kanban.lastBoard": stored } });
+  try {
+    assert.match(textOf(find(dom, "data-testid", "kanban-updating")), /Updating…/);
+    failedRead.resolve({ ok: false, status: 503, json: async () => ({ detail: "The desktop is busy." }) });
+    await settle(dom, () => textOf(dom.container).includes("not updated"));
+    assert.equal(textOf(find(dom, "data-testid", "kanban-updating")), "Saved board, not updated yet");
+    assert.match(textOf(dom.container), /Keep the last board/);
+    // The window coming back into focus reads the board again, as the next poll would.
+    await dom.dispatchWindow("focus");
+    retryRead.resolve({ ok: true, status: 200, json: async () => ({ unchanged: true, version: "board-v1" }) });
+    await settle(dom, () => !find(dom, "data-testid", "kanban-updating"));
+    assert.equal(find(dom, "data-testid", "kanban-updating"), undefined, "a read that answers clears the mark");
+    assert.match(textOf(dom.container), /Keep the last board/);
+  } finally { await dom.unmount(); }
+
+  // A start against other data (here the desktop's data folder A, where the board was saved
+  // from a browser page's API address) never shows that board or sends its version.
+  const otherData = async (saved, dataFolderKey) => {
+    const read = createDeferred();
+    answers = [read];
+    fetchMock = createFetchMock([url => (url === "/api/rem/kanban" ? { ok: true, status: 200, json: () => answers.shift().promise } : null)]);
+    dom = await mountReact(React.createElement(kanbanModule.default), fetchMock, { storage: { "raticode.kanban.lastBoard": saved }, dataFolderKey });
+    try {
+      assert.ok(find(dom, "data-testid", "kanban-outline"), "the outline shows, not the other data's board");
+      assert.doesNotMatch(textOf(dom.container), /Keep the last board/);
+      assert.equal(kanbanReads(fetchMock)[0].options.headers?.["X-Gofer-Known"], undefined);
+      read.resolve({ ...fixture, version: "board-a", board: { ...fixture.board, tickets: [{ ...card, title: "Folder A's ticket" }] } });
+      await settle(dom, () => textOf(dom.container).includes("Folder A's ticket"));
+      assert.match(textOf(dom.container), /Folder A's ticket/);
+      return window.localStorage.getItem("raticode.kanban.lastBoard");
+    } finally { await dom.unmount(); }
+  };
+  const folderA = await otherData(stored, "aaaaaaaaaaaaaaaa");
+  assert.equal(JSON.parse(folderA).source, "data:aaaaaaaaaaaaaaaa");
+  // And folder A's board stays out of a start on folder B.
+  await otherData(folderA.replace("Folder A's ticket", "Keep the last board"), "bbbbbbbbbbbbbbbb");
 });
 
 test("The board names the paired desktop a waiting proposal came from", async () => {
@@ -24760,6 +31020,63 @@ test("Settings > Rem shows timed self-work windows, ends one and shows the last 
   } finally { await dom.unmount(); }
 });
 
+for (const period of ["earlier", "removed", "cleared", "quiet"]) {
+  test(`Last self-work period opens only the original report in Rem's chat (${period})`, async () => {
+    const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+    const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+    store.resetRemHomeStore();
+    store.setRemHomeContext(null);
+    const server = remChatServer(80, period === "cleared" ? 80 : 10);
+    const fixture = selfWorkFixture();
+    const id = "original-report";
+    fixture.self_work.schedule = { last_period: { id: "period", summary: "Finished 2 tasks.", message_id: period === "quiet" ? "" : id } };
+    // An identical, newer summary must never take the original's place.
+    const report = { kind: "self_work_report", body: "Finished 2 tasks." };
+    Object.assign(server.stored[77], report);
+    if (period === "earlier") Object.assign(server.stored[5], report, { id });
+    const fetchMock = createFetchMock([server.handler, jsonResponse("/api/rem/tasks", { tasks: [] }),
+      jsonResponse("/api/rem/kanban?only=self_work", fixture)]);
+    const scrolled = [];
+    const restore = withChatJumps(scrolled);
+    const dom = await mountReact(React.createElement(React.Fragment, null,
+      React.createElement(workspace.default), React.createElement(selfWorkSettingsModule.default)), fetchMock);
+    try {
+      await React.act(() => store.refreshRemHome());
+      await dom.flush();
+      const summary = allElements(dom.container).find(node => node.getAttribute?.("data-testid") === "self-work-last-period");
+      assert.match(textOf(summary), /Finished 2 tasks/);
+      const open = allElements(summary).find(node => node.tagName === "BUTTON" && textOf(node) === "Open report");
+      if (period === "quiet") {
+        assert.equal(open, undefined);
+        return;
+      }
+      assert.ok(open, "The report opens from the summary");
+      const start = fetchMock.calls.length;
+      await dom.click(open);
+      await dom.flush();
+      if (period === "cleared") assert.equal(server.history.length, 0);
+      else assert.equal(server.history[0].through, id);
+      if (period === "earlier") {
+        assert.equal(scrolled.at(-1)?.[0], id);
+        assert.equal(document.activeElement.getAttribute("data-message-id"), id);
+        await dom.click(open);
+        await dom.flush();
+        assert.equal(scrolled.at(-1)?.[0], id);
+        assert.equal(server.history.length, 1, "the report is already loaded");
+      } else {
+        assert.match(textOf(summary), /report is unavailable/i);
+        assert.equal(store.getState().notice, "", "one explanation, beside the summary");
+        assert.deepEqual(scrolled, []);
+      }
+      assert.ok(fetchMock.calls.slice(start).every(call => (call.options.method || "GET") === "GET"), "only reads chat history");
+    } finally {
+      await dom.unmount();
+      restore();
+      store.resetRemHomeStore();
+    }
+  });
+}
+
 test("Settings > Rem shows when self-work stops, edits the condition and the latest time, and clears them", async () => {
   const base = selfWorkFixture({ enabled: true });
   const stop = { revision: 3, active: true, condition: "REM-205 to REM-212 are done", no_later_than: "2026-11-21T05:00:00+00:00",
@@ -24802,6 +31119,104 @@ test("Settings > Rem shows when self-work stops, edits the condition and the lat
   } finally { await dom.unmount(); }
 });
 
+async function editSelfWorkStop(initial) {
+  const base = selfWorkFixture();
+  const sent = [];
+  let saved = initial;
+  let refusal = null;
+  const dom = await mountReact(React.createElement(selfWorkSettingsModule.default), createFetchMock([(url, options) => {
+    if (url === "/api/rem/kanban/stop?only=self_work") {
+      sent.push(JSON.parse(options.body));
+      if (refusal) return { ok: false, status: refusal.status, json: async () => refusal.promise ?? refusal };
+    } else if (url !== "/api/rem/kanban?only=self_work") return null;
+    return { ok: true, status: 200, json: async () => ({ ...base, self_work: { ...base.self_work, stop: saved } }) };
+  }]));
+  const field = name => allElements(dom.container).find(node => node.getAttribute?.("data-testid") === "self-work-stop-" + name);
+  await dom.flush();
+  await dom.click(field("edit"));
+  return {
+    dom, field, sent,
+    refresh: async stop => { saved = stop; await dom.dispatchWindow("focus"); await dom.flush(); },
+    submit: async (error = null, concurrent = saved) => {
+      refusal = error;
+      saved = concurrent;
+      const form = allElements(dom.container).find(node => node.tagName === "FORM");
+      await React.act(async () => { reactProps(form).onSubmit(testEvent(form)); });
+      await dom.flush();
+    },
+  };
+}
+
+test("When to stop keeps a time edit separate from a refreshed condition until the draft is updated", async () => {
+  const { dom, field, sent, refresh, submit } = await editSelfWorkStop({ active: true, revision: 4, condition: "Finish A", label: "Finish A" });
+  try {
+    await dom.change(field("time"), "17:00");
+    await dom.change(field("day"), "tomorrow");
+    await refresh({ active: true, revision: 5, condition: "Finish B", no_later_than: "2026-12-15T16:00:00Z",
+      no_later_than_label: "4 PM tomorrow", label: "Stops when “Finish B”, or at 4 PM tomorrow at the latest" });
+    await submit();
+    assert.deepEqual(sent, [], "even submitting the form directly cannot restore A");
+    assert.match(textOf(field("changes")), /Finish B.*4 PM tomorrow/);
+    assert.equal(reactProps(field("condition")).value, "Finish A");
+    assert.equal(reactProps(field("time")).value, "17:00");
+    await dom.click(field("update"));
+    assert.equal(reactProps(field("condition")).value, "Finish B");
+    assert.deepEqual(sent, []);
+    await submit({ status: 400, detail: "That time has already passed." });
+    assert.match(textOf(field("error")), /already passed/);
+    assert.equal(reactProps(field("time")).value, "17:00");
+    assert.equal(reactProps(field("day")).value, "tomorrow");
+    await dom.change(field("time"), "18:00");
+    await submit();
+    assert.deepEqual(sent[1], { condition: "Finish B", expected_revision: 5, no_later_than: { time: "18:00", day: "tomorrow" } });
+    assert.ok(!field("condition"));
+  } finally { await dom.unmount(); }
+});
+
+test("When to stop waits for its own save and retains the time when another device clears the stop", async () => {
+  const { dom, field, sent, submit, refresh } = await editSelfWorkStop({ active: true, revision: 4, condition: "Finish A", label: "Finish A" });
+  try {
+    await dom.change(field("time"), "17:00");
+    const reply = createDeferred();
+    await submit({ status: 409, promise: reply.promise });
+    assert.deepEqual(sent, [{ condition: "Finish A", expected_revision: 4, no_later_than: { time: "17:00" } }]);
+    const cleared = { active: false, revision: 5, condition: "" };
+    await refresh(cleared);
+    assert.ok(reactProps(field("update")).disabled, "a poll cannot finish the pending save");
+    await React.act(async () => { reply.resolve({ detail: "The stop condition changed." }); });
+    await refresh(cleared);
+    assert.match(textOf(field("error")), /condition changed/);
+    assert.match(textOf(field("changes")), /No stop is set/);
+    await dom.click(field("update"));
+    assert.equal(reactProps(field("condition")).value, "");
+    assert.equal(reactProps(field("time")).value, "17:00");
+    assert.equal(sent.length, 1);
+    await dom.click(dom.byExactText("Cancel"));
+    assert.ok(!field("condition"));
+    assert.equal(sent.length, 1);
+  } finally { await dom.unmount(); }
+});
+
+test("When to stop sends revision zero and keeps a refused first draft beside the concurrent stop", async () => {
+  const { dom, field, sent, submit, refresh } = await editSelfWorkStop({ active: false, revision: 0 });
+  try {
+    await dom.change(field("condition"), "Finish my review");
+    const newer = { active: true, revision: 1, condition: "Finish B", label: "Finish B" };
+    await submit({ status: 409, code: "conflict", detail: "The stop condition changed." }, newer);
+    assert.deepEqual(sent, [{ condition: "Finish my review", expected_revision: 0, no_later_than: null }]);
+    assert.match(textOf(field("error")), /condition changed/);
+    assert.match(textOf(field("changes")), /Finish B/);
+    await dom.click(field("update"));
+    assert.equal(reactProps(field("condition")).value, "Finish my review");
+    await refresh({ ...newer, revision: 2, no_later_than: "2026-12-15T16:00:00Z", no_later_than_label: "4 PM tomorrow", label: "Finish B by 4 PM tomorrow" });
+    await submit();
+    assert.equal(sent.length, 1);
+    await dom.click(field("update"));
+    await submit();
+    assert.deepEqual(sent[1], { condition: "Finish my review", expected_revision: 2 }, "blank time keeps the newer time");
+  } finally { await dom.unmount(); }
+});
+
 test("Rem's self-work report lists each task with how it went and opens it like a task card", async () => {
   const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
   const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
@@ -24835,6 +31250,48 @@ test("Rem's self-work report lists each task with how it went and opens it like 
     await dom.click(dom.ancestor(dom.byText("Fix the CSV export"), node => node.tagName === "BUTTON"));
     assert.deepEqual(store.getState().sheet, { mode: "task", taskId: "swr-task-export" });
   } finally { await dom.unmount(); store.resetRemHomeStore(); composer.resetRemComposer(); }
+});
+
+test("Rem's long self-work reports count listed tasks and omitted failures and open surviving threads", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  const messages = [31, 33].map(total => ({
+    id: `report-${total}`, role: "rem", kind: "self_work_report", created_at: new Date().toISOString(), body: "Report",
+    self_work_report: {
+      counts: { tasks_total: total, attention_omitted: total === 33 ? 3 : 0 },
+      items: Array.from({ length: 30 }, (_, i) => ({
+        task_id: `task-${i}`, thread_id: `thread-${i}`, title: `Task ${i}`,
+        outcome: i === 0 ? "failed" : total === 33 ? "blocked" : "finished",
+      })),
+    },
+  }));
+  const dom = await mountReact(React.createElement(workspace.default), createFetchMock([
+    jsonResponse("/api/rem/conversation", { conversation: { id: "rem", turn_state: "idle" }, messages }),
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+    jsonResponse("/api/rem/threads/thread-0", { metadata: { id: "thread-0", title: "Task 0" }, messages: [] }),
+  ]));
+  const opened = [];
+  const listen = event => opened.push(event.detail.threadId);
+  window.addEventListener("gofer:rem-open-thread", listen);
+  try {
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    const headers = allElements(dom.container).filter(node => node.tagName === "SUMMARY").map(textOf);
+    assert.deepEqual(headers, ["Tasks (30 of 31 listed)", "Tasks (30 of 33 listed) · 3 failed or blocked tasks omitted"]);
+    const lists = allElements(dom.container).filter(node => node.getAttribute?.("aria-label") === "What self-work did");
+    for (const list of lists) assert.equal(allElements(list).filter(el => el.tagName === "BUTTON").length, 30);
+    const first = allElements(lists[0]).find(el => el.tagName === "BUTTON");
+    assert.equal(textOf(first), "Task 0Failed");
+    await dom.click(first);
+    await dom.flush();
+    assert.deepEqual(opened, ["thread-0"]);
+  } finally {
+    window.removeEventListener("gofer:rem-open-thread", listen);
+    await dom.unmount();
+    store.resetRemHomeStore();
+  }
 });
 
 test("Rem's self-work report shows its numbers as a table, not its text, with the tasks folded", async () => {
@@ -26286,9 +32743,9 @@ test("the Plugins settings section toggles, reorders, and restores sidebar plugi
     assert.deepEqual(changes, [["plugins.order", settingsModule.DEFAULT_APP_SETTINGS.plugins.order], ["plugins.enabled", {}]]);
     assert.deepEqual(settings.plugins.preview, { posts: true });
   } finally { await lockedDom.unmount(); }
-  assert.deepEqual(settingsPopoverModule.settingsCategoriesForQuery("experimental"), ["developer"]);
-  assert.deepEqual(settingsPopoverModule.settingsCategoriesForQuery("feature preview"), ["developer"]);
-  assert.ok(settingsPopoverModule.settingsCategoriesForQuery("plugins").includes("plugins"));
+  assert.deepEqual(settingsCategoryIds("experimental"), ["developer"]);
+  assert.deepEqual(settingsCategoryIds("feature preview"), ["developer"]);
+  assert.ok(settingsCategoryIds("plugins").includes("plugins"));
 });
 
 test("Developer shows a running application log that filters by level, source and text", async () => {
@@ -26367,6 +32824,90 @@ test("Developer shows a running application log that filters by level, source an
   } finally { await dom.unmount(); }
 });
 
+async function mountFullDeveloperLog() {
+  const time = "2026-11-05T15:00:00.000Z";
+  const error = { seq: 1, time, level: "error", source: "devices", message: "Phone disconnected\nConnection reset" };
+  const server = [error, ...Array.from({ length: 4999 }, (_, index) => ({
+    seq: index + 2, time, level: "debug", source: "backend", message: "Checking connection",
+  }))];
+  const bridge = {
+    entries: async ({ after, limit }) => {
+      const entries = server.slice(after, after + limit);
+      const cursor = entries.at(-1)?.seq ?? after;
+      return { entries, cursor, more: cursor < server.length };
+    },
+  };
+  const { default: AppLogViewer } = await viteServer.ssrLoadModule("/src/components/AppLogViewer.jsx");
+  const dom = await mountReact(React.createElement(AppLogViewer, { bridge }), createFetchMock([]));
+  async function rollOver() {
+    server.push({ seq: 5001, time, level: "info", source: "backend", message: "Connection restored" });
+    await dom.flush(1000);
+    await dom.flush();
+  }
+  return { dom, error, rollOver };
+}
+
+test("Developer log resets a source chosen after its last live entry was evicted when following resumes", async () => {
+  for (const manual of [false, true]) {
+    const { dom, rollOver } = await mountFullDeveloperLog();
+    const list = () => dom.byLabel("Application log entries");
+    const source = () => dom.controlAfterLabel("Source");
+    try {
+      if (manual) await dom.click(dom.byText("Following"));
+      await dom.keyDown(list(), "Home");
+      await rollOver();
+      await dom.change(source(), "devices");
+      assert.equal(reactProps(source()).value, "devices");
+      const row = allElements(list()).find((node) => node.getAttribute?.("aria-selected") === "true");
+      assert.match(textOf(row), /Phone disconnected/);
+      await dom.pointer(list(), "onMouseDown", { target: row, ctrlKey: true });
+      if (manual) {
+        assert.equal(reactProps(source()).value, "devices");
+        await dom.click(dom.byText("Paused, 1 new"));
+      }
+      assert.ok(dom.byText("Following"));
+      assert.match(textOf(list()), /Connection restored/);
+      assert.equal(reactProps(source()).value, "all");
+    } finally { await dom.unmount(); }
+  }
+});
+
+test("Developer log keeps the selected entry, Copy and Ask Rem unchanged when the live log rolls over", async () => {
+  const { dom, error, rollOver } = await mountFullDeveloperLog();
+  const list = () => dom.byLabel("Application log entries");
+  const copied = [];
+  globalThis.navigator.clipboard = { writeText: async (text) => { copied.push(text); } };
+  const files = [];
+  const listen = (event) => files.push(event.detail.files[0]);
+  window.addEventListener("gofer:rem-attach-files", listen);
+  try {
+    await dom.keyDown(list(), "Home");
+    await dom.click(dom.byExactText("Copy"));
+    await dom.click(dom.byExactText("Ask Rem"));
+    assert.equal(copied[0], `${error.time} ERROR devices: ${error.message}`);
+    assert.ok((await files[0].text()).includes(copied[0]));
+
+    await rollOver();
+    assert.ok(dom.byText("Paused, 1 new"));
+    assert.ok(dom.byText("1 entry selected"));
+    assert.match(textOf(dom.controlAfterLabel("Source")), /Devices/);
+    assert.match(textOf(list()), /Phone disconnected/);
+    assert.doesNotMatch(textOf(list()), /Connection restored/);
+    await dom.click(dom.byExactText("Copy"));
+    await dom.click(dom.byExactText("Ask Rem"));
+    assert.equal(copied[1], copied[0]);
+    assert.equal(await files[1].text(), await files[0].text());
+
+    await dom.keyDown(list(), " ");
+    assert.ok(dom.byText("Following"));
+    assert.doesNotMatch(textOf(dom.controlAfterLabel("Source")), /Devices/);
+    assert.match(textOf(list()), /Connection restored/);
+    assert.doesNotMatch(textOf(list()), /Phone disconnected/);
+    await dom.click(dom.byTitle("Show debug"));
+    assert.ok(dom.byText("5000 matching entries."));
+  } finally { window.removeEventListener("gofer:rem-attach-files", listen); await dom.unmount(); }
+});
+
 test("Developer log rows can be drag-selected, then copied or sent to Rem from a right-click menu", async () => {
   const at = (minute) => new Date(Date.UTC(2026, 10, 5, 15, minute)).toISOString();
   const server = [
@@ -26400,6 +32941,22 @@ test("Developer log rows can be drag-selected, then copied or sent to Rem from a
     assert.equal(list().getAttribute("role"), "listbox");
     assert.equal(list().getAttribute("aria-multiselectable"), "true");
     assert.equal(rows().length, 3);
+
+    for (const modifier of [{ ctrlKey: true }, { metaKey: true }]) {
+      await dom.pointer(list(), "onMouseDown", { target: rows()[0] });
+      await dom.pointer(list(), "onMouseDown", { target: rows()[0], ...modifier });
+      assert.equal(selectedTexts().length, 0);
+      assert.ok(dom.byText("Following"), "toggling off the last row resumes following");
+    }
+    await dom.click(dom.byText("Following"));
+    await dom.keyDown(list(), "Home");
+    await dom.keyDown(list(), " ");
+    assert.equal(selectedTexts().length, 0);
+    assert.ok(dom.byText("Paused"), "Space respects a manual pause");
+    await dom.pointer(list(), "onMouseDown", { target: rows()[0] });
+    await dom.pointer(list(), "onMouseDown", { target: rows()[0], ctrlKey: true });
+    assert.equal(selectedTexts().length, 0);
+    await dom.click(dom.byText("Paused"));
 
     // Press on the newest row and drag down to the earlier launch's entry.
     await dom.pointer(list(), "onMouseDown", { target: rows()[0] });
@@ -26637,7 +33194,7 @@ test("Feature Preview turns on every experimental feature, restarting the backen
   const changes = [];
   const calls = [];
   let settings = settingsModule.normalizeAppSettings({});
-  let backend = { "device-network": false };
+  let backend = { "device-network": false, "computer-use": false };
   const features = {
     get: async () => backend,
     set: async (id, enabled) => { calls.push([id, enabled]); backend = { ...backend, [id]: enabled }; return { features: backend }; },
@@ -26658,7 +33215,7 @@ test("Feature Preview turns on every experimental feature, restarting the backen
   try {
     await dom.flush();
     assert.ok(dom.byLabel("Feature Preview"));
-    for (const label of ["Posts", "Second Brain", "Phone and desktop pairing"]) {
+    for (const label of ["Posts", "Second Brain", "Phone and desktop pairing", "RT Computer Use"]) {
       assert.equal(dom.byLabel(`Preview ${label}`).getAttribute("aria-checked"), "false", `${label} is off by default`);
     }
     // Rem is a standard feature, so it has no Feature Preview switch.
@@ -26675,6 +33232,97 @@ test("Feature Preview turns on every experimental feature, restarting the backen
     await dom.click(dom.byLabel("Preview Phone and desktop pairing"));
     await dom.flush();
     assert.deepEqual(calls, [["device-network", true]]);
+
+    const mode = () => allElements(dom.container).find(node => node.getAttribute?.("aria-label") === "RT Computer Use Auto mode");
+    assert.equal(mode(), undefined);
+    // RT Computer Use is read by the backend at startup, so it restarts it too.
+    await dom.click(dom.byLabel("Preview RT Computer Use"));
+    await dom.flush();
+    assert.deepEqual(calls, [["device-network", true], ["computer-use", true]]);
+    assert.equal(mode().getAttribute("aria-checked"), "true");
+    assert.doesNotMatch(dom.text(), /Remember KDE access/, "hidden without the native KDE driver");
+    backend["computer-kde"] = false;
+    await dom.click(mode());
+    await dom.flush();
+    assert.deepEqual(calls.at(-1), ["computer-auto", false]);
+    assert.equal(mode().getAttribute("aria-checked"), "false");
+    assert.match(dom.text(), /Manual mode asks/);
+
+    const kde = () => dom.byLabel("Remember KDE access");
+    assert.equal(kde().getAttribute("aria-checked"), "false");
+    await dom.click(kde());
+    await dom.flush();
+    assert.deepEqual(calls.at(-1), ["computer-kde", true]);
+    assert.equal(kde().getAttribute("aria-checked"), "true");
+    assert.match(dom.text(), /No permission saved yet/);
+    assert.equal(mode().getAttribute("aria-checked"), "false");
+    await dom.click(kde());
+    await dom.flush();
+    assert.deepEqual(calls.at(-1), ["computer-kde", false]);
+    assert.equal(kde().getAttribute("aria-checked"), "false");
+
+    // The action limit is off by default; turning it on starts at 300 and the number can change.
+    const limitSwitch = () => dom.byLabel("RT Computer Use action limit");
+    const limitCount = () => allElements(dom.container).find(node => node.getAttribute?.("aria-label") === "Actions per session");
+    assert.equal(limitSwitch().getAttribute("aria-checked"), "false");
+    assert.equal(limitCount(), undefined);
+    assert.match(dom.text(), /Off\. A session runs until you stop it\. Without live voice it also ends at 30 minutes\./);
+    await dom.click(limitSwitch());
+    await dom.flush();
+    assert.deepEqual(calls.at(-1), ["computer-action-limit", 300]);
+    assert.equal(limitSwitch().getAttribute("aria-checked"), "true");
+    assert.match(dom.text(), /Stop a session after 300 actions\. Changes apply next session\./);
+    await dom.focus(limitCount());
+    await dom.change(limitCount(), "1200");
+    await pressSettingKey(limitCount(), "Enter");
+    await dom.flush();
+    assert.deepEqual(calls.at(-1), ["computer-action-limit", 1200]);
+    assert.match(dom.text(), /Stop a session after 1,200 actions\./);
+    await dom.click(limitSwitch());
+    await dom.flush();
+    assert.deepEqual(calls.at(-1), ["computer-action-limit", false]);
+    assert.equal(limitCount(), undefined);
+
+    // Live voice stops listening after 15 minutes of silence by default; the choices are
+    // 1, 3, 5 and 15 minutes or never.
+    const quiet = () => dom.byLabel("RT Computer Use quiet timeout");
+    assert.equal(reactProps(quiet()).value, "15");
+    assert.deepEqual(allElements(quiet()).filter(el => el.tagName === "OPTION").map(el => [reactProps(el).value, textOf(el)]),
+      [["1", "1 minute"], ["3", "3 minutes"], ["5", "5 minutes"], ["15", "15 minutes"], ["never", "Never"]]);
+    assert.match(dom.text(), /Stop listening after silence/);
+    await dom.change(quiet(), "never");
+    await dom.flush();
+    assert.deepEqual(changes.at(-1), ["assistant.computerQuiet", "never"]);
+    assert.equal(reactProps(quiet()).value, "never");
+    assert.match(dom.text(), /The microphone stays on until you stop live voice/);
+    await dom.change(quiet(), "3");
+    await dom.flush();
+    assert.equal(settings.assistant.computerQuiet, "3");
+    assert.equal(settingsModule.normalizeAppSettings({ assistant: { computerQuiet: "45s" } }).assistant.computerQuiet, "15");
+    // The wake word is off by default; turning it on shows what's kept and the word to listen for.
+    const wake = () => dom.byLabel("RT Computer Use wake word");
+    const word = () => allElements(dom.container).find(node => node.getAttribute?.("aria-label") === "Word to listen for");
+    assert.equal(wake().getAttribute("aria-checked"), "false");
+    assert.equal(word(), undefined);
+    await dom.click(wake());
+    await dom.flush();
+    assert.deepEqual(changes.at(-1), ["assistant.computerWakeWordOn", true]);
+    assert.match(dom.text(), /Only the last 10 seconds of sound are kept, in memory on this computer/);
+    assert.equal(reactProps(word()).value, "computer");
+    await dom.focus(word());
+    await dom.change(word(), "");
+    await dom.change(word(), "Hey Rem");
+    await pressSettingKey(word(), "Enter");
+    await dom.flush();
+    assert.deepEqual(changes.at(-1), ["assistant.computerWakeWord", "Hey Rem"]);
+    assert.equal(settingsModule.normalizeAppSettings({}).assistant.computerWakeWordOn, false);
+    assert.equal(settingsModule.normalizeAppSettings({ assistant: { computerWakeWord: " " } }).assistant.computerWakeWord, "computer");
+    await dom.click(dom.byLabel("Preview RT Computer Use"));
+    await dom.flush();
+    assert.equal(mode(), undefined);
+    await dom.click(dom.byLabel("Preview RT Computer Use"));
+    await dom.flush();
+    assert.equal(mode().getAttribute("aria-checked"), "false");
   } finally { await dom.unmount(); }
 
   // Without the desktop app, backend-only previews cannot apply, so they are not listed.
@@ -26896,6 +33544,59 @@ test("Rem's rail button and the app icon show how many things need you, as the s
   }
 });
 
+test("the Posts rail button shows how many posts need you, and asks nothing while Posts is off", async () => {
+  const posts = [
+    { id: "due", state: "due", variants: [{ state: "due" }] },
+    { id: "failed", state: "failed", variants: [{ state: "failed" }] },
+    { id: "proposed", state: "proposed", variants: [{ state: "pending" }] },
+    { id: "draft", state: "draft", variants: [{ state: "pending" }] },
+  ];
+  const mount = async plugins => {
+    const fetchMock = createFetchMock([
+      jsonResponse("/api/workflows", workflowsPayload([])),
+      jsonResponse("/api/social/posts", { posts }),
+    ]);
+    const dom = await mountReact(React.createElement(appModule.default), fetchMock, {
+      storage: { [settingsModule.SETTINGS_STORAGE_KEY]: JSON.stringify({ plugins }) },
+    });
+    return { dom, fetchMock };
+  };
+  const tab = (dom, id) => allElements(dom.container).find(node => node.getAttribute?.("id") === `sidebar-tab-${id}`);
+  const badge = dom => allElements(tab(dom, "posts") ?? dom.container).find(node => node.getAttribute?.("data-needs-you") != null);
+  const until = async (dom, predicate) => {
+    for (let attempt = 0; attempt < 200 && !predicate(); attempt += 1) {
+      await dom.wait(10);
+      await dom.flush();
+    }
+  };
+
+  let { dom, fetchMock } = await mount({ enabled: { posts: true } });
+  try {
+    await until(dom, () => badge(dom));
+    // One due, one failed and one proposed post; the draft waits on whoever wrote it.
+    assert.equal(badge(dom)?.textContent, "3");
+    assert.equal(badge(dom).getAttribute("aria-hidden"), "true", "screen readers hear the description, not the digit");
+    assert.equal(tab(dom, "posts").getAttribute("aria-label"), "Posts");
+    assert.match(tab(dom, "posts").getAttribute("aria-description"), /3 need you/);
+    assert.match(tab(dom, "posts").getAttribute("title"), /^Posts \(.*3 need you\)/);
+    assert.ok(fetchMock.calls.some(call => call.url === "/api/social/posts"));
+  } finally {
+    await dom.unmount();
+  }
+
+  ({ dom, fetchMock } = await mount({}));
+  try {
+    await until(dom, () => tab(dom, "kanban"));
+    await dom.wait(30);
+    await dom.flush();
+    assert.equal(tab(dom, "posts"), undefined, "Posts is off");
+    assert.equal(badge(dom), undefined);
+    assert.equal(fetchMock.calls.some(call => String(call.url).startsWith("/api/social")), false, "no request while Posts is off");
+  } finally {
+    await dom.unmount();
+  }
+});
+
 test("a task sheet reads its prompt on its own, since the polled task list leaves prompts out", async () => {
   const remStore = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
   remStore.resetRemHomeStore();
@@ -26948,6 +33649,60 @@ test("a task sheet reads its prompt on its own, since the polled task list leave
     assert.equal(patches.length, 1);
     assert.equal(patches[0].title, "Sync all research");
     assert.equal("prompt" in patches[0], false);
+  } finally {
+    await dom.unmount();
+    remStore.resetRemHomeStore();
+  }
+});
+
+test("editing a repeating task offers every Rem, Rem first, and saving sends the picked Rem as its owner", async () => {
+  const remStore = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  remStore.resetRemHomeStore();
+  const patches = [];
+  const listed = { id: "t-owner", title: "Nightly docs", type: "research", revision: 3, state: "enabled", prompt: "Check the docs build.", schedule: { kind: "daily", local_time: "09:00", timezone: "UTC" }, active_run: null, last_run: null, acceptance_criteria: [] };
+  const rems = [{ id: "rem", name: "Rem", picture: "rem", default: true }, { id: "cody-1a2b", name: "Cody", picture: "teal" }];
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/workflows", workflowsPayload([workflowFixture({ id: "a", name: "Workflow A" })])),
+    jsonResponse("/api/rem/conversation", { conversation: { id: "rem", turn_state: "idle" }, messages: [], rems }),
+    jsonResponse("/api/rem/tasks", { tasks: [listed] }),
+    (url, options) => {
+      if (url !== "/api/rem/tasks/t-owner" || options?.method !== "PATCH") return null;
+      patches.push(JSON.parse(options.body));
+      return { ok: true, status: 200, json: async () => ({ task: { ...listed, revision: 4, rem_id: "cody-1a2b" } }) };
+    },
+  ]);
+  const dom = await mountReact(React.createElement(appModule.default), fetchMock, { storage: experimentalPluginStorage() });
+  const find = predicate => allElements(dom.container).find(predicate);
+  const hasLabel = label => allElements(dom.container).some(node => node.getAttribute?.("aria-label") === label);
+  const until = async predicate => {
+    for (let attempt = 0; attempt < 200 && !predicate(); attempt += 1) {
+      await dom.wait(10);
+      await dom.flush();
+    }
+  };
+  const owner = () => find(node => node.getAttribute?.("id") === "rem-task-owner");
+  try {
+    await until(() => hasLabel("Rem"));
+    await dom.click(dom.byLabel("Rem"));
+    await until(() => find(node => node.tagName === "BUTTON" && node.getAttribute("title") === "Research · Nightly docs"));
+    await React.act(() => remStore.openTaskSheet("t-owner"));
+    await until(() => owner());
+    assert.ok(owner(), "the sheet shows the Rem menu once there is more than one Rem");
+    const options = allElements(owner()).filter(node => node.tagName === "OPTION");
+    assert.deepEqual(options.map(node => [node.getAttribute("value"), textOf(node)]), [["rem", "Rem (default)"], ["cody-1a2b", "Cody"]]);
+    // A task without rem_id is the default Rem's.
+    assert.equal(reactProps(owner()).value, "rem");
+    await dom.change(owner(), "cody-1a2b");
+    await React.act(async () => {
+      const form = find(node => node.getAttribute?.("id") === "rem-task-form");
+      await reactProps(form).onSubmit(testEvent(form));
+    });
+    await until(() => patches.length);
+    assert.equal(patches.length, 1);
+    // Only the owner changed, for this revision.
+    assert.equal(patches[0].rem_id, "cody-1a2b");
+    assert.equal(patches[0].expected_revision, 3);
+    assert.deepEqual(Object.keys(patches[0]).filter(key => !["request_id", "expected_revision", "apply_to"].includes(key)), ["rem_id"]);
   } finally {
     await dom.unmount();
     remStore.resetRemHomeStore();
@@ -27300,10 +34055,12 @@ test("with the Rem plugin off, a Rem's settings still open in the side pane, and
   const remStore = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
   const remKanban = await viteServer.ssrLoadModule("/src/lib/remKanban.js");
   remStore.resetRemHomeStore();
+  const fixture = selfWorkFixture();
+  fixture.self_work.schedule = { last_period: { summary: "Finished 2 tasks.", message_id: "report" } };
   const fetchMock = createFetchMock([
     jsonResponse("/api/workflows", workflowsPayload([workflowFixture({ id: "a", name: "Workflow A" })])),
     jsonResponse("/api/rem/conversation", { conversation: { id: "rem", turn_state: "idle" }, messages: [] }),
-    url => url.startsWith("/api/rem/kanban") ? { ok: true, status: 200, json: async () => selfWorkFixture() } : null,
+    url => url.startsWith("/api/rem/kanban") ? { ok: true, status: 200, json: async () => fixture } : null,
     url => url.startsWith("/api/rem/tasks") ? { ok: true, status: 200, json: async () => ({ tasks: [] }) } : null,
   ]);
   const storage = { [settingsModule.SETTINGS_STORAGE_KEY]: JSON.stringify({ plugins: { enabled: { rem: false } } }) };
@@ -27319,6 +34076,9 @@ test("with the Rem plugin off, a Rem's settings still open in the side pane, and
     assert.ok(pane(), "the settings pane opens without the Rem plugin");
     assert.match(textOf(pane()), /Rem's settings/);
     assert.match(textOf(pane()), /Max threads/);
+    await until(() => textOf(pane()).includes("Turn on the Rem plugin"));
+    assert.match(textOf(pane()), /Turn on the Rem plugin to open the report/);
+    assert.doesNotMatch(textOf(pane()), /Open report/);
     await dom.click(dom.byLabel("Back to threads"));
     await until(() => !pane());
     assert.equal(pane(), undefined);
@@ -27346,6 +34106,126 @@ test("While you were away offers Open the board with the board on, and no empty 
       assert.deepEqual(buttons, board ? ["Open the board", "Got it"] : ["Got it"]);
     } finally { await dom.unmount(); }
   }
+});
+
+test("the self-work report words each row's outcome with an icon, and a row opens its ticket or thread", async () => {
+  const remKanban = await viteServer.ssrLoadModule("/src/lib/remKanban.js");
+  const reportModule = await viteServer.ssrLoadModule("/src/components/SelfWorkReport.jsx");
+  const report = { since: "2026-11-10T10:00:00Z", updated_at: "2026-11-10T12:00:00Z", unseen: false, summary: "Finished 1 ticket, 1 needs you.",
+    tickets_added: [], duplicates_merged: [], notes: [],
+    work_done: [
+      { ticket_id: "k1", title: "Tidy the settings pane", state: "done", summary: "Merged the two lists.", thread_id: "t1", at: "2026-11-10T11:00:00Z" },
+      { ticket_id: "k2", title: "Sign in to the store", state: "still_blocked", summary: "Needs your account.", thread_id: "t2", at: "2026-11-10T12:00:00Z" },
+      { ticket_id: "", title: "Research the app", state: "researched", summary: "Found 1 idea.", thread_id: "t3", at: "2026-11-10T10:30:00Z" },
+    ] };
+  const dom = await mountReact(React.createElement(reportModule.default, { report, ticketIds: new Set(["k1", "k2"]) }), createFetchMock([]));
+  const opened = [];
+  const listen = event => opened.push(event.detail);
+  globalThis.window.addEventListener("gofer:kanban-open", listen);
+  try {
+    remKanban.takeKanbanTicket();
+    const rows = allElements(dom.container).filter(node => node.tagName === "LI");
+    const row = title => rows.find(node => textOf(node).includes(title));
+    const outcome = node => textOf(allElements(node).find(child => child.getAttribute?.("class") === "kb-outcome"));
+    // The words say what happened, before the detail, and an icon sits with them.
+    assert.equal(outcome(row("Tidy the settings pane")), "Done");
+    assert.equal(outcome(row("Sign in to the store")), "Still needs you");
+    assert.equal(outcome(row("Research the app")), "Researched");
+    assert.match(textOf(row("Sign in to the store")), /Still needs you\s*Needs your account\./);
+    for (const node of rows) assert.ok(allElements(node).some(child => child.tagName === "svg" || child.tagName === "SVG"), "each outcome has an icon");
+    // A ticket on the board opens it; a row with only a thread opens the thread.
+    const button = node => allElements(node).find(child => child.tagName === "BUTTON");
+    assert.equal(button(row("Sign in to the store")).getAttribute("title"), "Open its ticket");
+    assert.equal(button(row("Research the app")).getAttribute("title"), "Open its thread");
+    await dom.click(button(row("Sign in to the store")));
+    assert.deepEqual(opened, [{ ticket_id: "k2" }]);
+    assert.deepEqual(remKanban.takeKanbanTicket(), { ticket_id: "k2", key: "" });
+  } finally {
+    globalThis.window.removeEventListener("gofer:kanban-open", listen);
+    await dom.unmount();
+  }
+  // With the board off no ticket is on it, so a row opens the thread that worked it.
+  assert.equal(remKanban.reportTicketIds({ tickets: [{ ticket_id: "k2" }] }, { state: { board_enabled: false } }).size, 0);
+  assert.deepEqual(remKanban.reportTarget(report.work_done[1], new Set()), { thread_id: "t2" });
+});
+
+test("While you were away lists each current block once and opens a thread without a ticket", async () => {
+  const fixture = selfWorkFixture();
+  fixture.board.tickets = [{ ticket_id: "a", title: "Connect the store", status: "blocked" }];
+  const work = [
+    { ticket_id: "a", thread_id: "first", title: "Sign in", state: "blocked" },
+    { ticket_id: "a", thread_id: "retry", title: "Connect the store", state: "still_blocked" },
+    { ticket_id: "b", thread_id: "second", title: "Update the help page", state: "blocked" },
+    { ticket_id: "b", thread_id: "second", title: "Update the help page", state: "done" },
+    { ticket_id: "", thread_id: "a", title: "Read feedback", state: "blocked" },
+    { ticket_id: "", thread_id: "a", title: "Read customer feedback", state: "blocked" },
+  ];
+  fixture.self_work.report = { ...fixture.self_work.report, unseen: true, summary: "Finished 1 ticket, 2 need you.", work_done: work };
+  const dom = await mountReact(React.createElement(remAwayReportModule.default, { loadRuns: async () => null }), createFetchMock([
+    jsonResponse("/api/rem/threads/a", { metadata: { id: "a", title: "Read customer feedback" }, messages: [] }),
+    url => url.startsWith("/api/rem/kanban") ? { ok: true, status: 200, json: async () => fixture } : null,
+  ]));
+  const opened = [];
+  const listen = event => opened.push(event.detail.threadId);
+  window.addEventListener("gofer:rem-open-thread", listen);
+  try {
+    const list = () => allElements(dom.container).find(node => node.getAttribute?.("data-testid") === "rem-away-needs");
+    for (let attempt = 0; attempt < 60 && !list(); attempt += 1) { await dom.wait(5); await dom.flush(); }
+    assert.match(textOf(dom.container), /Finished 1 ticket, 2 need you\./);
+    const buttons = allElements(list()).filter(node => node.tagName === "BUTTON");
+    assert.deepEqual(buttons.map(node => [textOf(node), node.getAttribute("title")]), [
+      ["Read customer feedback", "Open its thread"], ["Connect the store", "Open its ticket"],
+    ]);
+    await dom.click(buttons[0]);
+    await dom.flush();
+    assert.deepEqual(opened, ["a"]);
+  } finally {
+    window.removeEventListener("gofer:rem-open-thread", listen);
+    await dom.unmount();
+  }
+});
+
+test("While you were away names the tickets that need you, and one opens its ticket and marks the report seen", async () => {
+  const blocked = (n, state = "still_blocked") => ({ ticket_id: `k${n}`, title: `Stuck ticket ${n}`, state, summary: "Needs you.", thread_id: `t${n}`, at: `2026-11-10T1${n}:00:00Z` });
+  const away = work => {
+    const fixture = selfWorkFixture();
+    fixture.board.tickets = work.map(item => ({ ticket_id: item.ticket_id, title: item.title, status: "blocked" }));
+    fixture.self_work.report = { ...fixture.self_work.report, unseen: true, summary: `${work.length} need you.`, work_done: work };
+    return fixture;
+  };
+  const seen = [];
+  const mount = work => mountReact(React.createElement(remAwayReportModule.default, { loadRuns: async () => null }), createFetchMock([
+    (url, options) => { if (url.startsWith("/api/rem/kanban/report/seen")) { seen.push(JSON.parse(options.body)); return { ok: true, status: 200, json: async () => away(work) }; } return null; },
+    url => url.startsWith("/api/rem/kanban") ? { ok: true, status: 200, json: async () => away(work) } : null,
+  ]));
+  const list = dom => allElements(dom.container).find(node => node.getAttribute?.("data-testid") === "rem-away-needs");
+  const waitFor = async dom => { for (let attempt = 0; attempt < 60 && !list(dom); attempt += 1) { await dom.wait(5); await dom.flush(); } };
+
+  let dom = await mount([blocked(1), blocked(2)]);
+  const opened = [];
+  const listen = event => opened.push(event.detail);
+  globalThis.window.addEventListener("gofer:kanban-open", listen);
+  try {
+    await waitFor(dom);
+    const buttons = allElements(list(dom)).filter(node => node.tagName === "BUTTON");
+    // Newest first, each a button that opens its ticket.
+    assert.deepEqual(buttons.map(node => textOf(node)), ["Stuck ticket 2", "Stuck ticket 1"]);
+    await dom.click(buttons[1]);
+    await dom.flush();
+    assert.deepEqual(opened, [{ ticket_id: "k1" }]);
+    assert.deepEqual(seen, [{ updated_at: "2026-11-10T11:00:00Z" }], "opening one marks the report seen, as Open the board does");
+  } finally {
+    globalThis.window.removeEventListener("gofer:kanban-open", listen);
+    await dom.unmount();
+  }
+
+  // Five by name, then how many more; a ticket picked back up since isn't listed.
+  dom = await mount([1, 2, 3, 4, 5, 6, 7].map(n => blocked(n, n === 7 ? "blocked" : "still_blocked")).concat([{ ...blocked(8), state: "blocked", at: "2026-11-10T08:00:00Z" }, { ...blocked(8), state: "unblocked", at: "2026-11-10T09:00:00Z" }]));
+  try {
+    await waitFor(dom);
+    assert.deepEqual(allElements(list(dom)).filter(node => node.tagName === "BUTTON").map(node => textOf(node)), [7, 6, 5, 4, 3].map(n => `Stuck ticket ${n}`));
+    assert.match(textOf(list(dom)), /and 2 more$/);
+  } finally { await dom.unmount(); }
 });
 
 test("the Rem sidebar starts and stops self-work with one button and shows its real state", async () => {
@@ -28940,6 +35820,7 @@ function remChatServer(count, window) {
     const start = server.stored.findIndex(message => message.id === query.get("before"));
     if (start < 0) return { ok: false, status: 404, json: async () => ({ error: "That part of Rem's chat is no longer stored." }) };
     const target = query.get("through") ? server.stored.findIndex(message => message.id === query.get("through")) : -1;
+    if (query.has("through") && target < 0) return { ok: false, status: 404, json: async () => ({ error: "Message not found." }) };
     const size = Math.max(Number(query.get("limit") || 40), target >= 0 ? start - target + 10 : 0);
     const page = server.stored.slice(Math.max(0, start - size), start);
     return { ok: true, status: 200, json: async () => ({ messages: page, earlier: Math.max(0, start - size), tickets: {} }) };
@@ -29115,6 +35996,666 @@ test("Replies fold under the message they reply to, which shows its tasks and fi
   }
 });
 
+test("Open replies show the newest 5 under View older replies, and the first message opens the whole conversation to write in", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+  const composer = await viteServer.ssrLoadModule("/src/lib/remComposer.js");
+  store.resetRemHomeStore();
+  composer.resetRemComposer();
+  store.setRemHomeContext(null);
+  const at = new Date().toISOString();
+  const report = { id: "f1", name: "plan.html", path: "/work/plan.html", size: 10, type: "text/html" };
+  // A conversation of 8 replies under the user's first message, and a message on its own.
+  const replies = Array.from({ length: 8 }, (_, index) => index % 2
+    ? { id: `u-${index + 1}`, role: "user", body: `Note ${index + 1}`, created_at: at, read_at: at, refers_to: `r-${index}`, reply_root: "u-plan", referenced: { id: `r-${index}`, role: "rem", body: `Answer ${index}` } }
+    : { id: `r-${index + 1}`, role: "rem", body: `Answer ${index + 1}`, created_at: at, reply_root: "u-plan", ...(index === 0 ? { linked_files: [report] } : {}) });
+  const messages = [
+    { id: "u-plan", role: "user", body: "Write the release plan", created_at: at, read_at: at, replies: { count: 8, ids: replies.map(reply => reply.id), tasks: [], files: [report] } },
+    { id: "u-alone", role: "user", body: "Something else", created_at: at, read_at: at },
+    ...replies,
+  ];
+  const threads = [{ id: "u-plan", title: "Release plan", renamed: true, pinned: false, unread: false, running: false, replies: 8, updated_at: at, seq: 9, started_by: "user", rems: ["rem"] }];
+  const posts = [];
+  const fetchMock = createFetchMock([
+    (url, options = {}) => {
+      if (url !== "/api/rem/messages" || options.method !== "POST") return null;
+      posts.push(JSON.parse(options.body));
+      return { ok: true, status: 200, json: async () => ({ accepted: true, request_id: posts.at(-1).request_id }) };
+    },
+    (url) => url === "/api/rem/conversation" ? { ok: true, json: async () => ({ conversation: { id: "rem", turn_state: "idle" }, messages: [...messages], conversation_threads: threads }) } : null,
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+  ]);
+  const scrolled = [];
+  const restore = withChatJumps(scrolled);
+  // Every scrolling box is 4000 pixels tall, so scrolled to the bottom is scrollTop 4000.
+  let height = 4000;
+  const savedHeight = Object.getOwnPropertyDescriptor(TestElement.prototype, "scrollHeight");
+  Object.defineProperty(TestElement.prototype, "scrollHeight", { configurable: true, get: () => height });
+  const dom = await mountReact(React.createElement(workspace.default), fetchMock);
+  try {
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    const chat = () => dom.byLabel("Conversation with Rem");
+    const ids = root => allElements(root).map(node => node.getAttribute?.("data-message-id")).filter(Boolean);
+    const button = (root, text) => allElements(root).find(node => node.tagName === "BUTTON" && textOf(node) === text);
+    const row = (root, id) => allElements(root).find(node => node.getAttribute?.("data-message-id") === id);
+    const view = () => allElements(dom.container).find(node => node.getAttribute?.("aria-label") === "Conversation: Release plan");
+    assert.deepEqual(ids(chat()), ["u-alone", "u-plan"]);
+
+    // Open, the replies show the 5 newest, under View 3 older replies.
+    await dom.click(button(chat(), "8 replies"));
+    assert.deepEqual(ids(chat()), ["u-alone", "u-plan", "u-4", "r-5", "u-6", "r-7", "u-8"]);
+    await dom.click(button(chat(), "View 3 older replies"));
+    assert.deepEqual(ids(chat()), ["u-alone", "u-plan", ...replies.map(reply => reply.id)]);
+    assert.equal(button(chat(), "View 3 older replies"), undefined);
+    // Hiding them and opening them again shows the newest 5 again.
+    await dom.click(button(chat(), "Hide replies"));
+    await dom.click(button(chat(), "8 replies"));
+    assert.deepEqual(ids(chat()).slice(2), ["u-4", "r-5", "u-6", "r-7", "u-8"]);
+    assert.ok(button(chat(), "View 3 older replies"));
+
+    // A click on the first message's links or buttons, or beside its bubble, does its own thing.
+    const first = row(chat(), "u-plan");
+    const bubble = allElements(first).find(node => node.getAttribute?.("class") === "rem-bubble");
+    const clickRoot = target => React.act(async () => { reactProps(first).onClick(testEvent(target, { currentTarget: first })); });
+    await clickRoot(first);
+    await clickRoot(allElements(first).find(node => node.tagName === "BUTTON"));
+    assert.equal(view(), undefined);
+    // A click on its words opens the whole conversation over the chat, at the bottom.
+    assert.equal(first.getAttribute("title"), "Open conversation");
+    await clickRoot(allElements(bubble).find(node => node.tagName !== "BUTTON") || bubble);
+    await dom.flush();
+    assert.ok(view(), "the conversation opens");
+    const log = () => allElements(view()).find(node => node.getAttribute?.("aria-label") === "Messages in this conversation");
+    assert.deepEqual(ids(log()), ["u-plan", ...replies.map(reply => reply.id)], "every message, the oldest replies too");
+    assert.match(textOf(view()), /plan\.html/, "with the files its messages link");
+    assert.match(textOf(view()), /Release plan.*8 replies/);
+    const stream = allElements(view()).find(node => node.getAttribute?.("class") === "rem-stream");
+    assert.equal(stream.scrollTop, 4000, "it opens at the newest message");
+    assert.equal(document.activeElement, dom.byLabel("Back to all conversations"));
+    assert.equal(chat().parentNode.getAttribute("aria-hidden"), "true", "the chat underneath is out of reach");
+    // Replies to messages inside it show their quote; the first message needs none.
+    assert.ok(allElements(log()).some(node => node.getAttribute?.("class") === "rem-quote"));
+
+    // The message box writes in the conversation, replying to no message in particular.
+    const box = dom.byLabel("Message this conversation");
+    assert.equal(box.getAttribute("placeholder"), "Message this conversation");
+    await dom.change(box, "Also cover the phone");
+    await dom.click(dom.byLabel("Send"));
+    for (let attempt = 0; attempt < 40 && !posts.length; attempt++) await dom.wait(5);
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].body, "Also cover the phone");
+    assert.equal(posts[0].refers_to, "u-plan", "it joins the conversation");
+    const sent = posts[0].request_id;
+    assert.equal(ids(log()).at(-1), sent, "it shows at the end of the conversation at once");
+    assert.equal(allElements(row(log(), sent)).filter(node => node.getAttribute?.("class") === "rem-quote").length, 0, "with no quote of the first message");
+    // A new reply keeps it at the bottom.
+    height = 4600;
+    messages.push({ id: sent, role: "user", body: "Also cover the phone", created_at: at, read_at: at, refers_to: "u-plan", reply_root: "u-plan" },
+      { id: `reply-${sent}`, role: "rem", body: "Added the phone.", created_at: at, reply_root: "u-plan" });
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    assert.deepEqual(ids(log()).slice(-2), [sent, `reply-${sent}`]);
+    assert.equal(stream.scrollTop, 4600);
+    // A quote of one of its messages scrolls to it there, without leaving it.
+    await React.act(() => store.scrollRemChatTo("r-1"));
+    await dom.flush();
+    assert.ok(view());
+    assert.deepEqual(scrolled.at(-1), ["r-1", "center"]);
+    assert.equal(document.activeElement, row(log(), "r-1"));
+
+    // Back, at the top left, returns to every conversation in the chat.
+    await dom.click(dom.byLabel("Back to all conversations"));
+    await dom.flush();
+    assert.equal(view(), undefined);
+    assert.equal(chat().parentNode.getAttribute("aria-hidden"), null);
+    assert.equal(document.activeElement, row(chat(), "u-plan"), "the focus is back on the conversation");
+    assert.ok(dom.byLabel("Message Rem"), "the message box writes in the chat again");
+    // A jump to a reply older than the newest 5 shows them all.
+    assert.equal(row(chat(), "r-1"), undefined);
+    await React.act(() => store.scrollRemChatTo("r-1"));
+    await dom.flush();
+    assert.ok(row(chat(), "r-1"));
+    assert.deepEqual(scrolled.at(-1), ["r-1", "center"]);
+    // Open conversation, beside N replies, opens it too, at the bottom again; a jump to a
+    // message outside it goes back to the chat there.
+    await dom.click(button(chat(), "Open conversation"));
+    assert.ok(view());
+    assert.equal(document.activeElement, dom.byLabel("Back to all conversations"));
+    await React.act(() => store.scrollRemChatTo("u-alone"));
+    await dom.flush();
+    assert.equal(view(), undefined);
+    assert.deepEqual(scrolled.at(-1), ["u-alone", "center"]);
+  } finally {
+    await dom.unmount();
+    store.resetRemHomeStore();
+    composer.resetRemComposer();
+    restore();
+    if (savedHeight) Object.defineProperty(TestElement.prototype, "scrollHeight", savedHeight);
+    else delete TestElement.prototype.scrollHeight;
+  }
+});
+
+test("A self-work thread's first message shows the objective it serves, named as in Conversations, and opens the conversation", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  const at = new Date().toISOString();
+  const card = (task, title) => ({ task_id: task, run_id: `run-${task}`, thread_id: `worker-${task}`, title, type: "maintain", state: "succeeded", self_work: true });
+  // An objective's thread with a reply, Rem's thread for self-work toward none on its own
+  // right after another message of Rem's, and a conversation self-work didn't start.
+  const messages = [
+    { id: "sw-ux", role: "rem", body: "Started Tidy the empty chat.", created_at: at, work: card("ux", "Tidy the empty chat"), self_work_thread: "objective:abc", thread_title: "Improve UX quality across Raticode", replies: { count: 1, ids: ["sw-ux-2"], tasks: [], files: [] } },
+    { id: "sw-ux-2", role: "rem", body: "Started Label the search box.", created_at: at, reply_root: "sw-ux", work: card("label", "Label the search box") },
+    { id: "r-note", role: "rem", body: "Noted.", created_at: at },
+    { id: "sw-other", role: "rem", body: "Started Rank the backlog.", created_at: at, work: card("rank", "Rank the backlog"), self_work_thread: "other:rem", thread_title: "Other self-work" },
+    { id: "u-plain", role: "user", body: "Plan the release", created_at: at, read_at: at, replies: { count: 1, ids: ["r-plain"], tasks: [], files: [] } },
+    { id: "r-plain", role: "rem", body: "Here's the plan.", created_at: at, reply_root: "u-plain" },
+  ];
+  const thread = (id, title, renamed = false) => ({ id, title, renamed, pinned: false, unread: false, running: false, replies: 1, updated_at: at, started_by: "rem", rems: ["rem"] });
+  // The user renamed the objective's thread; the Other self-work one isn't listed yet.
+  let threads = [thread("sw-ux", "Improve UX quality", true), thread("u-plain", "Plan the release")];
+  const fetchMock = createFetchMock([
+    (url) => url === "/api/rem/conversation" ? { ok: true, json: async () => ({ conversation: { id: "rem", turn_state: "idle" }, messages: [...messages], conversation_threads: threads }) } : null,
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+  ]);
+  const dom = await mountReact(React.createElement(workspace.default), fetchMock);
+  try {
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    const chat = () => dom.byLabel("Conversation with Rem");
+    const lines = () => allElements(chat()).filter(node => node.getAttribute?.("class") === "rem-thread-objective");
+    const row = id => allElements(chat()).find(node => node.getAttribute?.("data-message-id") === id);
+    const above = id => { const message = row(id); const siblings = [...message.parentNode.childNodes]; return siblings[siblings.indexOf(message) - 1]; };
+    // Each self-work thread's first message has its line right above it, the user's name
+    // for the thread first, else the one self-work gave it; the user's conversation has none.
+    assert.deepEqual(lines().map(textOf), ["Self-work · Improve UX quality", "Self-work · Other self-work"]);
+    assert.equal(textOf(above("sw-ux")), "Self-work · Improve UX quality");
+    assert.equal(textOf(above("sw-other")), "Self-work · Other self-work");
+    assert.notEqual(above("u-plain")?.getAttribute?.("class"), "rem-thread-objective");
+    // Under its line, a message after another of Rem's starts a run of its own: its picture
+    // shows and no rule parts it from the line.
+    assert.equal(row("sw-other").getAttribute("data-first"), "true");
+    assert.equal(row("sw-other").getAttribute("data-follows"), null);
+    assert.ok(allElements(row("sw-other")).some(node => /(^|\s)rem-face(\s|$)/.test(node.getAttribute?.("class") || "")), "its picture shows");
+    // Hovering the line shows all of it, for a name cut short.
+    assert.equal(above("sw-ux").getAttribute("title"), "Open conversation: Self-work · Improve UX quality");
+    assert.equal(row("sw-ux-2"), undefined, "replies stay folded");
+    // Renamed again in Conversations, the line follows.
+    threads = [thread("sw-ux", "Polish Raticode", true), thread("u-plain", "Plan the release")];
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    assert.equal(textOf(above("sw-ux")), "Self-work · Polish Raticode");
+    // Clicking the line opens the conversation.
+    await dom.click(above("sw-ux"));
+    await dom.flush();
+    const view = allElements(dom.container).find(node => node.getAttribute?.("aria-label") === "Conversation: Polish Raticode");
+    assert.ok(view, "the conversation opens");
+    // Inside it the header names the thread, so its first message has no line.
+    assert.equal(allElements(view).filter(node => node.getAttribute?.("class") === "rem-thread-objective").length, 0);
+  } finally {
+    await dom.unmount();
+    store.resetRemHomeStore();
+  }
+});
+
+test("A conversation's first message lists its 3 newest tasks and only their files, as chips, with N more opening the conversation", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  const at = new Date().toISOString();
+  // 8 tasks in the replies, the one heard from last at the end; the oldest still works. Each
+  // task's card links its own file, and Rem's own answer links one more.
+  const cards = Array.from({ length: 8 }, (_, index) => ({ task_id: `t${index + 1}`, run_id: `run-${index + 1}`, thread_id: `worker-${index + 1}`, title: `Task ${index + 1}`, type: "maintain", state: index ? "succeeded" : "executing", message_id: `card-${index + 1}` }));
+  const files = cards.map((work, index) => ({ id: `f${index + 1}`, name: `file-${index + 1}.txt`, path: `/work/file-${index + 1}.txt`, size: 10, type: "text/plain", task_ids: [work.task_id] }));
+  const answerFile = { id: "fa", name: "answer.txt", path: "/work/answer.txt", size: 10, type: "text/plain", task_ids: [] };
+  const replies = cards.map((work, index) => ({ id: work.message_id, role: "rem", body: `Started Task ${index + 1}.`, created_at: at, reply_root: "u-big", work, linked_files: [files[index]] }));
+  replies.push({ id: "answer", role: "rem", body: "Here's the summary.", created_at: at, reply_root: "u-big", linked_files: [answerFile] });
+  const messages = [
+    { id: "u-big", role: "user", body: "Do the big job", created_at: at, read_at: at, replies: { count: replies.length, ids: replies.map(reply => reply.id), tasks: cards, files: [...files, answerFile] } },
+    ...replies,
+  ];
+  const threads = [{ id: "u-big", title: "Big job", renamed: true, pinned: false, unread: false, running: true, replies: replies.length, updated_at: at, seq: 13, started_by: "user", rems: ["rem"] }];
+  const tasks = cards.map((work, index) => ({ id: work.task_id, title: work.title, type: "maintain", schedule: { kind: "once" }, message_id: work.message_id,
+    ...(index ? { last_run: { id: work.run_id, state: "succeeded", thread_id: work.thread_id } } : { active_run: { id: work.run_id, state: "executing", thread_id: work.thread_id } }) }));
+  const fetchMock = createFetchMock([
+    (url) => url === "/api/rem/conversation" ? { ok: true, json: async () => ({ conversation: { id: "rem", turn_state: "idle" }, messages: [...messages], conversation_threads: threads }) } : null,
+    (url) => url === "/api/rem/tasks" ? { ok: true, json: async () => ({ tasks: tasks.map(task => ({ ...task })) }) } : null,
+  ]);
+  const restore = withChatJumps([]);
+  const dom = await mountReact(React.createElement(workspace.default), fetchMock);
+  try {
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    const chat = () => dom.byLabel("Conversation with Rem");
+    const group = () => allElements(chat()).find(node => node.getAttribute?.("data-root") === "u-big");
+    const labelled = label => allElements(group()).find(node => node.getAttribute?.("aria-label") === label);
+    const button = text => allElements(group()).find(node => node.tagName === "BUTTON" && textOf(node) === text);
+    const view = () => allElements(dom.container).find(node => node.getAttribute?.("aria-label") === "Conversation: Big job");
+    // The 3 tasks heard from most recently, newest first; the oldest, still working, waits in the conversation.
+    const rows = allElements(labelled("Tasks in the replies")).filter(node => node.tagName === "LI");
+    assert.deepEqual(rows.map(row => textOf(row).match(/Task \d+/)[0]), ["Task 8", "Task 7", "Task 6"]);
+    assert.ok(button("5 more tasks"));
+    // Only those tasks' files and Rem's own answer's, as chips.
+    const shown = labelled("Files in the replies");
+    const chips = allElements(shown).filter(node => node.getAttribute?.("data-attachment-chip") != null).map(node => node.getAttribute("data-attachment-name"));
+    assert.deepEqual(chips, ["file-6.txt", "file-7.txt", "file-8.txt", "answer.txt"]);
+    assert.ok(button("5 more files"));
+    // The task cards in the chat are one line each: no progress steps until asked.
+    assert.equal(allElements(chat()).filter(node => node.getAttribute?.("class") === "rem-progress").length, 0);
+    // "5 more tasks" opens the conversation, which shows every task card and file.
+    assert.equal(view(), undefined);
+    await dom.click(button("5 more tasks"));
+    await dom.flush();
+    assert.ok(view(), "the conversation opens");
+    for (const index of [1, 2, 3, 4, 5]) assert.match(textOf(view()), new RegExp(`Task ${index}\\b`));
+    for (const index of [1, 2, 3, 4, 5]) assert.match(textOf(view()), new RegExp(`file-${index}\\.txt`));
+    // The working task's card shows its steps once its arrow is pressed.
+    const card = allElements(view()).find(node => node.getAttribute?.("class") === "rem-work" && textOf(node).startsWith("Task 1Maintain · Working"));
+    const steps = allElements(card).find(node => node.getAttribute?.("aria-label") === "Show progress");
+    assert.equal(steps.getAttribute("aria-expanded"), "false");
+    await dom.click(steps);
+    assert.ok(allElements(card).some(node => node.getAttribute?.("aria-label") === "Progress"));
+    await dom.click(dom.byLabel("Back to all conversations"));
+    await dom.flush();
+    // "5 more files" opens it too.
+    await dom.click(button("5 more files"));
+    await dom.flush();
+    assert.ok(view());
+  } finally {
+    await dom.unmount();
+    store.resetRemHomeStore();
+    restore();
+  }
+});
+
+test("Show previews, N more files, N replies and Open conversation share one row under a conversation's files", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  const at = new Date().toISOString();
+  // 8 pictures Rem's answer linked: the newest 6 show as chips, 2 wait in the conversation.
+  const files = Array.from({ length: 8 }, (_, index) => ({ id: `p${index + 1}`, name: `shot-${index + 1}.png`, path: `/work/shot-${index + 1}.png`, size: 10, type: "image/png", task_ids: [] }));
+  const replies = [{ id: "answer", role: "rem", body: "Screenshots attached.", created_at: at, reply_root: "u-shots", linked_files: files },
+    { id: "thanks", role: "rem", body: "Anything else?", created_at: at, reply_root: "u-shots" }];
+  const messages = [
+    { id: "u-shots", role: "user", body: "Take the screenshots", created_at: at, read_at: at, replies: { count: replies.length, ids: replies.map(reply => reply.id), tasks: [], files } },
+    ...replies,
+  ];
+  const threads = [{ id: "u-shots", title: "Screenshots", renamed: true, pinned: false, unread: true, running: false, replies: replies.length, updated_at: at, seq: 3, started_by: "user", rems: ["rem"] }];
+  const fetchMock = createFetchMock([
+    (url) => url === "/api/rem/conversation" ? { ok: true, json: async () => ({ conversation: { id: "rem", turn_state: "idle" }, messages: [...messages], conversation_threads: threads }) } : null,
+    (url) => url === "/api/rem/tasks" ? { ok: true, json: async () => ({ tasks: [] }) } : null,
+  ]);
+  const restore = withChatJumps([]);
+  const dom = await mountReact(React.createElement(workspace.default), fetchMock);
+  try {
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    const group = () => allElements(dom.byLabel("Conversation with Rem")).find(node => node.getAttribute?.("data-root") === "u-shots");
+    const files = () => allElements(group()).find(node => node.getAttribute?.("aria-label") === "Files in the replies");
+    const row = () => allElements(group()).find(node => node.getAttribute?.("class") === "rem-reply-actions");
+    const buttons = () => allElements(row()).filter(node => node.tagName === "BUTTON");
+    // One row, in this order, with the replies' unread dot and name kept.
+    assert.deepEqual(buttons().map(textOf), ["Show previews", "2 more files", "2 replies", "Open conversation"]);
+    const [previews, more, toggle] = buttons();
+    assert.equal(toggle.getAttribute("aria-label"), "2 replies, new");
+    assert.ok(allElements(toggle).some(node => node.getAttribute?.("class") === "rem-reply-new"), "the unread dot shows");
+    // The files themselves show only chips, with no Show previews of their own.
+    assert.equal(allElements(files()).filter(node => node.tagName === "BUTTON" && /previews$/.test(textOf(node))).length, 0);
+    assert.equal(allElements(files()).filter(node => node.getAttribute?.("data-attachment-chip") != null).length, 6);
+    // Show previews in the row opens the chips as tiles, and becomes Hide previews in place.
+    assert.equal(previews.getAttribute("aria-expanded"), "false");
+    await dom.click(previews);
+    assert.equal(textOf(buttons()[0]), "Hide previews");
+    assert.equal(buttons()[0].getAttribute("aria-expanded"), "true");
+    assert.ok(allElements(files()).some(node => node.getAttribute?.("data-attachment-grid") != null), "the tiles show");
+    await dom.click(buttons()[0]);
+    assert.equal(textOf(buttons()[0]), "Show previews");
+    assert.equal(allElements(files()).filter(node => node.getAttribute?.("data-attachment-chip") != null).length, 6);
+    // 2 more files still opens the conversation.
+    await dom.click(more);
+    await dom.flush();
+    assert.ok(allElements(dom.container).find(node => node.getAttribute?.("aria-label") === "Conversation: Screenshots"));
+  } finally {
+    await dom.unmount();
+    store.resetRemHomeStore();
+    restore();
+  }
+});
+
+test("Conversations keeps the opening name across polls and the draft across rename failures", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const pane = await viteServer.ssrLoadModule("/src/components/RemConversations.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  let thread = { id: "plan", title: "Travel plans", started_by: "user", seq: 7, replies: 1 };
+  const changes = [];
+  const pending = Promise.withResolvers();
+  const fetchMock = createFetchMock([
+    url => url === "/api/rem/conversation" ? Response.json({ messages: [], conversation_threads: [thread] }) : null,
+    (url, options) => {
+      if (url !== "/api/rem/conversation-threads/plan") return null;
+      changes.push(JSON.parse(options.body));
+      if (changes.length === 1) return pending.promise;
+      if (changes.length === 2) return Response.json({ error: "Try again." }, { status: 503 });
+      thread = { ...thread, title: "Travel plans", renamed: false };
+      return Response.json({ thread });
+    },
+  ]);
+  const dom = await mountReact(React.createElement(pane.default, { onShowThreads() {} }), fetchMock);
+  const edit = async () => {
+    await dom.click(dom.byLabel(`Options for ${thread.title}`));
+    await dom.click(allElements(dom.container).find(node => node.getAttribute?.("role") === "menuitem" && textOf(node) === "Rename"));
+  };
+  const field = () => dom.byLabel("Conversation thread name");
+  const submit = async () => {
+    const form = dom.ancestor(field(), "FORM");
+    await React.act(async () => { reactProps(form).onSubmit(testEvent(form)); });
+    await dom.flush();
+  };
+  try {
+    await React.act(() => store.refreshRemHome());
+    await edit();
+    thread = { ...thread, title: "Train times", renamed: true };
+    await React.act(() => store.refreshRemHome());
+    await submit();
+    assert.deepEqual(changes, []);
+    await edit();
+    await dom.change(field(), "");
+    await dom.change(field(), "Hotel bookings");
+    await submit();
+    assert.deepEqual(changes, [{ title: "Hotel bookings", expected_title: "Train times" }]);
+    assert.equal(reactProps(field()).readOnly, true);
+    thread = { ...thread, title: "Friday departures", pinned: true };
+    await React.act(() => pending.resolve(Response.json({ error: "The name changed." }, { status: 409 })));
+    await dom.flush();
+    assert.equal(field().value, "Hotel bookings");
+    assert.match(dom.text(), /Friday departures/);
+    assert.match(dom.text(), /Replace/);
+    await submit();
+    assert.deepEqual(changes[1], { title: "Hotel bookings", expected_title: "Friday departures" });
+    assert.equal(field().value, "Hotel bookings");
+    assert.match(dom.text(), /Try again.*Friday departures/);
+    await dom.change(field(), "");
+    await submit();
+    assert.deepEqual(changes.at(-1), { title: "", expected_title: "Friday departures" });
+    assert.match(dom.text(), /Travel plans/);
+  } finally {
+    await dom.unmount();
+    store.resetRemHomeStore();
+  }
+});
+
+async function mountPendingConversationRename(t) {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const pane = await viteServer.ssrLoadModule("/src/components/RemConversations.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  const key = "raticode.remConversations.collapsed";
+  window.localStorage.removeItem(key);
+  const plan = { id: "plan", title: "Train times", unread: true, seq: 7 };
+  const other = { id: "other", title: "Packing list", seq: 8 };
+  const pending = Promise.withResolvers();
+  const fetchMock = createFetchMock([
+    url => url === "/api/rem/conversation" ? Response.json({ messages: [], conversation_threads: [other, plan] }) : null,
+    url => url === "/api/rem/conversation-threads/plan" ? pending.promise : null,
+  ]);
+  const dom = await mountReact(React.createElement(pane.default, { onShowThreads() {} }), fetchMock);
+  t.after(async () => {
+    await dom.unmount();
+    window.localStorage.removeItem(key);
+    store.resetRemHomeStore();
+  });
+  const edit = async title => {
+    await dom.click(dom.byLabel(`Options for ${title}`));
+    await dom.click(allElements(dom.container).find(node => node.getAttribute?.("role") === "menuitem" && textOf(node) === "Rename"));
+  };
+  const field = group => allElements(dom.byLabel(`${group} conversation threads`)).find(node => node.getAttribute?.("aria-label") === "Conversation thread name");
+  const refuse = async (status, error) => {
+    await React.act(() => pending.resolve(Response.json({ error }, { status })));
+    await dom.flush();
+  };
+  await React.act(() => store.refreshRemHome());
+  await edit(plan.title);
+  await dom.change(field("Unread"), "Hotel bookings");
+  const form = dom.ancestor(field("Unread"), "FORM");
+  await React.act(async () => { reactProps(form).onSubmit(testEvent(form)); });
+  await dom.flush();
+  assert.equal(reactProps(field("Unread")).readOnly, true);
+  return { dom, plan, edit, field, refuse };
+}
+
+test("Conversations keeps pending and failed rename drafts independent", async t => {
+  const { dom, edit, field, refuse } = await mountPendingConversationRename(t);
+  await edit("Packing list");
+  await dom.change(field("Read"), "Day packs");
+  await refuse(503, "Try again.");
+  assert.equal(field("Unread")?.value, "Hotel bookings");
+  assert.match(textOf(dom.byLabel("Unread conversation threads")), /Try again.*Train times/);
+  assert.equal(field("Read").value, "Day packs");
+  await dom.click(allElements(dom.byLabel("Read conversation threads")).find(node => node.getAttribute?.("aria-label") === "Cancel rename"));
+  assert.equal(field("Read"), undefined);
+  assert.equal(field("Unread").value, "Hotel bookings");
+});
+
+test("Conversations keeps Enter on the focused rename when a conflicting draft moves to Pinned", async t => {
+  const { dom, plan, edit, field, refuse } = await mountPendingConversationRename(t);
+  await edit("Packing list");
+  const active = field("Read");
+  assert.equal(document.activeElement, active);
+  await dom.change(active, "Day packs");
+  Object.assign(plan, { pinned: true, title: "Friday departures" });
+  await refuse(409, "The name changed.");
+  assert.equal(field("Pinned").value, "Hotel bookings");
+  assert.match(textOf(dom.byLabel("Pinned conversation threads")), /Replace.*Friday departures/);
+  assert.equal(document.activeElement, active);
+
+  // The test DOM needs the browser's default Enter action on the focused form.
+  await dom.keyDown(document.activeElement, "Enter", { preventDefault: () => assert.fail("Enter must reach the form") });
+  const form = dom.ancestor(document.activeElement, "FORM");
+  await React.act(() => reactProps(form).onSubmit(testEvent(form)));
+  const saves = dom.fetchCalls.filter(call => call.options.method === "POST");
+  assert.deepEqual(saves.map(({ url, options }) => [url, JSON.parse(options.body)]), [
+    ["/api/rem/conversation-threads/plan", { title: "Hotel bookings", expected_title: "Train times" }],
+    ["/api/rem/conversation-threads/other", { title: "Day packs", expected_title: "Packing list" }],
+  ]);
+  assert.equal(field("Read"), undefined);
+  const draft = field("Pinned");
+  assert.equal(draft.value, "Hotel bookings");
+  draft.select = () => assert.fail("Returning to a draft must not select all its text");
+  await dom.focus(draft);
+});
+
+test("Conversations keeps a rename visible when a conflict moves it into a collapsed section", async t => {
+  const { dom, plan, field, refuse } = await mountPendingConversationRename(t);
+  const read = dom.byLabel("Read conversation threads");
+  await dom.click(allElements(read).find(node => node.getAttribute?.("class") === "rem-thread-group-toggle"));
+  Object.assign(plan, { unread: false, title: "Friday departures" });
+  await refuse(409, "The name changed.");
+  assert.equal(field("Read")?.value, "Hotel bookings");
+  assert.match(textOf(read), /Friday departures/);
+  assert.match(textOf(read), /Replace/);
+  assert.doesNotMatch(textOf(read), /Packing list/);
+  await dom.click(dom.byLabel("Cancel rename"));
+  assert.equal(read.getAttribute("data-collapsed"), "true");
+  assert.equal(field("Read"), undefined);
+});
+
+test("Conversations discards stale name matches and reads only the selected older result", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const pane = await viteServer.ssrLoadModule("/src/components/RemConversations.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  const pin = { id: "pin", title: "Harbor map", pinned: true, involved: true, rems: ["astra"], unread: true, seq: 180 };
+  const older = { ...pin, id: "draft", pinned: false, title: "North Lighthouse", renamed: true, seq: 8, latest_id: "done", replies: 1 };
+  const pending = Promise.withResolvers();
+  const reads = [];
+  const searches = [];
+  const fetchMock = createFetchMock([
+    url => url === "/api/rem/conversation" ? Response.json({ conversation: { id: "rem" }, messages: [],
+      conversation_threads: [pin, { ...pin, id: "other", involved: false }],
+      rems: [{ id: "rem", name: "Rem", default: true }, { id: "astra", name: "Astra" }] }) : null,
+    (url, options) => {
+      if (url.startsWith("/api/rem/search?")) {
+        searches.push(Object.fromEntries(new URL(url, "https://example.test").searchParams));
+        return searches.length === 1 ? pending.promise : Response.json({ conversation_threads: [older], next: null });
+      }
+      if (url !== "/api/rem/conversation-threads/draft") return null;
+      if (options.method !== "POST") return Response.json({ messages: [
+        { id: "draft", role: "user", body: "When is the tour?" },
+        { id: "done", role: "rem", reply_root: "draft", body: "On Friday." },
+      ] });
+      reads.push(JSON.parse(options.body));
+      return Response.json({ thread: older });
+    },
+  ]);
+  const dom = await mountReact(React.createElement(pane.default, { onShowThreads() {} }), fetchMock);
+  const listed = () => allElements(dom.container).map(node => node.getAttribute?.("data-thread-id")).filter(Boolean);
+  try {
+    await React.act(() => store.refreshRemHome());
+    await React.act(() => store.setRemFilter("astra"));
+    await dom.change(dom.byLabel("Search conversation names"), "lighthouse");
+    await dom.wait(300);
+    await dom.click(allElements(dom.container).find(node => node.getAttribute?.("class") === "rem-conversations-mine"));
+    await dom.wait(300);
+    assert.deepEqual(searches, [
+      { scope: "conversations", q: "lighthouse", rem_id: "astra" },
+      { scope: "conversations", q: "lighthouse", mine: "1", rem_id: "astra" },
+    ]);
+    await React.act(() => pending.resolve(Response.json({ conversation_threads: [pin] })));
+    assert.deepEqual(listed(), ["draft"]);
+    assert.deepEqual(reads, []);
+    await dom.click(allElements(dom.container).find(node => node.getAttribute?.("title") === older.title));
+    await dom.flush();
+    assert.match(textOf(dom.container), /On Friday/);
+    assert.deepEqual(reads, [{ read: true, read_seq: 8 }]);
+    await dom.click(dom.byLabel("Back to conversations"));
+    assert.deepEqual(listed(), ["draft"]);
+    await dom.click(dom.byLabel("Clear search"));
+    assert.deepEqual(listed(), ["pin"]);
+    assert.deepEqual(store.getState().conversationThreads[0], pin);
+    assert.equal(store.getState().remFilter, "astra");
+    assert.equal(store.getState().messageRequest, null);
+  } finally {
+    await dom.unmount();
+    store.resetRemHomeStore();
+  }
+});
+
+test("Conversations keeps a failed load unread and retries only through the displayed reply", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const pane = await viteServer.ssrLoadModule("/src/components/RemConversations.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  const thread = { id: "ask", title: "Release date", started_by: "user", replies: 1, unread: true, seq: 8, latest_id: "stale" };
+  const root = { id: thread.id, role: "user", body: "When is the release?" };
+  const reply = { id: "date", role: "rem", reply_root: root.id, body: "On Friday." };
+  const delayed = Promise.withResolvers();
+  const retry = Promise.withResolvers();
+  const loads = [delayed.promise, Response.json({ error: "Offline" }, { status: 503 }), Response.json({ messages: [root] }), retry.promise];
+  const marks = [];
+  const fetchMock = createFetchMock([
+    url => url === "/api/rem/conversation" ? Response.json({ conversation: { id: "rem" }, messages: [], conversation_threads: [thread] }) : null,
+    (url, options) => {
+      if (url !== "/api/rem/conversation-threads/ask") return null;
+      if (options.method !== "POST") return loads.shift();
+      marks.push(JSON.parse(options.body));
+      return Response.json({ thread });
+    },
+  ]);
+  const dom = await mountReact(React.createElement(pane.default, { onShowThreads() {} }), fetchMock);
+  const open = () => dom.click(allElements(dom.container).find(node => node.getAttribute?.("title") === thread.title && node.tagName === "BUTTON"));
+  try {
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    await open();
+    await dom.click(dom.byLabel("Back to conversations"));
+    await React.act(() => delayed.resolve(Response.json({ messages: [root, { ...reply, id: "stale" }] })));
+    await dom.flush();
+    assert.deepEqual(marks, [], "leaving before the answer must not mark the thread read");
+    assert.match(textOf(dom.byLabel("Unread conversation threads")), /Release date/);
+    // Another message replaced the cached reply without changing the count.
+    Object.assign(thread, { seq: 9, latest_id: "date" });
+    await React.act(() => store.refreshRemHome());
+    await open();
+    await dom.flush();
+    assert.match(textOf(dom.container), /Couldn't load/);
+    assert.deepEqual(marks, []);
+    await dom.click(dom.byText("Retry"));
+    await dom.flush();
+    assert.deepEqual(marks, [], "an incomplete response is still retryable");
+    await dom.click(dom.byText("Retry"));
+    Object.assign(thread, { replies: 2, seq: 10, latest_id: "later" });
+    await React.act(() => store.refreshRemHome());
+    assert.deepEqual(marks, []);
+    await React.act(() => retry.resolve(Response.json({ messages: [root, reply] })));
+    await dom.flush();
+    assert.ok(allElements(dom.container).some(node => node.getAttribute?.("data-message-id") === reply.id));
+    assert.deepEqual(marks, [{ read: true, read_seq: 9 }]);
+    await dom.click(dom.byLabel("Back to conversations"));
+    assert.match(textOf(dom.byLabel("Unread conversation threads")), /Release date/);
+  } finally {
+    await dom.unmount();
+    store.resetRemHomeStore();
+  }
+});
+
+test("A thread opened in the Conversations pane starts at its newest message and follows new ones until you scroll up", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const pane = await viteServer.ssrLoadModule("/src/components/RemConversations.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  const at = new Date().toISOString();
+  const replies = Array.from({ length: 6 }, (_, index) => ({ id: `pane-r${index + 1}`, role: "rem", body: `Reply ${index + 1}`, created_at: at, reply_root: "pane-root" }));
+  const stored = [{ id: "pane-root", role: "user", body: "Plan the release", created_at: at, read_at: at, replies: { count: 6, ids: replies.map(reply => reply.id), tasks: [], files: [] } }, ...replies];
+  const threads = () => [{ id: "pane-root", title: "Plan the release", renamed: false, pinned: false, unread: false, running: false, replies: stored.length - 1, updated_at: at, seq: stored.length, started_by: "user", rems: ["rem"] }];
+  const fetchMock = createFetchMock([
+    (url) => url === "/api/rem/conversation" ? { ok: true, json: async () => ({ conversation: { id: "rem", turn_state: "idle" }, messages: stored.map(message => ({ ...message })), conversation_threads: threads() }) } : null,
+    (url) => url === "/api/rem/tasks" ? { ok: true, json: async () => ({ tasks: [] }) } : null,
+  ]);
+  const dom = await mountReact(React.createElement(pane.default, { onShowThreads() {} }), fetchMock);
+  try {
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    const scroller = allElements(dom.container).find(node => (node.getAttribute?.("class") || "").split(" ").includes("rem-conversations-scroll"));
+    // The list was scrolled a little; the thread is far taller than the pane.
+    Object.assign(scroller, { scrollHeight: 3000, clientHeight: 400, scrollTop: 40 });
+    await dom.click(allElements(dom.container).find(node => node.tagName === "BUTTON" && /Plan the release/.test(textOf(node)) && node.getAttribute("class") === "rem-conversation-open"));
+    await dom.flush();
+    assert.ok(allElements(dom.container).some(node => node.getAttribute?.("data-message-id") === "pane-r6"));
+    // It opens at the end, with the newest reply in view.
+    assert.equal(scroller.scrollTop, 3000);
+    // A new reply arrives and the thread grows: it follows to the new end.
+    stored.push({ id: "pane-r7", role: "rem", body: "Reply 7", created_at: at, reply_root: "pane-root" });
+    stored[0] = { ...stored[0], replies: { ...stored[0].replies, count: 7, ids: [...stored[0].replies.ids, "pane-r7"] } };
+    scroller.scrollHeight = 3400;
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    assert.equal(scroller.scrollTop, 3400);
+    // Scrolled up to read, a new reply doesn't pull it down.
+    await dom.pointer(scroller, "onScroll");
+    scroller.scrollTop = 500;
+    await dom.pointer(scroller, "onScroll");
+    stored.push({ id: "pane-r8", role: "rem", body: "Reply 8", created_at: at, reply_root: "pane-root" });
+    stored[0] = { ...stored[0], replies: { ...stored[0].replies, count: 8, ids: [...stored[0].replies.ids, "pane-r8"] } };
+    scroller.scrollHeight = 3800;
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    assert.equal(scroller.scrollTop, 500);
+    // Back puts the list where it was.
+    await dom.click(dom.byLabel("Back to conversations"));
+    await dom.flush();
+    assert.equal(scroller.scrollTop, 40);
+  } finally {
+    await dom.unmount();
+    store.resetRemHomeStore();
+  }
+});
+
 test("The Conversations pane lists conversation threads like Rem threads, and its Reply writes in Rem's message box", async () => {
   const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
   const pane = await viteServer.ssrLoadModule("/src/components/RemConversations.jsx");
@@ -29143,7 +36684,7 @@ test("The Conversations pane lists conversation threads like Rem threads, and it
       const thread = threads.find(item => item.id === decodeURIComponent(url.split("/").at(-1)));
       const change = JSON.parse(options.body);
       if ("pinned" in change) thread.pinned = change.pinned;
-      if ("read" in change) thread.unread = !change.read;
+      if ("read" in change && change.read_seq >= thread.seq) thread.unread = !change.read;
       return { ok: true, json: async () => ({ thread }) };
     },
   ]);
@@ -29184,13 +36725,16 @@ test("The Conversations pane lists conversation threads like Rem threads, and it
     const pinned = fetchMock.calls.find(call => call.url === "/api/rem/conversation-threads/u-old");
     assert.deepEqual(JSON.parse(pinned.options.body), { pinned: true });
     // Opening a thread shows its messages read only, takes the main chat there and marks it read.
+    // A reply reaches the computer after the list loaded but before the read arrives.
+    threads[0].seq = 10;
     await dom.click(allElements(section("Unread")).find(node => node.tagName === "BUTTON" && node.getAttribute("title") === "Fix the login"));
     await dom.flush();
     const thread = dom.byLabel("Conversations");
     const ids = allElements(thread).map(node => node.getAttribute?.("data-message-id")).filter(Boolean);
     assert.deepEqual(ids, ["u-new", "queued-login", "finished-login"]);
     assert.equal(shownMessages.at(-1), "u-new");
-    assert.ok(fetchMock.calls.some(call => call.url === "/api/rem/conversation-threads/u-new" && JSON.parse(call.options.body).read === true));
+    const opened = fetchMock.calls.find(call => call.url === "/api/rem/conversation-threads/u-new");
+    assert.deepEqual(JSON.parse(opened.options.body), { read: true, read_seq: 9 });
     // Reply under a message quotes that message in Rem's message box; Reply at the end quotes
     // the thread's first message. Both bring the main chat to it.
     const update = allElements(thread).find(node => node.getAttribute?.("data-message-id") === "finished-login");
@@ -29203,6 +36747,7 @@ test("The Conversations pane lists conversation threads like Rem threads, and it
     // Back to the list: the thread opened last is marked there and has the focus.
     await dom.click(dom.byLabel("Back to conversations"));
     await dom.flush();
+    assert.match(textOf(section("Unread")), /Fix the login/);
     assert.equal(row("u-new").getAttribute("data-current"), "true");
     assert.equal(document.activeElement, allElements(row("u-new")).find(node => node.tagName === "BUTTON" && node.getAttribute("title") === "Fix the login"));
   } finally {
@@ -29232,13 +36777,13 @@ test("The Conversations pane lists your unread threads in For you, Mark all read
     (url) => url === "/api/rem/conversation" ? { ok: true, json: async () => ({ conversation: { id: "rem", turn_state: "idle" }, messages: [], conversation_threads: threads.map(item => ({ ...item })),
       rems: [{ id: "rem", name: "Rem", picture: "rem", default: true }] }) } : null,
     (url) => url === "/api/rem/tasks" ? { ok: true, json: async () => ({ tasks: [] }) } : null,
-    // Read clears unread and For you, as rem_chat_replies.change_thread does.
     (url, options) => {
-      if (!url.startsWith("/api/rem/conversation-threads/")) return null;
-      const changed = threads.find(item => item.id === decodeURIComponent(url.split("/").at(-1)));
-      const change = JSON.parse(options.body);
-      if ("read" in change) Object.assign(changed, { unread: !change.read, for_you: !change.read && changed.for_you });
-      return { ok: true, json: async () => ({ thread: changed }) };
+      if (url !== "/api/rem/conversation-threads") return null;
+      for (const { root_id, read_seq } of JSON.parse(options.body).reads) {
+        const changed = threads.find(item => item.id === root_id);
+        if (read_seq >= changed.seq) Object.assign(changed, { unread: false, for_you: false });
+      }
+      return { ok: true, json: async () => ({ conversation_threads: threads.map(item => ({ ...item })) }) };
     },
   ]);
   const dom = await mountReact(React.createElement(pane.default, { onShowThreads() {} }), fetchMock);
@@ -29269,15 +36814,58 @@ test("The Conversations pane lists your unread threads in For you, Mark all read
     assert.match(textOf(section("For you")), /Fix the login/);
     await dom.click(header("Read"));
     // Mark all read, on For you's header, clears For you and Unread together; Pinned keeps its own.
+    // Only the first thread has a newer reply than the one listed.
+    threads[0].seq = 10;
     await dom.click(dom.byLabel("Mark all 3 unread conversation threads as read"));
     await dom.flush();
-    const marked = fetchMock.calls.filter(call => call.url.startsWith("/api/rem/conversation-threads/")).map(call => call.url.split("/").at(-1));
-    assert.deepEqual(marked.sort(), ["mine", "rems", "replied"]);
+    const marked = fetchMock.calls.filter(call => call.url.startsWith("/api/rem/conversation-threads"));
+    assert.deepEqual(marked.map(call => JSON.parse(call.options.body)), [{ reads: [
+      { root_id: "mine", read_seq: 9 }, { root_id: "replied", read_seq: 8 }, { root_id: "rems", read_seq: 7 },
+    ] }]);
+    assert.deepEqual(order(), ["pinned", "for-you", "read"]);
+    assert.match(textOf(section("For you")), /Fix the login/);
+    await dom.click(dom.byLabel("Mark all 1 unread conversation thread as read"));
+    await dom.flush();
     assert.deepEqual(order(), ["pinned", "read"]);
     assert.match(textOf(section("Read")), /Fix the login.*Release plan.*Self-work audit.*Old question/);
   } finally {
     await dom.unmount();
     window.localStorage.removeItem("raticode.remConversations.collapsed");
+    store.resetRemHomeStore();
+  }
+});
+
+test("Mark all read sends 60 displayed conversation threads in one request and refreshes from its answer", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const pane = await viteServer.ssrLoadModule("/src/components/RemConversations.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  window.localStorage.removeItem("raticode.remConversations.mine");
+  const shown = Array.from({ length: 60 }, (_, i) => ({
+    id: `t${i}`, title: `Task ${i}`, seq: 1000 - i, unread: true, for_you: i < 30, involved: i < 30, rems: ["cody"],
+  }));
+  const threads = [...shown, { ...shown[0], id: "pin", pinned: true }, { ...shown[0], id: "hidden", rems: ["rem"] },
+    { ...shown[0], id: "old", unread: false, for_you: false }];
+  const fetchMock = createFetchMock([
+    url => url === "/api/rem/conversation" ? Response.json({ conversation: { id: "rem" }, messages: [], conversation_threads: threads,
+      rems: [{ id: "rem", name: "Rem", default: true }, { id: "cody", name: "Cody" }] }) : null,
+    url => url === "/api/rem/conversation-threads" ? Response.json({ conversation_threads: threads.map((t, i) =>
+      i === 0 ? { ...t, seq: 1001 } : i < 60 ? { ...t, unread: false, for_you: false } : t) }) : null,
+  ]);
+  const dom = await mountReact(React.createElement(pane.default, { onShowThreads() {} }), fetchMock);
+  try {
+    await React.act(() => store.refreshRemHome());
+    await React.act(() => store.setRemFilter("cody"));
+    await dom.flush();
+    fetchMock.calls.length = 0;
+    await dom.click(dom.byLabel("Mark all 60 unread conversation threads as read"));
+    await dom.flush();
+    assert.deepEqual(fetchMock.calls.map(({ url, options }) => [url, options.method]), [["/api/rem/conversation-threads", "POST"]]);
+    assert.deepEqual(JSON.parse(fetchMock.calls[0].options.body), { reads: shown.map(t => ({ root_id: t.id, read_seq: t.seq })) });
+    assert.deepEqual(store.getState().conversationThreads.filter(t => t.unread).map(t => t.id), ["t0", "pin", "hidden"]);
+    assert.ok(dom.byLabel("Mark all 1 unread conversation thread as read"));
+  } finally {
+    await dom.unmount();
     store.resetRemHomeStore();
   }
 });
@@ -29366,6 +36954,126 @@ test("Mine in the Conversations pane lists every thread you started or replied i
     if (!unmounted) await dom.unmount();
     window.localStorage.removeItem("raticode.remConversations.collapsed");
     window.localStorage.removeItem("raticode.remConversations.mine");
+    store.resetRemHomeStore();
+  }
+});
+
+test("The Conversations pane keeps attachments and files Rem sent under textless messages, alongside distinct links", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const pane = await viteServer.ssrLoadModule("/src/components/RemConversations.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  const csv = { id: "sales", name: "sales.csv", type: "text/csv", size: 900, storageName: "sales-upload" };
+  const sent = { name: "totals.pdf", path: "/reports/totals.pdf", size: 8192 };
+  const notes = { name: "notes.md", path: "/reports/notes.md", size: 150 };
+  const messages = [
+    { id: "mine", role: "user", body: "", attachments: [csv, { id: "old", name: "old.csv", missing: true }], replies: { count: 1, ids: ["sent"] } },
+    { id: "sent", role: "rem", body: "", reply_root: "mine", files: [sent, { name: "chart.png", path: "/reports/chart.png", missing: true }],
+      linked_files: [{ ...sent, id: sent.path }, notes] },
+  ];
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/rem/conversation", { conversation: { id: "rem", turn_state: "idle" }, messages,
+      conversation_threads: [{ id: "mine", title: "Sales totals", replies: 1, started_by: "user" }] }),
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+    jsonResponse("/api/chat/attachments/locate?storageName=sales-upload", { path: "/uploads/sales.csv" }),
+  ]);
+  const opened = [];
+  const desktop = { textFiles: { readAttachment: async path => ({ data: btoa(path === "/uploads/sales.csv" ? "April,1250" : "") }) } };
+  const dom = await mountReact(React.createElement(pane.default, { onShowThreads() {}, onOpenLink: path => opened.push(path) }), fetchMock, { desktop });
+  try {
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    await dom.click(allElements(dom.container).find(node => node.getAttribute?.("title") === "Sales totals"));
+    await dom.flush();
+    const message = id => allElements(dom.container).find(node => node.getAttribute?.("data-message-id") === id);
+    const mine = message("mine");
+    await dom.click(allElements(mine).find(node => node.getAttribute?.("aria-label") === "Preview sales.csv"));
+    const viewer = await waitForNode(dom, () => allElements(document.body).find(node => node.getAttribute?.("data-media-viewer") === "text" && textOf(node).includes("April,1250")));
+    await dom.click(allElements(viewer).find(node => node.getAttribute?.("aria-label") === "Close"));
+    assert.match(textOf(mine), /No longer available.*old\.csv/);
+    const reply = message("sent");
+    assert.equal(textOf(reply).match(/totals\.pdf/g)?.length, 1);
+    assert.match(textOf(reply), /No longer available.*chart\.png/);
+    assert.match(textOf(dom.byLabel("Linked files")), /notes\.md/);
+    await dom.click(allElements(reply).find(node => node.getAttribute?.("title") === sent.path));
+    assert.deepEqual(opened, [sent.path]);
+  } finally {
+    await dom.unmount();
+    store.resetRemHomeStore();
+  }
+});
+
+test("Conversations reuses Markdown for 100 replies on clock and store updates and renders only the edited reply", async t => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const pane = await viteServer.ssrLoadModule("/src/components/RemConversations.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 0, 15, 23, 59, 45).getTime() });
+  const at = new Date().toISOString();
+  const thread = { id: "plan", title: "Write the plan", replies: 100, updated_at: at };
+  const replies = Array.from({ length: 100 }, (_, i) => ({
+    id: `reply-${i}`, role: "rem", reply_root: thread.id, body: `**Step ${i}**`, created_at: at,
+  }));
+  const root = { id: thread.id, role: "user", body: thread.title, created_at: at };
+  replies[0].body = "See REM-7 and plan.md";
+  replies[0].file_mentions = [{ text: "plan.md", path: "/first/plan.md" }];
+  const tickets = { "REM-7": { key: "REM-7", title: "Draft", status: "todo" } };
+  const fetchMock = createFetchMock([
+    url => url === "/api/rem/conversation" ? Response.json({
+      conversation: { id: "rem" }, messages: [root, ...replies], conversation_threads: [thread], tickets,
+    }) : null,
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+  ]);
+  // Count calls inside React.memo, leaving the real Markdown renderer in place.
+  const renders = t.mock.method(markdownContentModule.default, "type").mock;
+  const opened = [];
+  function Parent() {
+    const { sheet } = store.useRemHome();
+    return React.createElement(pane.default, { onOpenLink: href => opened.push([sheet?.taskId, href]) });
+  }
+  const dom = await mountReact(React.createElement(Parent), fetchMock);
+  try {
+    await React.act(() => store.refreshRemHome());
+    await dom.click(dom.byTitle(thread.title));
+    // The first ticket mention loads TicketPill lazily.
+    assert.ok(await waitForNode(dom, () => dom.allByTitle("Open ticket REM-7: Draft (To do)")[0]));
+    const bodies = () => allElements(dom.container).filter(node => node.getAttribute?.("class")?.includes("rem-markdown"));
+    const stamp = () => {
+      const reply = allElements(dom.container).find(node => node.getAttribute?.("data-message-id") === replies[0].id);
+      return textOf(allElements(reply).find(node => node.tagName === "TIME"));
+    };
+    assert.equal(renders.callCount(), 100);
+    renders.resetCalls();
+    assert.doesNotMatch(stamp(), /Yesterday/);
+    t.mock.timers.tick(30000);
+    await dom.flush(30000);
+    assert.match(stamp(), /^Yesterday,/);
+    assert.equal(renders.callCount(), 0, "the clock only updates timestamps");
+
+    await React.act(() => store.openTaskSheet("another-task"));
+    assert.equal(renders.callCount(), 0, "an unrelated store update leaves Markdown alone");
+    await dom.click(dom.byExactText("plan.md"));
+    assert.deepEqual(opened, [["another-task", "/first/plan.md"]]);
+
+    const before = bodies();
+    assert.equal(before.length, 100);
+    const original = before.map(textOf);
+    replies[42].body = "**Revised step**";
+    await React.act(() => store.refreshRemHome());
+    assert.deepEqual(renders.calls.map(call => call.arguments[0].value), [replies[42].body]);
+    assert.equal(dom.byExactText("Revised step").tagName, "STRONG");
+    const after = bodies();
+    assert.ok(before.every((body, i) => i === 42 || (body === after[i] && textOf(body) === original[i])));
+
+    replies[0].file_mentions = [{ text: "plan.md", path: "/second/plan.md" }];
+    await React.act(() => store.refreshRemHome());
+    await dom.click(dom.byExactText("plan.md"));
+    assert.equal(opened.at(-1)[1], "/second/plan.md");
+    tickets["REM-7"] = { key: "REM-7", title: "Published", status: "done" };
+    await React.act(() => store.refreshRemHome());
+    assert.ok(dom.byLabel("Open ticket REM-7: Published (Done)"));
+  } finally {
+    await dom.unmount();
     store.resetRemHomeStore();
   }
 });
@@ -29485,7 +37193,7 @@ test("Reading a conversation thread's replies in Rem's chat marks it read while 
     // as the Conversations pane does, and moves to Read there.
     await dom.click(button("2 replies"));
     await dom.flush();
-    assert.deepEqual(reads("u-login"), [{ read: true }]);
+    assert.deepEqual(reads("u-login"), [{ read: true, read_seq: 9 }]);
     assert.match(textOf(section("Read")), /Fix the login/);
     // With the window hidden, opening replies sends nothing; showing the window again marks it.
     document.visibilityState = "hidden";
@@ -29496,18 +37204,21 @@ test("Reading a conversation thread's replies in Rem's chat marks it read while 
     document.visibilityState = "visible";
     await dom.dispatchWindow("visibilitychange");
     await dom.flush();
-    assert.deepEqual(reads("u-docs"), [{ read: true }]);
+    assert.deepEqual(reads("u-docs"), [{ read: true, read_seq: 6 }]);
     // Mark as unread from the pane sticks while the replies stay open, until a new reply comes.
     await dom.click(dom.byLabel("Options for Fix the login"));
     await dom.click(allElements(dom.container).find(node => node.getAttribute?.("role") === "menuitem" && textOf(node) === "Mark as unread"));
     await dom.flush();
-    assert.deepEqual(reads("u-login"), [{ read: true }, { read: false }]);
+    assert.deepEqual(reads("u-login"), [{ read: true, read_seq: 9 }, { read: false }]);
     assert.match(textOf(section("Unread")), /Fix the login/);
-    messages.push({ id: "login-3", role: "rem", body: "And added a test.", created_at: at, reply_root: "u-login" });
-    Object.assign(threads[0], { seq: 10, replies: 3, unread: true });
+    Object.assign(threads[0], { seq: 10, replies: 3, unread: true, latest_id: "login-3" });
     await React.act(() => store.refreshRemHome());
     await dom.flush();
-    assert.deepEqual(reads("u-login"), [{ read: true }, { read: false }, { read: true }]);
+    assert.deepEqual(reads("u-login"), [{ read: true, read_seq: 9 }, { read: false }]);
+    messages.push({ id: "login-3", role: "rem", body: "And added a test.", created_at: at, reply_root: "u-login" });
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    assert.deepEqual(reads("u-login"), [{ read: true, read_seq: 9 }, { read: false }, { read: true, read_seq: 10 }]);
   } finally {
     document.hasFocus = previousFocus;
     document.visibilityState = previousVisibility;
@@ -29702,7 +37413,9 @@ test("Rem's new-messages button sits on the composer's top edge, never over what
     assert.equal(classOf(anchor), "rem-new-anchor");
     const row = [...anchor.parentNode.childNodes].filter(node => node.nodeType === 1);
     const at = row.indexOf(anchor);
-    assert.equal(row[at - 1], stream, "The button's line comes right after the messages");
+    // The messages sit in the chat area, which also holds a conversation opened in full.
+    assert.equal(classOf(stream.parentNode), "rem-chat-area");
+    assert.equal(row[at - 1], stream.parentNode, "The button's line comes right after the messages");
     assert.equal(classOf(row[at + 1]), "rem-composer", "The button's line comes right before the composer");
     const css = fs.readFileSync(path.join(frontendRoot, "src/components/RemRich.css"), "utf8");
     const rule = selector => css.match(new RegExp(`^\\${selector} \\{([^}]*)\\}`, "m"))?.[1] ?? "";
@@ -29821,6 +37534,43 @@ test("Rem's chat marks messages a workflow sent so they aren't mistaken for the 
   }
 });
 
+test("Rem's chat shows words said aloud as Rem understood them, with what was heard behind Said aloud", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  const at = new Date().toISOString();
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/rem/conversation", {
+      conversation: { id: "rem", turn_state: "idle" },
+      messages: [
+        { id: "voice-1", role: "user", body: "Open Steam and launch Skyrim.", heard: "open steam and launch sky rims", source: "voice", created_at: at },
+        { id: "reply-voice-1", role: "rem", body: "Opening it.", created_at: at },
+        { id: "voice-2", role: "user", body: "what time is it", source: "voice", created_at: at },
+        { id: "typed", role: "user", body: "Typed by me", created_at: at },
+      ],
+    }),
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+  ]);
+  const dom = await mountReact(React.createElement(workspace.default), fetchMock);
+  try {
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    const chat = textOf(dom.byLabel("Conversation with Rem"));
+    assert.ok(chat.includes("Open Steam and launch Skyrim."), "the chat shows what Rem understood");
+    assert.ok(!chat.includes("sky rims"), "not what speech recognition heard");
+    assert.equal(chat.split("Said aloud").length, 3, "only the two spoken messages are labelled");
+    const labels = allElements(dom.container).filter(node => node.getAttribute?.("class") === "rem-msg-source" && textOf(node) === "Said aloud");
+    assert.equal(labels.length, 2);
+    const tidied = labels.filter(label => label.getAttribute("data-heard"));
+    assert.equal(tidied.length, 1, "an untidied message has no heard words");
+    assert.match(tidied[0].getAttribute("title"), /heard: “open steam and launch sky rims”/);
+  } finally {
+    await dom.unmount();
+    store.resetRemHomeStore();
+  }
+});
+
 test("Rem's chat search finds words in the whole history and jumps back, keeping the draft", async () => {
   const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
   const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
@@ -29908,6 +37658,141 @@ test("Rem's chat search finds words in the whole history and jumps back, keeping
     composer.resetRemComposer();
   }
 });
+
+test("Rem search reveals a hidden older result and restores the filter, keeping visible replies and the draft", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+  const composer = await viteServer.ssrLoadModule("/src/lib/remComposer.js");
+  store.resetRemHomeStore();
+  composer.resetRemComposer();
+  store.setRemHomeContext(null);
+  const at = new Date().toISOString();
+  const messages = [
+    { id: "question", role: "user", routed_to: ["astra"], body: "Check the launch budget", created_at: at },
+    { id: "shared", role: "rem", reply_root: "question", body: "Friday works for launch", created_at: at },
+    { id: "visible", role: "rem", rem_id: "astra", body: "Launch notes ready", created_at: at },
+  ];
+  const older = { id: "older", role: "rem", body: "Orchid launch", created_at: at };
+  const history = [];
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/rem/conversation", { conversation: { id: "rem", turn_state: "idle" }, messages, earlier: 1,
+      rems: [{ id: "rem", name: "Rem", default: true }, { id: "astra", name: "Astra", picture: "teal" }] }),
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+    jsonResponse("/api/rem/search?q=launch&limit=50", { total: 4, results: [...messages, older].map(message => ({
+      ...message, where: "message", snippet: [{ text: message.body, match: true }],
+    })) }),
+    url => {
+      if (!url.startsWith("/api/rem/history?")) return null;
+      history.push(Object.fromEntries(new URLSearchParams(url.split("?")[1])));
+      return { ok: true, json: async () => ({ messages: [older], earlier: 0 }) };
+    },
+  ]);
+  const scrolled = [];
+  const restore = withChatJumps(scrolled);
+  const dom = await mountReact(React.createElement(workspace.default), fetchMock);
+  // Like a browser, run frame callbacks after the jump returns.
+  window.requestAnimationFrame = callback => window.setTimeout(callback, 0);
+  window.cancelAnimationFrame = window.clearTimeout;
+  const draft = "Still writing";
+  const open = async message => {
+    await dom.click(dom.byLabel("Search chat"));
+    await dom.change(dom.byLabel("Search Rem's chat"), "launch");
+    await dom.wait(350);
+    const result = allElements(dom.container).find(node => node.getAttribute?.("data-search-result") != null && textOf(node).includes(message.body));
+    assert.ok(result, message.id);
+    await dom.click(result);
+    await dom.flush();
+    assert.deepEqual(scrolled.at(-1), [message.id, "start"]);
+    assert.equal(document.activeElement.getAttribute("data-message-id"), message.id);
+    assert.equal(document.activeElement.getAttribute("data-found"), "true");
+    assert.equal(dom.byLabel("Message your Rems").value, draft);
+  };
+  try {
+    await React.act(() => store.refreshRemHome());
+    await dom.click(dom.byLabel("Astra. Show only Astra's messages"));
+    await dom.change(dom.byLabel("Message your Rems"), draft);
+    for (const message of messages) {
+      await open(message);
+      assert.equal(store.getState().remFilter, "astra", "Astra's messages, requests and their replies stay filtered");
+    }
+    await open(older);
+    assert.deepEqual(history, [{ before: "question", through: "older" }]);
+    assert.equal(store.getState().remFilter, null);
+    await dom.click(dom.byText("Back to Astra"));
+    assert.equal(store.getState().remFilter, "astra");
+    assert.ok(!allElements(dom.container).some(node => node.getAttribute?.("data-message-id") === older.id));
+    assert.equal(dom.byLabel("Message your Rems").value, draft);
+    await open(older);
+    assert.equal(history.length, 1, "The earlier page is still loaded");
+    await dom.click(dom.byLabel("Rem. Show only Rem's messages"));
+    await dom.click(dom.byText("Show everyone"));
+    assert.doesNotMatch(textOf(dom.container), /Back to Astra/);
+  } finally {
+    await dom.unmount();
+    restore();
+    store.resetRemHomeStore();
+    composer.resetRemComposer();
+  }
+});
+
+for (const onFirstPage of [true, false]) {
+  test(`Rem search waits for an earlier page and ${onFirstPage ? "opens its match" : "requests the remaining history"}`, async () => {
+    const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+    const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+    const composer = await viteServer.ssrLoadModule("/src/lib/remComposer.js");
+    store.resetRemHomeStore();
+    composer.resetRemComposer();
+    store.setRemHomeContext(null);
+    const firstPage = createDeferred();
+    const history = [];
+    const recent = { id: "recent", role: "rem", rem_id: "astra", body: "Ready" };
+    const middle = { id: "middle", role: "rem", body: "Friday" };
+    const target = { id: onFirstPage ? "orchid-first-page" : "orchid-next-page", role: "rem", body: "Orchid" };
+    const fetchMock = createFetchMock([
+      jsonResponse("/api/rem/conversation", { conversation: { id: "rem", turn_state: "idle" }, messages: [recent], earlier: 2,
+        rems: [{ id: "rem", name: "Rem", default: true }, { id: "astra", name: "Astra", picture: "teal" }] }),
+      jsonResponse("/api/rem/tasks", { tasks: [] }),
+      jsonResponse("/api/rem/search?q=orchid&limit=50", { total: 1, results: [{ id: target.id, role: "rem", where: "message", snippet: [{ text: target.body, match: true }] }] }),
+      url => {
+        if (!url.startsWith("/api/rem/history?")) return null;
+        history.push(Object.fromEntries(new URLSearchParams(url.split("?")[1])));
+        return { ok: true, json: () => history.length === 1 ? firstPage.promise : { messages: [target], earlier: 0 } };
+      },
+    ]);
+    const scrolled = [];
+    const restore = withChatJumps(scrolled);
+    const dom = await mountReact(React.createElement(workspace.default), fetchMock);
+    window.requestAnimationFrame = callback => window.setTimeout(callback, 0);
+    window.cancelAnimationFrame = window.clearTimeout;
+    try {
+      await React.act(() => store.refreshRemHome());
+      await dom.click(dom.byLabel("Astra. Show only Astra's messages"));
+      await dom.change(dom.byLabel("Message your Rems"), "Unsent");
+      await dom.click(dom.byText("Show earlier messages"));
+      await dom.click(dom.byLabel("Search chat"));
+      await dom.change(dom.byLabel("Search Rem's chat"), "orchid");
+      await dom.wait(350);
+      await dom.click(allElements(dom.container).find(node => node.getAttribute?.("data-search-result") != null));
+      assert.deepEqual(history, [{ before: "recent" }]);
+      assert.equal(store.getState().remFilter, "astra");
+      assert.deepEqual(scrolled, []);
+      await React.act(async () => firstPage.resolve(onFirstPage ? { messages: [target, middle], earlier: 0 } : { messages: [middle], earlier: 1 }));
+      await dom.flush();
+      assert.deepEqual(history.slice(1), onFirstPage ? [] : [{ before: "middle", through: target.id }]);
+      assert.deepEqual(scrolled, [[target.id, "start"]]);
+      assert.equal(document.activeElement.getAttribute("data-found"), "true");
+      assert.equal(store.getState().remFilter, null);
+      await dom.click(dom.byText("Back to Astra"));
+      assert.equal(store.getState().remFilter, "astra");
+      assert.equal(dom.byLabel("Message your Rems").value, "Unsent");
+    } finally {
+      await dom.unmount();
+      restore();
+      store.resetRemHomeStore();
+      composer.resetRemComposer();
+    }
+  });
+}
 
 test("Rem messages show their date and time, and back-to-back Rem replies are divided", async () => {
   const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
@@ -30242,6 +38127,12 @@ test("a sent HTML file previews as its rendered page in a frame that runs no scr
 
 // The one row an HTML file gets, its Preview/Fold button, and the page it unfolds.
 const htmlRows = root => allElements(root).filter(node => node.getAttribute?.("data-html-file-row"));
+// Rem's chat shows a message's files as small chips; Show previews opens them as tiles and rows.
+async function showFilePreviews(dom) {
+  const toggle = await waitForNode(dom, () => allElements(dom.container).find(node => node.tagName === "BUTTON" && textOf(node) === "Show previews"));
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  await dom.click(toggle);
+}
 const htmlToggle = row => allElements(row).find(node => node.getAttribute?.("data-html-preview-toggle") !== null && node.getAttribute?.("data-html-preview-toggle") !== undefined);
 const inlinePages = root => allElements(root).filter(node => node.getAttribute?.("data-html-inline-preview") !== null && node.getAttribute?.("data-html-inline-preview") !== undefined);
 const frames = root => allElements(root).filter(node => node.tagName === "IFRAME");
@@ -30265,6 +38156,10 @@ test("a report a Rem reply links to is one row with Preview and Open, and its pa
   const desktop = { textFiles: { readAttachment: async path => { reads.push(path); return { data: btoa(REPORT_HTML) }; } } };
   let dom = await mountReact(React.createElement(workspace.default, { onOpenLink: path => links.push(path) }), conversation(), { desktop });
   try {
+    // Folded to chips at first: one chip for each file, and no row for the report yet.
+    await waitForNode(dom, () => allElements(dom.container).filter(node => node.getAttribute?.("data-attachment-chip") != null).length === 2);
+    assert.equal(htmlRows(dom.container).length, 0);
+    await showFilePreviews(dom);
     const group = await waitForNode(dom, () => allElements(dom.container).find(node => node.getAttribute?.("aria-label") === "Linked files" && htmlRows(node).length));
     // One row for the report, no tile for it beside the row, and nothing drawn or read yet.
     const [row] = htmlRows(group);
@@ -30311,6 +38206,7 @@ test("a report a Rem reply links to is one row with Preview and Open, and its pa
     store.setRemHomeContext(null);
     reads.length = 0;
     dom = await mountReact(React.createElement(workspace.default, { onOpenLink: path => links.push(path) }), conversation(), { desktop });
+    await showFilePreviews(dom);
     const again = await waitForNode(dom, () => htmlRows(dom.container)[0]);
     assert.equal(again.getAttribute("data-html-file-row"), "folded");
     await new Promise(resolve => setTimeout(resolve, 50));
@@ -30388,6 +38284,7 @@ test("an HTML report under a Rem message previews with the pictures in its own f
   } } };
   const dom = await mountReact(React.createElement(workspace.default, { onOpenLink() {} }), fetchMock, { desktop });
   try {
+    await showFilePreviews(dom);
     const row = await waitForNode(dom, () => htmlRows(dom.container)[0]);
     await dom.click(htmlToggle(row));
     const frame = await waitForNode(dom, () => frames(row)[0]);
@@ -30439,6 +38336,47 @@ test("Second Brain's Original view draws an HTML document's pictures from its ow
     assert.ok(page.includes("<img src=\"big.png\">") && page.includes("<img src=\"../beside.png\">"));
     assert.match(dom.text(), /1 picture next to this page isn't shown here\. Open shows it\./);
   } finally { await dom.unmount(); }
+});
+
+test("Rem previews a regenerated picture sent at the path of a missing linked picture", async t => {
+  const { tempFolder } = require("../../electron/tests/temp-folder.cjs");
+  const target = path.join(tempFolder("rem-picture-", t), "totals.png");
+  const image = path.join(frontendRoot, "public/favicon.png");
+  fs.copyFileSync(image, target);
+  const file = { name: "totals.png", path: target, size: fs.statSync(target).size };
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  const chat = { conversation: { id: "rem", turn_state: "idle" }, messages: [
+    { id: "old", role: "rem", body: "The original chart.", linked_files: [file] },
+  ] };
+  const fetchMock = createFetchMock([jsonResponse("/api/rem/conversation", chat), jsonResponse("/api/rem/tasks", { tasks: [] })]);
+  const previews = [];
+  const desktop = { textFiles: { openPreview: async source => {
+    previews.push(source);
+    fs.accessSync(source);
+    return { id: "new", url: "raticode-media://preview/new" };
+  } } };
+  fs.unlinkSync(target);
+  const dom = await mountReact(React.createElement(workspace.default), fetchMock, { desktop });
+  try {
+    const missing = () => allElements(dom.container).find(node => node.getAttribute?.("data-attachment-gone") != null);
+    assert.match(textOf(await waitForNode(dom, missing)), /No longer available.*totals\.png/);
+    assert.deepEqual(previews, [target]);
+    fs.copyFileSync(image, target);
+    chat.messages = [...chat.messages, { id: "new", role: "rem", body: "Updated chart.", files: [file] }];
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    assert.deepEqual(previews, [target, target]);
+    const picture = dom.byLabel("View totals.png larger");
+    assert.equal(reactProps(allElements(picture).find(node => node.tagName === "IMG")).src, "raticode-media://preview/new");
+    await dom.click(picture);
+    assert.ok(allElements(document.body).some(node => node.getAttribute?.("data-media-viewer") === "image"));
+  } finally {
+    await dom.unmount();
+    store.resetRemHomeStore();
+  }
 });
 
 test("pictures and videos on Rem's replies show inline, open large, and say when they can't be shown", async () => {
@@ -31198,6 +39136,52 @@ test("An added Rem writes a reply to each batch at once too, each with its own C
   } finally { await dom.unmount(); store.setRemHomeContext(null); store.resetRemHomeStore(); }
 });
 
+test("Send to… under an auto-routed message hands it to the Rem you pick", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  const rems = [{ id: "rem", name: "Rem", picture: "rem", default: true }, { id: "hamtaro-1a2b", name: "Hamtaro", picture: "amber" }, { id: "pax-9f00", name: "Pax", picture: "teal" }];
+  // Rem's routing call named nobody, so the work went to the first Rem with the project.
+  let asked = { id: "ask-1", request_id: "ask-1", role: "user", body: "Fix the login in auto-day-trading", read_at: "2026-12-08T09:00:00Z", routed_to: ["hamtaro-1a2b"], auto_routed: true, route_guess: true };
+  const routes = [];
+  const fetchMock = createFetchMock([
+    (url, options = {}) => {
+      if (url !== "/api/rem/messages/ask-1/route" || options.method !== "POST") return null;
+      const body = JSON.parse(options.body);
+      routes.push(body);
+      asked = { ...asked, routed_to: [body.rem_id], sent_by_you: true };
+      delete asked.auto_routed;
+      delete asked.route_guess;
+      return { ok: true, status: 200, json: async () => ({ sent: true, rem_id: body.rem_id, message: asked }) };
+    },
+    (url) => url === "/api/rem/conversation" ? { ok: true, status: 200, json: async () => ({ conversation: { id: "rem", turn_state: "idle" }, messages: [asked], rems }) } : null,
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+  ]);
+  const dom = await mountReact(React.createElement(workspace.default), fetchMock);
+  const note = () => allElements(dom.container).find(node => node.getAttribute?.("class") === "rem-msg-routed");
+  const menuItems = () => allElements(dom.container).filter(node => node.getAttribute?.("role") === "menuitem");
+  try {
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    assert.match(textOf(note()), /Auto-routed to Hamtaro, the first Rem with this project; Rem couldn't decide/);
+    const trigger = allElements(note()).find(node => node.tagName === "BUTTON" && node.getAttribute("aria-haspopup") === "menu");
+    assert.ok(trigger, "Send to… shows beside the note");
+    assert.equal(trigger.getAttribute("aria-label"), "Send to…");
+    assert.match(textOf(trigger), /Send to…/);
+    await dom.click(trigger);
+    await dom.flush();
+    // The other Rems, Rem included; Hamtaro already has it.
+    assert.deepEqual(menuItems().map(textOf), ["Rem", "Pax"]);
+    await dom.click(menuItems().find(item => textOf(item) === "Pax"));
+    for (let attempt = 0; attempt < 40 && !routes.length; attempt++) await dom.wait(5);
+    await dom.flush();
+    assert.deepEqual(routes, [{ rem_id: "pax-9f00" }]);
+    assert.match(textOf(note()), /Sent to Pax by you/);
+    assert.doesNotMatch(textOf(note()), /Auto-routed/);
+  } finally { await dom.unmount(); store.setRemHomeContext(null); store.resetRemHomeStore(); }
+});
+
 test("Rem's reply offers Cancel only while it can still be stopped", async () => {
   const { cancellableReply } = await viteServer.ssrLoadModule("/src/lib/remRich.js");
   const thinking = { turn_state: "replying", pending: "m2", processed: "m1", turn_label: "Responding to your message" };
@@ -31498,6 +39482,7 @@ test("Edit and Take back show under a message Rem hasn't read, and neither under
       if (url !== "/api/rem/messages" || options.method !== "POST") return null;
       const body = JSON.parse(options.body);
       posts.push(body);
+      if (refuse) return { ok: false, status: 409, json: async () => ({ error: "This message was already edited or taken back." }) };
       // The backend swaps the edit in where the unread message stood.
       const edit = { id: body.request_id, request_id: body.request_id, role: "user", body: body.body, created_at: new Date().toISOString(), attachments: body.attachments, refers_to: body.refers_to, referenced: quote };
       waiting = waiting.map(item => item.id === body.replaces ? edit : item);
@@ -31589,11 +39574,32 @@ test("Edit and Take back show under a message Rem hasn't read, and neither under
     assert.equal(notice(), undefined);
     assert.equal(dom.byLabel("Send").getAttribute("disabled"), null);
     assert.equal(posts.length, 1);
+
+    // Take back on another device reached the backend before Send, but the chat hasn't refreshed yet.
+    waiting = [first];
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    await dom.change(dom.byLabel("Message Rem"), "");
+    await dom.click(button("ask-1", "Edit"));
+    await dom.change(dom.byLabel("Message Rem"), "Keep these notes");
+    waiting = [];
+    await dom.click(dom.byLabel("Send"));
+    await settle(() => dom.text().includes("already edited or taken back"));
+    assert.match(dom.text(), /already edited or taken back/);
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    assert.deepEqual(unreadIds(), []);
+    const failed = posts[1].request_id;
+    assert.match(textOf(row(failed)), /Didn’t send/);
+    await dom.click(allElements(row(failed)).find(node => node.tagName === "BUTTON" && textOf(node) === "Edit"));
+    assert.equal(dom.byLabel("Message Rem").value, "Keep these notes");
+    assert.ok(dom.byLabel("Remove notes.txt"));
+    assert.equal(posts.length, 2);
   } finally { await dom.unmount(); store.setRemHomeContext(null); store.resetRemHomeStore(); composer.resetRemComposer(); }
 });
 
 // Mounts Rem's chat with [messages] already read and [waiting] unread, and counts every request.
-async function mountRemChatForUpArrow(messages, waiting) {
+async function mountRemChatForEdit(messages, waiting, send) {
   const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
   const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
   const composer = await viteServer.ssrLoadModule("/src/lib/remComposer.js");
@@ -31603,6 +39609,7 @@ async function mountRemChatForUpArrow(messages, waiting) {
   const requests = [];
   const fetchMock = createFetchMock([
     (url, options = {}) => { requests.push(`${options.method || "GET"} ${url}`); return null; },
+    (url, options = {}) => url === "/api/rem/messages" && options.method === "POST" ? send?.(JSON.parse(options.body)) : null,
     (url) => url === "/api/rem/conversation" ? { ok: true, status: 200, json: async () => ({ conversation: { id: "rem", turn_state: waiting.length ? "waiting" : "idle" }, messages, waiting }) } : null,
     jsonResponse("/api/rem/tasks", { tasks: [] }),
   ]);
@@ -31611,15 +39618,99 @@ async function mountRemChatForUpArrow(messages, waiting) {
   await dom.flush();
   const notice = () => allElements(dom.container).find(node => node.getAttribute?.("class") === "rem-editing");
   const cleanup = async () => { await dom.unmount(); store.setRemHomeContext(null); store.resetRemHomeStore(); composer.resetRemComposer(); };
-  return { dom, notice, requests, cleanup };
+  return { dom, notice, requests, cleanup, store };
 }
+
+for (const read of [false, true]) {
+  test(`Edit after a failed unread Rem edit ${read ? "keeps the draft until Stop editing when Rem has read it" : "still replaces the original message"}`, async () => {
+    const { ALREADY_READ, EDITING_UNREAD } = await viteServer.ssrLoadModule("/src/lib/remRich.js");
+    const at = new Date().toISOString();
+    const original = { id: "ask-1", request_id: "ask-1", role: "user", body: "Check the login page", created_at: at };
+    const messages = [];
+    const waiting = [original];
+    const posts = [];
+    const first = Promise.withResolvers();
+    const unavailable = () => Response.json({ error: "Service unavailable" }, { status: 503 });
+    const { dom, notice, cleanup, store } = await mountRemChatForEdit(messages, waiting, body => {
+      posts.push(body);
+      if (posts.length === 1) return first.promise;
+      if (body.request_id === posts[0].request_id) return unavailable();
+      return Response.json({ accepted: true });
+    });
+    const action = (id, label) => {
+      const row = allElements(dom.container).find(node => node.getAttribute?.("data-message-id") === id);
+      return allElements(row).find(node => node.tagName === "BUTTON" && textOf(node) === label);
+    };
+    const box = () => dom.byLabel("Message Rem");
+    try {
+      await dom.click(action(original.id, "Edit"));
+      await dom.change(box(), "Check the signup page");
+      await dom.click(dom.byLabel("Send"));
+      await dom.flush();
+      assert.equal(posts[0].replaces, original.id);
+      assert.equal(posts[0].body, "Check the signup page");
+      assert.equal("unreadEdit" in posts[0], false);
+      const failed = posts[0].request_id;
+      if (read) {
+        // A poll overtakes the failed send. Its read mark must survive both failures.
+        messages.push({ ...waiting.shift(), read_at: at });
+        await React.act(() => store.refreshRemHome());
+      }
+      await React.act(async () => first.resolve(unavailable()));
+      await dom.flush();
+      if (read) {
+        await dom.click(action(failed, "Try again"));
+        await dom.flush();
+        assert.deepEqual(posts[1], posts[0]);
+      }
+      assert.deepEqual(store.getState().messages.filter(item => item.id === original.id).map(item => Boolean(item.unread)), [!read]);
+      await dom.click(action(failed, "Edit"));
+      assert.equal(box().value, "Check the signup page");
+      assert.equal(notice()?.textContent, read ? ALREADY_READ : EDITING_UNREAD);
+      if (read) {
+        assert.notEqual(dom.byLabel("Send").getAttribute("disabled"), null);
+        await dom.keyDown(box(), "Enter");
+        assert.equal(posts.length, 2);
+        await dom.click(dom.byLabel("Stop editing"));
+        assert.equal(box().value, "Check the signup page");
+      } else {
+        await dom.change(box(), "Check both pages");
+      }
+      await dom.click(dom.byLabel("Send"));
+      await dom.flush();
+      assert.equal(posts.length, read ? 3 : 2);
+      assert.notEqual(posts.at(-1).request_id, failed);
+      assert.equal(posts.at(-1).body, read ? "Check the signup page" : "Check both pages");
+      assert.equal(posts.at(-1).replaces, read ? undefined : original.id);
+    } finally { await cleanup(); }
+  });
+}
+
+test("Another device editing an unread Rem message leaves the draft available as a new message", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const original = { id: "ask", request_id: "ask", role: "user", body: "Check the build", created_at: new Date().toISOString() };
+  const waiting = [original];
+  const { dom, notice, cleanup } = await mountRemChatForEdit([], waiting);
+  try {
+    await dom.keyDown(dom.byLabel("Message Rem"), "ArrowUp");
+    await dom.change(dom.byLabel("Message Rem"), "Check the Android build");
+    waiting[0] = { ...original, id: "phone", request_id: "phone", body: "Check the Linux build" };
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    assert.equal(textOf(notice()), "This message was already edited or taken back. Stop editing to send a new message.");
+    assert.notEqual(dom.byLabel("Send").getAttribute("disabled"), null);
+    await dom.click(dom.byLabel("Stop editing"));
+    assert.equal(dom.byLabel("Message Rem").value, "Check the Android build");
+    assert.equal(dom.byLabel("Send").getAttribute("disabled"), null);
+  } finally { await cleanup(); }
+});
 
 test("Up arrow in Rem's empty message box edits the newest message Rem hasn't read", async () => {
   const { EDITING_UNREAD } = await viteServer.ssrLoadModule("/src/lib/remRich.js");
   const at = new Date().toISOString();
   const read = { id: "read", request_id: "read", role: "user", body: "Rem read this one", created_at: at, read_at: at };
   const unread = { id: "ask-1", request_id: "ask-1", role: "user", body: "Fix the login page", created_at: at };
-  const { dom, notice, cleanup } = await mountRemChatForUpArrow([read, { id: "reply-read", role: "rem", body: "Got it.", created_at: at }], [unread]);
+  const { dom, notice, cleanup } = await mountRemChatForEdit([read, { id: "reply-read", role: "rem", body: "Got it.", created_at: at }], [unread]);
   try {
     const box = () => dom.byLabel("Message Rem");
     // Text in the box: the arrow moves the caret as usual and the box is unchanged.
@@ -31643,7 +39734,7 @@ test("Up arrow in Rem's empty message box edits the newest message Rem hasn't re
 test("Up arrow in Rem's empty message box does nothing once Rem has read every message", async () => {
   const at = new Date().toISOString();
   const read = { id: "read", request_id: "read", role: "user", body: "Rem read this one", created_at: at, read_at: at };
-  const { dom, notice, requests, cleanup } = await mountRemChatForUpArrow([read, { id: "reply-read", role: "rem", body: "Got it.", created_at: at }], []);
+  const { dom, notice, requests, cleanup } = await mountRemChatForEdit([read, { id: "reply-read", role: "rem", body: "Got it.", created_at: at }], []);
   try {
     const before = requests.length;
     let prevented = false;
@@ -32326,8 +40417,21 @@ test("Rem's memory panel lists, corrects and forgets remembered facts", async ()
     await dom.click(button(panel(), "Save"));
     await settle(() => textOf(dom.container).includes("Never use Google OAuth."));
     assert.match(textOf(item("Never use Google OAuth.")), /edited/);
+    // Forget asks first, quoting the memory; Keep as is leaves it listed and sends nothing.
+    const deletes = () => fetchMock.calls.filter(call => call.options?.method === "DELETE");
     await dom.click(button(item("Digest at 06:00."), "Forget"));
+    assert.equal(await confirmTone(dom), "danger");
+    const asked = await answerConfirm(dom, false);
+    assert.equal(asked.confirmLabel, "Forget");
+    assert.equal(asked.message, "“Digest at 06:00.”\n\nRem stops using this and it is erased, including from the notes under the replies that saved it. The conversations it came from stay. This can't be undone.");
+    assert.equal(confirmDialogIn(dom), undefined);
+    assert.deepEqual(deletes(), []);
+    assert.match(textOf(panel()), /Digest at 06:00\./);
+    // The dialog's Forget erases it.
+    await dom.click(button(item("Digest at 06:00."), "Forget"));
+    await answerConfirm(dom, true);
     await settle(() => !textOf(dom.container).includes("Digest at 06:00."));
+    assert.deepEqual(deletes().map(call => call.url), ["/api/rem/memories/b"]);
     assert.doesNotMatch(textOf(panel()), /Digest at 06:00/);
     const patch = fetchMock.calls.find(call => call.url === "/api/rem/memories/a");
     assert.deepEqual(JSON.parse(patch.options.body), { text: "Never use Google OAuth." });
@@ -32339,13 +40443,105 @@ test("Rem's memory panel lists, corrects and forgets remembered facts", async ()
   }
 });
 
+test("Rem's memory panel keeps a conflicting draft and protects a memory changed during Forget", async () => {
+  const { default: Panel } = await viteServer.ssrLoadModule("/src/components/RemMemoryPanel.jsx");
+  const projects = [{ root: "/work/site", name: "Site" }];
+  let saved = { id: "digest", revision: 1, text: "Send the digest at six.", created_at: new Date().toISOString() };
+  const writes = [];
+  const fetchMock = createFetchMock([(url, options) => {
+    if (url === "/api/rem/memories") return { ok: true, json: async () => ({ memories: [saved], projects }) };
+    if (url !== "/api/rem/memories/digest") return null;
+    const body = JSON.parse(options.body);
+    writes.push(body);
+    if (body.expected_revision !== saved.revision) {
+      return { ok: false, status: 409, json: async () => ({ error: "This memory changed elsewhere." }) };
+    }
+    saved = options.method === "DELETE" ? null : { ...saved, text: body.text, revision: saved.revision + 1 };
+    return { ok: true, json: async () => ({ memories: saved ? [saved] : [], projects }) };
+  }]);
+  const dom = await mountReact(React.createElement(Panel), fetchMock);
+  const click = label => dom.click(dom.ancestor(dom.byExactText(label), "BUTTON"));
+  try {
+    await dom.flush();
+    await click("Edit");
+    await dom.change(dom.byLabel("Memory text"), "Send the digest at eight.");
+    saved = { ...saved, text: "Send the digest at seven.", revision: 2, project: "/work/site", project_name: "Site" };
+    await click("Save");
+    await dom.flush();
+    assert.deepEqual(writes, [{ text: "Send the digest at eight.", expected_revision: 1 }]);
+    assert.equal(dom.byLabel("Memory text").value, "Send the digest at eight.");
+    assert.match(dom.text(), /Latest saved memory.*Send the digest at seven.*Site · No end date/s);
+    await click("Save draft");
+    await dom.flush();
+    assert.deepEqual(writes[1], { text: "Send the digest at eight.", expected_revision: 2 });
+    assert.equal(saved.project, "/work/site");
+    await click("Forget");
+    saved = { ...saved, revision: 4, text: "Send the digest on Mondays." };
+    const asked = await answerConfirm(dom, true);
+    assert.match(asked.message, /Send the digest at eight/);
+    await dom.flush();
+    assert.deepEqual(writes[2], { expected_revision: 3 });
+    assert.equal(saved.text, "Send the digest on Mondays.");
+    assert.match(dom.text(), /changed elsewhere.*Send the digest on Mondays/s);
+    await click("Forget");
+    assert.match((await answerConfirm(dom, true)).message, /Send the digest on Mondays/);
+    assert.deepEqual(writes[3], { expected_revision: 4 });
+    assert.equal(saved, null);
+  } finally {
+    await dom.unmount();
+  }
+});
+
+test("Rem shows the ended memory in the chosen project and waits for Keep", async () => {
+  const { default: Panel } = await viteServer.ssrLoadModule("/src/components/RemMemoryPanel.jsx");
+  const projects = [{ root: "/alpha", name: "Alpha" }, { root: "/bravo", name: "Bravo" }];
+  const text = "Use short titles";
+  let alpha = { id: "a", project: "/alpha", project_name: "Alpha", text, revision: 2 };
+  const bravo = { id: "b", project: "/bravo", project_name: "Bravo", text, revision: 1 };
+  const writes = [];
+  const fetchMock = createFetchMock([(url, options) => {
+    if (options.method === "POST") {
+      writes.push(JSON.parse(options.body));
+      alpha = { ...alpha, ended: true, until: "2020-01-01T00:00:00Z", revision: 3 };
+      return { ok: false, status: 409, json: async () => ({ error: "This memory has ended. Choose Keep to use it again." }) };
+    }
+    if (options.method === "PATCH") {
+      writes.push([url, JSON.parse(options.body)]);
+      alpha = { ...alpha, ended: false, until: null, revision: 4 };
+    }
+    return { ok: true, json: async () => ({ memories: [alpha, bravo], projects }) };
+  }]);
+  const dom = await mountReact(React.createElement(Panel), fetchMock);
+  const click = label => dom.click(dom.ancestor(dom.byExactText(label), "BUTTON"));
+  try {
+    await dom.flush();
+    await dom.change(dom.byLabel("Show"), "/bravo");
+    await dom.change(dom.byLabel("Something for Rem to remember"), text);
+    await dom.change(dom.byLabel("For"), "/alpha");
+    await click("Add");
+    await dom.flush();
+    assert.deepEqual(writes, [{ text, project: "/alpha" }]);
+    const rows = allElements(dom.container).filter(node => node.tagName === "LI");
+    assert.equal(rows.length, 1);
+    assert.match(textOf(rows[0]), /Alpha.*Ended/);
+    assert.match(dom.text(), /has ended. Choose Keep/);
+    assert.equal(dom.byLabel("Something for Rem to remember").value, text);
+    await click("Keep");
+    await dom.flush();
+    assert.deepEqual(writes[1], ["/api/rem/memories/a", { until: null, expected_revision: 3 }]);
+    assert.doesNotMatch(dom.text(), /has ended. Choose Keep/);
+  } finally {
+    await dom.unmount();
+  }
+});
+
 test("Rem's memory panel tags, filters and moves project memories", async () => {
   const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
   store.resetRemHomeStore();
   const created = new Date().toISOString();
   const projects = [{ root: "/work/site", name: "Site" }, { root: "/work/app", name: "App" }];
   let memories = [
-    { id: "g", text: "Prefers short replies.", created_at: created },
+    { id: "g", revision: 8, text: "Prefers short replies.", created_at: created },
     { id: "s", text: "Site deploys from main.", created_at: created, project: "/work/site", project_name: "Site" },
   ];
   const named = root => projects.find(project => project.root === root)?.name;
@@ -32404,8 +40600,9 @@ test("Rem's memory panel tags, filters and moves project memories", async () => 
     await dom.click(button(panel(), "Save"));
     await settle(() => tags().includes("App"));
     const patch = fetchMock.calls.find(call => call.url === "/api/rem/memories/g");
-    assert.deepEqual(JSON.parse(patch.options.body), { project: "/work/app" });
+    assert.deepEqual(JSON.parse(patch.options.body), { project: "/work/app", expected_revision: 8 });
 
+    await dom.change(dom.byLabel("Show"), "/work/app");
     await dom.change(dom.byLabel("Something for Rem to remember"), "Site builds with Vite.");
     await dom.change(dom.byLabel("For"), "/work/site");
     await dom.click(button(panel(), "Add"));
@@ -32450,7 +40647,7 @@ test("Rem's memory controls pause saving, add a memory and undo what a reply sav
       }
       if (url === "/api/rem/messages/reply-m1/undo-memory" && method === "POST") {
         memories = memories.filter(item => item.id !== "tea");
-        note = { ...note, undone_at: created };
+        note = { ...note, undone_at: created, undo_result: "complete" };
         return { ok: true, json: async () => ({ memories, mode }) };
       }
       return null;
@@ -32467,10 +40664,12 @@ test("Rem's memory controls pause saving, add a memory and undo what a reply sav
   try {
     await dom.click(dom.byLabel("Rem"));
     await settle(() => textOf(dom.container).includes("Saved to memory"));
-    const reply = () => dom.ancestor(dom.byText("Saved to memory: “Prefers tea”"), node => String(node.getAttribute?.("class") || node.className || "").includes("rem-memory-note"));
+    const reply = () => dom.ancestor(dom.byText("Didn’t save 1 item"), node => String(node.getAttribute?.("class") || node.className || "").includes("rem-memory-note"));
+    assert.match(textOf(reply()), /Saved to memory: “Prefers tea”/);
     assert.match(textOf(reply()), /Didn’t save 1 item that looked like a password, key or token/);
     await dom.click(button(reply(), "Undo"));
     await settle(() => textOf(reply()).includes("Undone"));
+    assert.match(textOf(reply()), /Removed “Prefers tea”/);
     assert.ok(fetchMock.calls.some(call => call.url === "/api/rem/messages/reply-m1/undo-memory" && call.options.method === "POST"));
     assert.equal(button(reply(), "Undo"), undefined);
 
@@ -32494,6 +40693,40 @@ test("Rem's memory controls pause saving, add a memory and undo what a reply sav
   }
 });
 
+test("Rem's memory note identifies later edits and distinguishes partial Undo from no changes", async () => {
+  const { MemoryNote } = await viteServer.ssrLoadModule("/src/components/RemMemoryPanel.jsx");
+  const render = (saved, result) => renderToStaticMarkup(React.createElement(MemoryNote, {
+    messageId: "reply-1", memory: { saved, undone_at: "2026-12-14", undo_result: result, refused: 1 },
+  }));
+  const kept = { id: "site", text: "Site builds on Fridays", until: "2099-12-31", skipped: "edited" };
+  const partial = render([kept, { id: "tea", text: "Prefers tea" }], "partial");
+  assert.match(partial, /Partly undone/);
+  assert.match(partial, /Kept later edit to “Site builds on Fridays”/);
+  assert.match(partial, /Removed “Prefers tea”/);
+  assert.doesNotMatch(partial, /<button|2099/);
+  const unchanged = render([kept, { id: "gone", removed: true, skipped: "forgotten" }], "none");
+  assert.match(unchanged, /Nothing undone/);
+  assert.match(unchanged, /Already forgotten/);
+  assert.doesNotMatch(unchanged, /<button/);
+});
+
+test("Rem's memory note leaves historical Undo results unknown and explains unverified corrections", async () => {
+  const { MemoryNote } = await viteServer.ssrLoadModule("/src/components/RemMemoryPanel.jsx");
+  const render = memory => renderToStaticMarkup(React.createElement(MemoryNote, {
+    messageId: "old", memory: { ...memory, undone_at: "2026-11-30" },
+  }));
+  const old = render({
+    saved: [{ id: "coffee", text: "Coffee" }, { id: "tea", text: "Tea" }],
+    updated: [{ id: "water", text: "Water" }], forgotten: [{ id: "juice", text: "Juice" }],
+  });
+  assert.match(old, /Undo result unavailable/);
+  assert.match(old, /“Coffee”/);
+  assert.doesNotMatch(old, /<button|Undone|Removed|Restored|Undid update|Kept later edit/);
+  const kept = render({ undo_result: "none", updated: [{ id: "a", text: "Coffee", skipped: "unverified" }] });
+  assert.match(kept, /Kept “Coffee” because Rem can’t verify later edits/);
+  assert.doesNotMatch(kept, /<button|Kept later edit/);
+});
+
 test("Rem's memory end dates show in the save note, dim ended memories and offer Keep", async () => {
   const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
   store.resetRemHomeStore();
@@ -32503,8 +40736,8 @@ test("Rem's memory end dates show in the save note, dim ended memories and offer
   const past = "2020-03-01T12:00:00+00:00";
   let memories = [
     { id: "trip", text: "Flying to Oslo.", created_at: created, until: future, ended: false },
-    { id: "call", text: "On call this week.", created_at: created, until: past, ended: true },
-    { id: "tea", text: "Prefers tea.", created_at: created },
+    { id: "call", revision: 6, text: "On call this week.", created_at: created, until: past, ended: true },
+    { id: "tea", revision: 2, text: "Prefers tea.", created_at: created },
   ];
   const conversation = () => ({
     conversation: { id: "c", turn_state: "idle" },
@@ -32565,10 +40798,16 @@ test("Rem's memory end dates show in the save note, dim ended memories and offer
     assert.match(textOf(item("Flying to Oslo.")), /Until Jun 30, \d{4}/);
     assert.deepEqual(buttons(item("Prefers tea.")), ["Edit", "Set an end date", "Forget"]);
 
+    // Forget on an ended memory asks too, and Keep as is leaves it there, still ended.
+    await dom.click(button(item("On call this week."), "Forget"));
+    assert.match((await answerConfirm(dom, false)).message, /^“On call this week\.”\n\nRem stops using this/);
+    assert.equal(fetchMock.calls.filter(call => call.options?.method === "DELETE").length, 0);
+    assert.equal(item("On call this week.").getAttribute("data-ended"), "true");
+
     await dom.click(button(item("On call this week."), "Keep"));
     await settle(() => item("On call this week.").getAttribute("data-ended") === null);
     const kept = fetchMock.calls.find(call => call.url === "/api/rem/memories/call");
-    assert.deepEqual(JSON.parse(kept.options.body), { until: null });
+    assert.deepEqual(JSON.parse(kept.options.body), { until: null, expected_revision: 6 });
     assert.doesNotMatch(textOf(item("On call this week.")), /Ended/);
 
     await dom.click(button(item("Prefers tea."), "Set an end date"));
@@ -32578,7 +40817,7 @@ test("Rem's memory end dates show in the save note, dim ended memories and offer
     await dom.click(button(item("Prefers tea."), "Save"));
     await settle(() => textOf(item("Prefers tea.")).includes("Until"));
     const dated = fetchMock.calls.find(call => call.url === "/api/rem/memories/tea");
-    assert.deepEqual(JSON.parse(dated.options.body), { until: `${year}-01-15` });
+    assert.deepEqual(JSON.parse(dated.options.body), { until: `${year}-01-15`, expected_revision: 2 });
     assert.match(textOf(item("Prefers tea.")), new RegExp(`Until Jan 15, ${year}`));
   } finally {
     await dom.unmount();
@@ -32628,6 +40867,242 @@ test("Rem home's welcome says Rem's app isn't installed and opens its setting", 
   } finally { await dom.unmount(); store.resetRemHomeStore(); }
 });
 
+test("Rem home's welcome offers Use Claude Code when Rem's app can't run, and saves it only when pressed", async t => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+  // The welcome inside App's settings state: changes land in assistant the way Settings saves them.
+  const mount = async (initial, capabilities) => {
+    store.resetRemHomeStore();
+    const fetchMock = createFetchMock([
+      jsonResponse("/api/rem/conversation", { conversation: { id: "rem", turn_state: "idle" }, messages: [] }),
+      jsonResponse("/api/rem/tasks", { tasks: [] }),
+      jsonResponse("/api/provider/capabilities?snapshot=1", capabilities),
+    ]);
+    const saved = [];
+    const state = { assistant: { ...initial } };
+    const opened = [];
+    function Host() {
+      const [assistant, setAssistant] = React.useState(initial);
+      state.assistant = assistant;
+      const onChangeSetting = (path, value) => {
+        saved.push([path, value]);
+        const key = path.replace(/^assistant\./, "");
+        setAssistant(current => ({ ...current, [key]: value }));
+      };
+      return React.createElement(workspace.default, { remProvider: { provider: assistant.provider, chatProvider: assistant.chatProvider }, onOpenSettings: target => opened.push(target), onChangeSetting });
+    }
+    const dom = await mountReact(React.createElement(Host), fetchMock);
+    await React.act(() => store.refreshRemHome());
+    for (let n = 0; n < 40 && !dom.container.querySelector?.(".rem-provider-problem"); n++) await dom.wait(5);
+    return { dom, saved, state, opened };
+  };
+  const useButtons = dom => allElements(dom.container).filter(el => el.tagName === "BUTTON" && /^Use /.test(textOf(el)));
+
+  await t.test("Rem home's welcome skips apps that need sign-in and offers the first ready app in Settings order", async () => {
+    const capabilities = remProviderCapabilities();
+    capabilities.providers[0].discoveryStatus = "unauthenticated";
+    capabilities.providers.push(
+      { id: "cursor", displayName: "Cursor", available: true, enabled: true, discoveryStatus: "ready" },
+      { id: "copilot", displayName: "GitHub Copilot", available: true, enabled: true, discoveryStatus: "ready" },
+    );
+    const { dom } = await mount({ provider: "codex" }, capabilities);
+    try {
+      assert.deepEqual(useButtons(dom).map(textOf), ["Use Cursor"]);
+    } finally { await dom.unmount(); store.resetRemHomeStore(); }
+  });
+
+  await t.test("Rem home's welcome keeps Settings without a Use button when the only alternative needs sign-in", async () => {
+    const capabilities = remProviderCapabilities();
+    capabilities.providers[0].discoveryStatus = "unauthenticated";
+    const { dom, opened } = await mount({ provider: "codex" }, capabilities);
+    try {
+      assert.deepEqual(useButtons(dom).map(textOf), []);
+      await dom.click(dom.ancestor(dom.byText("Open Settings › Rem"), "BUTTON"));
+      assert.deepEqual(opened, [{ selectors: ['[data-setting-row="provider"] select'] }]);
+    } finally { await dom.unmount(); store.resetRemHomeStore(); }
+  });
+
+  // Codex isn't installed and Claude Code is ready: nothing is saved until the button is pressed.
+  let { dom, saved, state } = await mount({ provider: "codex", model: "gpt-5", effort: "high", chatProvider: "" }, remProviderCapabilities());
+  try {
+    assert.match(dom.text(), /Rem's app, Codex, isn't installed on this computer\./);
+    assert.deepEqual(useButtons(dom).map(textOf), ["Use Claude Code"]);
+    assert.ok(dom.byText("Open Settings › Rem"), "Open Settings › Rem stays beside it");
+    assert.deepEqual(saved, [], "the saved app is never swapped on its own");
+    await dom.click(useButtons(dom)[0]);
+    assert.deepEqual(saved, [["assistant.provider", "claude_code"], ["assistant.model", ""], ["assistant.effort", ""]]);
+    assert.equal(state.assistant.provider, "claude_code");
+    assert.equal(state.assistant.model, "");
+    assert.equal(state.assistant.effort, "");
+    for (let n = 0; n < 40 && dom.container.querySelector?.(".rem-provider-problem"); n++) await dom.wait(5);
+    assert.doesNotMatch(dom.text(), /isn't installed/);
+    assert.match(dom.text(), /What's running right now\?/, "the ideas come back");
+  } finally { await dom.unmount(); store.resetRemHomeStore(); }
+
+  // A turned-off chat provider switches the chat provider and its own model and effort.
+  ({ dom, saved, state } = await mount({ provider: "claude_code", chatProvider: "codex", chatModel: "gpt-5", chatEffort: "low" }, remProviderCapabilities({ codexOff: true })));
+  try {
+    assert.match(dom.text(), /Rem's app, Codex, is turned off on this computer\./);
+    await dom.click(useButtons(dom)[0]);
+    assert.deepEqual(saved, [["assistant.chatProvider", "claude_code"], ["assistant.chatModel", ""], ["assistant.chatEffort", ""]]);
+    assert.equal(state.assistant.provider, "claude_code", "the default provider is left alone");
+  } finally { await dom.unmount(); store.resetRemHomeStore(); }
+
+  // Sign-in keeps its own text and gets no Use button: signing in fixes the saved app.
+  const signIn = remProviderCapabilities({ codexOff: true });
+  signIn.providers[0] = { ...signIn.providers[0], discoveryStatus: "unauthenticated" };
+  signIn.providers[1] = { ...signIn.providers[1], enabled: true };
+  ({ dom, saved } = await mount({ provider: "claude_code", chatProvider: "" }, signIn));
+  try {
+    assert.match(dom.text(), /Rem's app, Claude Code, needs you to sign in\. Sign in from Settings › Providers, or choose another in Settings › Rem\./);
+    assert.deepEqual(useButtons(dom), []);
+    assert.deepEqual(saved, []);
+  } finally { await dom.unmount(); store.resetRemHomeStore(); }
+
+  // With no other app ready there is nothing to offer.
+  ({ dom } = await mount({ provider: "codex", chatProvider: "" }, noProviderCapabilities()));
+  try {
+    assert.match(dom.text(), /No coding app is ready on this computer\./);
+    assert.deepEqual(useButtons(dom), []);
+  } finally { await dom.unmount(); store.resetRemHomeStore(); }
+});
+
+// Every coding app Rem could use, none of them installed.
+function noProviderCapabilities() {
+  const discoveredAt = new Date().toISOString();
+  return { providers: [
+    { id: "claude_code", displayName: "Claude Code", available: false, enabled: true, detected: false, discoveryStatus: "missing", discoveredAt, models: [] },
+    { id: "codex", displayName: "Codex", available: false, enabled: true, detected: false, discoveryStatus: "missing", discoveredAt, models: [] },
+  ] };
+}
+
+// Settings opened at a { category, selectors } target, the way App opens it for Rem's links,
+// with the small selector support its reveal needs; unmount puts the test DOM back.
+async function openSettingsAt(target, assistant, capabilities) {
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, initialCategory: target.category, initialReveal: target.selectors,
+    settings: settingsModule.normalizeAppSettings({ assistant }), onChange() {}, onClose() {}, onResetAll() {},
+  }), createFetchMock([jsonResponse("/api/provider/capabilities?snapshot=1", capabilities)]));
+  const restore = withSimpleQuerySelector(dom);
+  const unmount = dom.unmount;
+  dom.unmount = async () => { try { await unmount.call(dom); } finally { restore(); } };
+  return dom;
+}
+
+const notInstalledToggle = dom => {
+  const group = allElements(dom.container).find(el => el.getAttribute?.("data-provider-group") === "missing");
+  return group && allElements(group).find(el => el.tagName === "BUTTON");
+};
+
+test("Rem home's welcome says no coding app is ready and opens Settings › Providers at Not installed", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+  store.resetRemHomeStore();
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/rem/conversation", { conversation: { id: "rem", turn_state: "idle" }, messages: [] }),
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+    jsonResponse("/api/provider/capabilities?snapshot=1", noProviderCapabilities()),
+  ]);
+  const opened = [];
+  let dom = await mountReact(React.createElement(workspace.default, { remProvider: { provider: "codex", chatProvider: "" }, onOpenSettings: target => opened.push(target) }), fetchMock);
+  try {
+    await React.act(() => store.refreshRemHome());
+    const problem = () => allElements(dom.container).find(el => el.getAttribute?.("data-provider-problem"));
+    for (let n = 0; n < 40 && !problem(); n++) await dom.wait(5);
+    assert.match(dom.text(), /No coding app is ready on this computer\. Rem needs one, such as Claude Code or Codex, installed and signed in\./);
+    assert.doesNotMatch(dom.text(), /Choose another|isn't installed/, "there is no other app to choose");
+    assert.doesNotMatch(dom.text(), /What's running right now\?/, "the warning replaces the ideas");
+    assert.equal(problem().getAttribute("data-provider-problem"), "none");
+    assert.equal(allElements(dom.container).some(el => el.tagName === "BUTTON" && textOf(el) === "Open Settings › Rem"), false);
+    await dom.click(dom.ancestor(dom.byText("Open Settings › Providers"), "BUTTON"));
+    assert.equal(opened.length, 1);
+    assert.equal(opened[0].category, "providers");
+  } finally { await dom.unmount(); store.resetRemHomeStore(); }
+
+  // That target opens Settings › Providers with the Not installed group unfolded.
+  dom = await openSettingsAt(opened[0], { provider: "codex" }, noProviderCapabilities());
+  try {
+    // Settings' reveal looks for the group on the test DOM's window timers.
+    for (let n = 0; n < 40 && notInstalledToggle(dom)?.getAttribute("aria-expanded") !== "true"; n++) { await dom.wait(5); await dom.flush(50); }
+    assert.equal(textOf(notInstalledToggle(dom)), "Not installed (2)");
+    assert.equal(notInstalledToggle(dom).getAttribute("aria-expanded"), "true");
+    assert.match(dom.text(), /Raticode didn't find these apps/);
+    // It still folds on request.
+    await dom.click(notInstalledToggle(dom));
+    assert.equal(notInstalledToggle(dom).getAttribute("aria-expanded"), "false");
+  } finally { await dom.unmount(); }
+});
+
+test("Settings › Rem's provider warnings drop Choose another app when no app is usable", async () => {
+  const settle = async (dom, ready) => { for (let n = 0; n < 40 && !ready(); n++) { await dom.wait(5); await dom.flush(50); } };
+  const dom = await openSettingsAt({ category: "assistant", selectors: [] }, { provider: "codex", chatProvider: "claude_code" }, noProviderCapabilities());
+  try {
+    await settle(dom, () => /not installed/.test(dom.text()));
+    const notes = allElements(dom.container).filter(el => el.getAttribute?.("data-provider-problem") === "missing");
+    assert.equal(notes.length, 2, "Default provider and Rem chat provider both warn");
+    assert.match(textOf(notes[0]), /^Codex isn't installed on this computer, so Rem can’t use it\. Set it up in Settings › Providers\.$/);
+    assert.match(textOf(notes[1]), /^Claude Code isn't installed on this computer, so Rem can’t use it\. Set it up in Settings › Providers\.$/);
+    assert.doesNotMatch(dom.text(), /Choose another/);
+    // The link opens Settings › Providers with Not installed unfolded.
+    await dom.click(allElements(notes[0]).find(el => el.tagName === "BUTTON"));
+    await settle(dom, () => notInstalledToggle(dom)?.getAttribute("aria-expanded") === "true");
+    assert.equal(notInstalledToggle(dom).getAttribute("aria-expanded"), "true");
+  } finally { await dom.unmount(); }
+
+  // With one usable app the warning still offers another app.
+  const one = await openSettingsAt({ category: "assistant", selectors: [] }, { provider: "codex" }, remProviderCapabilities());
+  try {
+    await settle(one, () => /not installed/.test(one.text()));
+    assert.match(one.text(), /Codex isn't installed on this computer, so Rem can’t use it\. Choose another app or set it up in Settings › Providers\./);
+  } finally { await one.unmount(); }
+});
+
+test("Providers' Not installed rows name the command Raticode looks for and link the app's setup guide", async () => {
+  const { default: ProviderSettings } = await viteServer.ssrLoadModule("/src/components/ProviderSettings.jsx");
+  const discoveredAt = new Date().toISOString();
+  const capabilities = [
+    { id: "codex", displayName: "Codex", available: true, enabled: true, detected: true, executable: "/bin/codex", executableName: "codex", setupUrl: "https://developers.openai.com/codex/cli", discoveryStatus: "ready", discoveredAt, models: [] },
+    { id: "claude_code", displayName: "Claude Code", available: false, enabled: true, detected: false, executableName: "claude", setupUrl: "https://code.claude.com/docs/en/setup", discoveryStatus: "missing", discoveredAt, models: [] },
+    { id: "grok", displayName: "Grok", available: false, enabled: true, detected: false, executableName: "grok", setupUrl: null, discoveryStatus: "missing", discoveredAt, models: [] },
+  ];
+  const dom = await mountReact(React.createElement(ProviderSettings, { providerState: { capabilities, loading: false, refresh() {} } }), createFetchMock([]));
+  try {
+    await dom.flush();
+    // With an app installed, Not installed starts folded and there's no empty-state line.
+    assert.equal(notInstalledToggle(dom).getAttribute("aria-expanded"), "false");
+    assert.doesNotMatch(dom.text(), /didn't find a coding app/);
+    await dom.click(notInstalledToggle(dom));
+    const row = id => allElements(dom.container).find(el => el.tagName === "LI" && el.getAttribute?.("data-provider") === id);
+    assert.match(textOf(row("claude_code")), /Raticode looks for claude on PATH\./);
+    const code = allElements(row("claude_code")).find(el => el.tagName === "CODE");
+    assert.equal(textOf(code), "claude");
+    const guide = allElements(row("claude_code")).find(el => el.tagName === "A" && textOf(el) === "Setup guide");
+    assert.ok(guide, "Claude Code's row links its setup guide");
+    assert.equal(guide.getAttribute("href"), "https://code.claude.com/docs/en/setup");
+    // The same new-window link Settings uses elsewhere, which Electron's window-open handler takes.
+    assert.equal(guide.getAttribute("target"), "_blank");
+    assert.equal(guide.getAttribute("rel"), "noopener noreferrer");
+    // Grok has no public setup page: the command, and no link.
+    assert.match(textOf(row("grok")), /Raticode looks for grok on PATH\./);
+    assert.equal(allElements(row("grok")).some(el => el.tagName === "A"), false);
+  } finally { await dom.unmount(); }
+});
+
+test("Providers says no coding app was found and opens Not installed when none is installed", async () => {
+  const { default: ProviderSettings } = await viteServer.ssrLoadModule("/src/components/ProviderSettings.jsx");
+  const dom = await mountReact(React.createElement(ProviderSettings, { providerState: { capabilities: noProviderCapabilities().providers, loading: false, refresh() {} } }), createFetchMock([]));
+  try {
+    await dom.flush();
+    assert.match(dom.text(), /Raticode didn't find a coding app on this computer\. Install one, sign in, then choose Refresh providers\./);
+    // No search or Settings link asked for it: it starts open on its own.
+    assert.equal(notInstalledToggle(dom).getAttribute("aria-expanded"), "true");
+    assert.match(dom.text(), /Raticode didn't find these apps/);
+    // It still folds on request.
+    await dom.click(notInstalledToggle(dom));
+    assert.equal(notInstalledToggle(dom).getAttribute("aria-expanded"), "false");
+  } finally { await dom.unmount(); }
+});
+
 test("Rem folder links open projects, and its menu opens provider settings", async () => {
   const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
   store.resetRemHomeStore();
@@ -32657,7 +41132,7 @@ test("Rem folder links open projects, and its menu opens provider settings", asy
     await dom.click(dom.byLabel("Rem options"));
     await dom.click(dom.ancestor(dom.byText("Provider, model and effort…"), "BUTTON"));
     await dom.flush();
-    assert.ok(textOf(dom.container).includes("Default provider"));
+    assert.ok(dom.byLabel("Default provider"));
     await dom.click(dom.byLabel("Close settings"));
     // A folder outside the open project opens only after the user agrees.
     await dom.click(dom.ancestor(dom.byText("Tool folder"), "A"));
@@ -33324,6 +41799,34 @@ test("standard browser keys apply while the browser chrome has focus", async () 
   await dom.unmount();
 });
 
+test("the address field searches error text and refuses other schemes without asking the main process", async () => {
+  const fake = fakeBrowserBridge();
+  fake.bridge.navigate = async (...args) => { fake.calls.push(["navigate", ...args]); return null; };
+  const dom = await mountBrowser(fake, { searchUrl: "https://search.example/?q={query}" });
+  const submit = async (text) => {
+    await dom.change(dom.byLabel("Browser address"), text);
+    await dom.pointer(dom.ancestor(dom.byLabel("Browser address"), "FORM"), "onSubmit");
+    await dom.flush();
+  };
+  const alerts = () => allElements(dom.container).filter((element) => element.getAttribute?.("role") === "alert").map(textOf);
+
+  await submit("error: cannot find module react");
+  assert.deepEqual(toPlainObject(fake.calls.at(-1)), [
+    "navigate", "s1", "https://search.example/?q=error%3A%20cannot%20find%20module%20react", { typed: true },
+  ]);
+  assert.deepEqual(alerts(), []);
+
+  const before = fake.calls.length;
+  await submit("chrome://settings");
+  assert.equal(fake.calls.length, before, "a refused address never reaches the main process");
+  assert.deepEqual(alerts(), ["Enter an http:// or https:// address, or a local file path or file:// URL."]);
+  assert.equal(dom.byLabel("Browser address").value, "chrome://settings");
+  // Editing the address clears the refusal.
+  await dom.change(dom.byLabel("Browser address"), "example.com");
+  assert.deepEqual(alerts(), []);
+  await dom.unmount();
+});
+
 test("browser menu keeps keyboard focus when tab state updates arrive", async () => {
   const fake = fakeBrowserBridge();
   const dom = await mountBrowser(fake, { onReopenClosedTab: () => {} });
@@ -33386,6 +41889,55 @@ async function checkMenuKeys(dom, name, trigger) {
   assert.equal(menu(), undefined, `Escape closes ${name}`);
   assert.equal(document.activeElement, trigger, `Escape puts focus back on what opened ${name}`);
 }
+
+test("closing the Terminal editor tab asks first while one of its terminals runs a program", async () => {
+  const terminalLib = await viteServer.ssrLoadModule("/src/lib/terminalWorkspace.js");
+  function TerminalTabHarness() {
+    const [openPaths, setOpenPaths] = React.useState([]);
+    return React.createElement(codeWorkspaceModule.default, {
+      active: false, activePath: "", openPaths, onOpenPathsChange: setOpenPaths, onActivePathChange() {},
+      onClosePaths: (paths) => setOpenPaths((current) => current.filter((path) => !paths.includes(path))),
+      settings: settingsModule.normalizeAppSettings({ layout: { terminalLocation: "editor" } }),
+      terminalProjectRoot: "/repo", workflow: { projectRoot: "/repo" },
+    });
+  }
+  let busy = [];
+  const dom = await mountReact(React.createElement(TerminalTabHarness), createFetchMock([]));
+  window.goferTerminal = { busy: async () => busy };
+  // One terminal in the editor tab and one left in the bottom panel.
+  terminalLib.rememberTerminalSession("editor-s-1", { inEditor: true, name: "Dev server" });
+  terminalLib.rememberTerminalSession("panel-s-1", { inEditor: false, name: "Watcher" });
+  const dialog = () => allElements(dom.container).find((node) => node.getAttribute?.("data-testid") === "confirm-dialog");
+  const closeButton = () => allElements(dom.container).find((node) => node.getAttribute?.("aria-label") === "Close Terminal");
+  try {
+    await dom.dispatchWindow("gofer:open-terminal-tab", { detail: { background: true } });
+    // The terminal pane loads lazily; let it finish so it doesn't land in the next test.
+    const paneLoaded = () => allElements(dom.container).some((node) => node.getAttribute?.("aria-label") === "Terminal tabs");
+    for (let tries = 0; tries < 100 && !paneLoaded(); tries += 1) await dom.wait(20);
+    assert.ok(paneLoaded(), "the terminal pane loaded");
+    busy = [{ id: "editor-s-1", program: "node" }, { id: "panel-s-1", program: "tail" }];
+    await dom.click(closeButton());
+    await flushUntil(dom, dialog);
+    assert.ok(dialog(), "a busy terminal in the tab asks first");
+    assert.match(textOf(dialog()), /node is still running in Dev server\. Close the Terminal tab and stop node\?/);
+    assert.doesNotMatch(textOf(dialog()), /tail/, "a bottom panel terminal isn't the tab's");
+    await dom.click(dom.byExactText("Cancel"));
+    assert.equal(dialog(), undefined);
+    assert.ok(closeButton(), "Cancel keeps the Terminal tab");
+
+    // Only the bottom panel's terminal is busy: the tab closes with no question.
+    busy = [{ id: "panel-s-1", program: "tail" }];
+    await dom.click(closeButton());
+    await flushUntil(dom, () => !closeButton());
+    assert.equal(dialog(), undefined);
+    assert.equal(closeButton(), undefined, "the Terminal tab closed");
+  } finally {
+    terminalLib.rememberTerminalSession("editor-s-1", null);
+    terminalLib.rememberTerminalSession("panel-s-1", null);
+    delete window.goferTerminal;
+    await dom.unmount();
+  }
+});
 
 test("terminal, code tab, project, Rem scope and Second Brain menus move with the arrow keys", async () => {
   const restoreQueries = withMenuItemQueries();
@@ -33673,6 +42225,75 @@ test("browser settings normalize Rem's site lists and safety options", () => {
   assert.deepEqual(toPlainObject(browserTabsModule.browserPolicyFromSettings(settings.browser)).remSignInSites, ["github.com", "mail.google.com"]);
 });
 
+test("Settings > Browser identifies invalid entries in each site list and keeps drafts out of saved settings", async () => {
+  const keys = ["remSignInSites", "remAllowedSites", "remBlockedSites"];
+  const saved = [];
+  function SettingsHarness() {
+    const [settings, setSettings] = React.useState(() => settingsModule.normalizeAppSettings({
+      browser: Object.fromEntries(keys.map(key => [key, ["project.example"]])),
+    }));
+    return React.createElement(settingsPopoverModule.default, {
+      open: true, initialCategory: "browser", settings, onClose() {}, onResetAll() {},
+      onChange(path, value) {
+        saved.push(path);
+        setSettings(current => settingsModule.updateSetting(current, path, value));
+      },
+    });
+  }
+  const dom = await mountReact(React.createElement(SettingsHarness), createFetchMock([]));
+  const row = key => allElements(dom.container).find(node => node.getAttribute?.("data-setting-row") === key);
+  const field = key => allElements(row(key)).find(node => node.tagName === "INPUT");
+  try {
+    for (const [draft, message] of [
+      ["other.example, https://, bad..host", /entries 2, 3/],
+      ["new.example, ftp:/files.example", /entry 2/],
+      ["new.example, file:/folder", /entry 2/],
+      ["new.example, https//", /entry 2/],
+      ["new.example, *.https://docs.example/help", /entry 2/],
+    ]) {
+      for (const key of keys) {
+        const input = field(key);
+        await dom.focus(input);
+        await dom.change(input, "");
+        assert.equal(input.value, "");
+        await dom.change(input, draft);
+        await dom.blur(input);
+        assert.equal(input.value, draft);
+        assert.equal(input.getAttribute("aria-invalid"), "true", `${key}: ${draft}`);
+        const error = allElements(row(key)).find(node => node.getAttribute?.("role") === "alert");
+        assert.match(error.textContent, message);
+        assert.ok(input.getAttribute("aria-describedby").split(" ").includes(error.getAttribute("id")));
+      }
+      assert.deepEqual(saved, []);
+      await dom.click(dom.byExactText("General"));
+      await dom.click(dom.byExactText("Browser"));
+      for (const key of keys) assert.equal(field(key).value, "project.example");
+    }
+
+    const input = field("remAllowedSites");
+    await dom.focus(input);
+    await dom.change(input, "https://");
+    await dom.blur(input);
+    assert.equal(input.getAttribute("aria-invalid"), "true");
+    await dom.focus(input);
+    await pressSettingKey(input, "Escape");
+    assert.equal(input.value, "project.example");
+    assert.notEqual(input.getAttribute("aria-invalid"), "true");
+    await dom.focus(input);
+    await dom.change(input, "https://Docs.Example/help");
+    assert.deepEqual(saved, []);
+    await pressSettingKey(input, "Enter");
+    assert.equal(input.value, "docs.example");
+    assert.notEqual(input.getAttribute("aria-invalid"), "true");
+    assert.deepEqual(saved, ["browser.remAllowedSites"]);
+    await dom.focus(input);
+    await dom.change(input, "");
+    await dom.blur(input);
+    assert.equal(input.value, "");
+    assert.equal(saved.length, 2);
+  } finally { await dom.unmount(); }
+});
+
 test("Settings > Browser lets Raticode become the computer's default browser and picks the browser for links from other apps", () => {
   const markup = renderToStaticMarkup(React.createElement(settingsPopoverModule.default, {
     open: true, initialCategory: "browser", settings: settingsModule.normalizeAppSettings({}), onChange() {}, onClose() {}, onResetAll() {},
@@ -33731,18 +42352,48 @@ test("Settings > Browser offers Raticode (chromium), Raticode (gecko), Firefox, 
     open: true, initialCategory: "browser", settings: settingsModule.normalizeAppSettings({}), onChange() {}, onClose() {}, onResetAll() {},
   }));
   assert.doesNotMatch(raticode, /data-testid="firefox-settings"/);
-  assert.deepEqual(settingsPopoverModule.settingsCategoriesForQuery("extensions"), ["browser"]);
+  assert.deepEqual(settingsCategoryIds("extensions"), ["browser"]);
   assert.equal(browserTabsModule.browserPolicyFromSettings(settings.browser).engine, "firefox");
   assert.equal(browserTabsModule.browserPolicyFromSettings({}).engine, "raticode");
-  assert.deepEqual(settingsPopoverModule.settingsCategoriesForQuery("firefox"), ["browser"]);
+  assert.deepEqual(settingsCategoryIds("firefox"), ["browser", "plugins"]);
 });
 
-test("Ctrl+Shift+T reopens closed browser tabs from anywhere in the studio", () => {
+test("Ctrl+Shift+T reopens closed browser tabs outside the code editor, which reopens its own closed tabs", () => {
   const command = settingsModule.KEYBINDING_COMMANDS.find((item) => item.id === "browser.reopenClosedTab");
   assert.equal(command?.defaultBinding, "Mod+Shift+KeyT");
-  assert.equal(command?.scope, "global");
+  assert.equal(command?.scope, "browser");
   const appSource = fs.readFileSync(path.join(repoRoot, "frontend/src/pages/App.jsx"), "utf8");
   assert.match(appSource, /if \(action === "browser\.reopenClosedTab"\) reopenClosedBrowserTabRef\.current\?\.\(\);/);
+  assert.match(appSource, /if \(commandId === "browser\.reopenClosedTab" && editorTakesReopenKey\(event, settings, editorContentOpen\)\) continue;/);
+});
+
+test("Settings keeps the worker limit on blank input and accepts an explicit zero on Enter", async () => {
+  const changes = [];
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, initialCategory: "computers", settings: settingsModule.normalizeAppSettings({ assistant: { maxWorkers: 4 } }),
+    onChange: (...args) => changes.push(args), onClose() {}, onResetAll() {},
+  }), createFetchMock([
+    jsonResponse("/api/computers", { computers: [{ id: "a", name: "Studio", this_computer: true, state: "online", default_max_threads: 4 }] }),
+    jsonResponse("/api/computers/placement", { strategies: ["overflow"], order: ["a"], computers: [], consumers: [] }),
+  ]));
+  try {
+    await dom.flush();
+    const limit = dom.byLabel("Worker limit");
+    await dom.focus(limit);
+    await dom.change(limit, "");
+    await dom.blur(limit);
+    assert.equal(limit.value, "4");
+    await dom.focus(limit);
+    await dom.change(limit, "   ");
+    await pressSettingKey(limit, "Enter");
+    assert.equal(limit.value, "4");
+    assert.deepEqual(changes, []);
+    await dom.focus(limit);
+    await dom.change(limit, "");
+    await dom.change(limit, "0");
+    await pressSettingKey(limit, "Enter");
+    assert.deepEqual(changes, [["assistant.maxWorkers", 0]]);
+  } finally { await dom.unmount(); }
 });
 
 test("Settings > Computers sets this computer's worker limit on its row, and search still finds it as Rem task workers", async () => {
@@ -33777,8 +42428,9 @@ test("Settings > Computers sets this computer's worker limit on its row, and sea
     assert.deepEqual(changes, [["assistant.maxWorkers", 3]]);
   } finally { await dom.unmount(); }
   // Settings search still finds the row under its old name.
-  assert.deepEqual(settingsPopoverModule.settingsCategoriesForQuery("rem task workers"), ["computers"]);
-  assert.deepEqual(settingsPopoverModule.settingsCategoriesForQuery("worker limit"), ["computers"]);
+  assert.deepEqual(settingsCategoryIds("rem task workers"), ["computers"]);
+  // The direct control comes first, then the link to it in Rem.
+  assert.deepEqual(settingsCategoryIds("worker limit"), ["computers", "assistant"]);
 });
 
 test("Settings > Computers says why work can't run on a paired desktop, or what it shares", async () => {
@@ -33941,6 +42593,75 @@ test("Settings > Computers lists each computer, saves the order and each placeme
   } finally { await dom.unmount(); }
 });
 
+// Open on a cached list and hold the first refresh until after a save.
+async function computersWithPendingRefresh(saved) {
+  const { default: ComputersSettings } = await viteServer.ssrLoadModule("/src/components/ComputersSettings.jsx");
+  const { settingsReadKey } = await viteServer.ssrLoadModule("/src/lib/settingsReads.js");
+  const key = settingsReadKey("computers");
+  const computers = [{ id: "a", name: "Studio", this_computer: true, state: "online" }, { id: "b", name: "Laptop", state: "offline" }];
+  const placement = { order: ["a", "b"], consumers: [{ consumer: "rem", name: "Rem", strategy: "overflow", computers: [] }] };
+  lastKnownModule.writeLastKnown(key, { computers, placement });
+  const first = createDeferred();
+  const next = createDeferred();
+  let reads = 0;
+  const path = "/api/computers/placement";
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/computers", { computers }),
+    jsonResponse(path, { ...placement, ...saved }, { method: "POST" }),
+    url => url === path && { ok: true, json: () => (++reads === 1 ? first : next).promise },
+  ]);
+  const open = () => mountReact(React.createElement(ComputersSettings), fetchMock);
+  const dom = await open();
+  assert.equal(reads, 1);
+  return {
+    dom, open, cached: () => lastKnownModule.readLastKnown(key).placement,
+    finishOld: () => first.resolve(placement),
+    finishNext: changes => next.resolve({ ...placement, ...changes }),
+  };
+}
+
+test("Settings > Computers keeps a saved manual placement through an old refresh and accepts the next poll", async t => {
+  const manual = { consumer: "rem", name: "Rem", strategy: "manual", saved: true, computers: ["a"] };
+  const { dom, cached, finishOld, finishNext } = await computersWithPendingRefresh({ consumers: [manual] });
+  try {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    await dom.change(dom.byLabel("Where Rem runs"), "manual");
+    await dom.change(dom.byLabel("Studio for Rem"), true);
+    assert.deepEqual(cached().consumers, [manual]);
+    await React.act(async () => finishOld());
+    assert.equal(reactProps(dom.byLabel("Where Rem runs")).value, "manual");
+    assert.equal(reactProps(dom.byLabel("Studio for Rem")).checked, true);
+    assert.deepEqual(cached().consumers, [manual]);
+
+    const external = { ...manual, strategy: "balanced", computers: [] };
+    await React.act(async () => {
+      t.mock.timers.tick(10000);
+      finishNext({ consumers: [external] });
+    });
+    assert.equal(reactProps(dom.byLabel("Where Rem runs")).value, "balanced");
+    assert.deepEqual(cached().consumers, [external]);
+  } finally { await dom.unmount(); }
+});
+
+test("Settings > Computers keeps a move when an old refresh finishes while Settings is closed", async () => {
+  const order = ["b", "a"];
+  const { dom, open, cached, finishOld, finishNext } = await computersWithPendingRefresh({ order });
+  const rows = view => allElements(view.container).map(node => node.getAttribute?.("data-computer")).filter(Boolean);
+  try {
+    await dom.click(dom.byLabel("Move Laptop up"));
+    assert.deepEqual(rows(dom), order);
+  } finally { await dom.unmount(); }
+  await React.act(async () => finishOld());
+  const reopened = await open();
+  try {
+    assert.deepEqual(rows(reopened), order);
+    assert.deepEqual(cached().order, order);
+  } finally {
+    await React.act(async () => finishNext({ order }));
+    await reopened.unmount();
+  }
+});
+
 test("Settings > Computers warns under a placement whose work can't start anywhere", async () => {
   const { default: ComputersSettings } = await viteServer.ssrLoadModule("/src/components/ComputersSettings.jsx");
   const computers = [
@@ -33978,7 +42699,7 @@ test("Settings > Computers warns under a placement whose work can't start anywhe
 
 test("Settings sections in quick open match the Settings sidebar", async () => {
   const { SETTINGS_SECTIONS } = await viteServer.ssrLoadModule("/src/lib/settingsSections.js");
-  assert.deepEqual(SETTINGS_SECTIONS.map((section) => section.id), settingsPopoverModule.settingsCategoriesForQuery(""));
+  assert.deepEqual(SETTINGS_SECTIONS.map((section) => section.id), settingsCategoryIds(""));
 });
 
 function paletteDialog(dom) {
@@ -34351,6 +43072,56 @@ test("Layout settings apply arrangements, terminal location and reset", async ()
   }
 });
 
+test("changing Terminal location asks first while a terminal runs a program, and Cancel keeps the setting", async () => {
+  const terminalLib = await viteServer.ssrLoadModule("/src/lib/terminalWorkspace.js");
+  let latest = settingsModule.DEFAULT_APP_SETTINGS;
+  function SettingsHarness() {
+    const [settings, setSettings] = React.useState(settingsModule.DEFAULT_APP_SETTINGS);
+    latest = settings;
+    return React.createElement(settingsPopoverModule.default, {
+      initialCategory: "layout",
+      onChange: (path, value) => setSettings((current) => settingsModule.updateSetting(current, path, value)),
+      onClose() {},
+      onResetAll() {},
+      open: true,
+      settings,
+    });
+  }
+  const dom = await mountReact(React.createElement(SettingsHarness), createFetchMock([]));
+  window.goferTerminal = { busy: async () => [{ id: "layout-s-1", program: "vim" }] };
+  terminalLib.rememberTerminalSession("layout-s-1", { inEditor: false, name: "Build" });
+  const dialog = () => allElements(dom.container).find((node) => node.getAttribute?.("data-testid") === "confirm-dialog");
+  try {
+    await dom.change(dom.byLabel("Terminal location"), "editor");
+    await flushUntil(dom, dialog);
+    assert.match(textOf(dialog()), /vim is still running in Build\. Move terminals to an editor tab and stop vim\?/);
+    await dom.click(dom.byExactText("Cancel"));
+    assert.equal(dialog(), undefined);
+    assert.equal(latest.layout.terminalLocation, "panel", "Cancel keeps the terminals where they are");
+    assert.equal(reactProps(dom.byLabel("Terminal location")).value, "panel");
+
+    await dom.change(dom.byLabel("Terminal location"), "editor");
+    await flushUntil(dom, dialog);
+    await dom.click(dom.byExactText("Stop and move"));
+    await flushUntil(dom, () => latest.layout.terminalLocation === "editor");
+    assert.equal(latest.layout.terminalLocation, "editor");
+
+    // Reset layout moves them back, so it asks too, and Cancel resets nothing.
+    await dom.change(dom.byLabel("Rem pane side"), "left");
+    const reset = allElements(dom.container).find((node) => node.tagName === "BUTTON" && textOf(node) === "Reset layout");
+    await dom.click(reset);
+    await flushUntil(dom, dialog);
+    assert.match(textOf(dialog()), /Move terminals to the bottom panel and stop vim\?/);
+    await dom.click(dom.byExactText("Cancel"));
+    assert.equal(latest.layout.terminalLocation, "editor");
+    assert.equal(latest.layout.assistantPaneSide, "left");
+  } finally {
+    terminalLib.rememberTerminalSession("layout-s-1", null);
+    delete window.goferTerminal;
+    await dom.unmount();
+  }
+});
+
 test("bottom panel opens its startup view and hands terminals to the editor", async () => {
   const settings = settingsModule.normalizeAppSettings({ layout: { terminalLocation: "editor", bottomPanelAtStartup: "problems" } });
   const dom = await mountReact(React.createElement(bottomPanelModule.default, { settings }), createFetchMock([]));
@@ -34383,6 +43154,38 @@ test("bottom panel opens its startup view and hands terminals to the editor", as
   }
 });
 
+test("after a Terminal location switch the bottom panel shows saved terminals in their new place", async () => {
+  let setLayoutSettings;
+  function PanelHarness() {
+    const [settings, setSettings] = React.useState(() => settingsModule.normalizeAppSettings({}));
+    setLayoutSettings = setSettings;
+    return React.createElement(bottomPanelModule.default, { settings });
+  }
+  const moveTo = (location) => React.act(async () => setLayoutSettings((current) => settingsModule.updateSetting(current, "layout.terminalLocation", location)));
+  const opened = [];
+  const listener = (event) => opened.push(event.detail);
+  const dom = await mountReact(React.createElement(PanelHarness), createFetchMock([]));
+  window.addEventListener("gofer:open-terminal-tab", listener);
+  try {
+    // Nothing saved: switching opens no terminal anywhere.
+    await moveTo("editor");
+    await moveTo("panel");
+    assert.deepEqual(opened, []);
+    assert.equal(allElements(dom.container).some((node) => node.getAttribute?.("aria-label") === "Collapse bottom panel"), false);
+
+    window.localStorage.setItem("raticode.terminalTabs.v1", JSON.stringify({ activeIndex: 0, groups: [], tabs: [{ folder: "/repo", number: 1, projectPath: "/repo" }], version: 1 }));
+    await moveTo("editor");
+    assert.deepEqual(opened, [{}], "the Terminal editor tab opens with them");
+    await moveTo("panel");
+    await dom.flush();
+    assert.ok(dom.byLabel("Collapse bottom panel"), "the bottom panel opens");
+    assert.equal(dom.byText("Terminal").getAttribute("aria-selected"), "true");
+  } finally {
+    window.removeEventListener("gofer:open-terminal-tab", listener);
+    await dom.unmount();
+  }
+});
+
 test("terminal editor tab opens on request and closes when terminals move back to the panel", async () => {
   const terminalPath = "raticode-terminal:workspace";
   const activated = [];
@@ -34408,12 +43211,17 @@ test("terminal editor tab opens on request and closes when terminals move back t
       workflow: { projectRoot: "/repo" },
     });
   }
-  const dom = await mountReact(React.createElement(TerminalTabHarness), createFetchMock([]));
+  const savedTabs = JSON.stringify({ activeIndex: 0, groups: [], tabs: [{ folder: "/repo/src", groupId: "project:/repo", name: "Build", number: 3, projectPath: "/repo" }], version: 1 });
+  const dom = await mountReact(React.createElement(TerminalTabHarness), createFetchMock([]), { storage: { "raticode.terminalTabs.v1": savedTabs } });
+  const terminalNames = () => allElements(dom.container).filter((node) => node.tagName === "BUTTON" && node.getAttribute("title")?.includes(" — ")).map((node) => node.getAttribute("title").split(" — ")[0]);
   try {
     await dom.dispatchWindow("gofer:open-terminal-tab", { detail: { background: true } });
     await dom.flush();
     assert.deepEqual(activated, []);
     assert.ok(dom.byLabel("Close Terminal"));
+    // The terminal pane loads lazily.
+    for (let tries = 0; tries < 100 && !terminalNames().length; tries += 1) await dom.wait(20);
+    assert.deepEqual(terminalNames(), ["Build"], "the saved terminal comes back instead of a new one");
     assert.equal(dom.byLabel("Editor tabs").getAttribute("role"), "tablist");
 
     await dom.dispatchWindow("gofer:open-terminal-tab", { detail: { newTerminal: true } });
@@ -34425,8 +43233,162 @@ test("terminal editor tab opens on request and closes when terminals move back t
     await dom.flush();
     assert.deepEqual(closed, [terminalPath]);
     assert.equal(allElements(dom.container).some((node) => node.getAttribute?.("aria-label") === "Close Terminal"), false);
+    assert.ok(window.localStorage.getItem("raticode.terminalTabs.v1")?.includes('"Build"'), "moving terminals keeps them for the new place");
+
+    // Closing the Terminal tab yourself ends its terminals for good.
+    await React.act(async () => setLayoutSettings((current) => settingsModule.updateSetting(current, "layout.terminalLocation", "editor")));
+    await dom.dispatchWindow("gofer:open-terminal-tab", { detail: {} });
+    for (let tries = 0; tries < 100 && !terminalNames().length; tries += 1) await dom.wait(20);
+    assert.deepEqual(terminalNames(), ["Build", "Terminal 4"], "both terminals come back, numbered as before");
+    await dom.click(dom.byLabel("Close Terminal"));
+    await flushUntil(dom, () => !allElements(dom.container).some((node) => node.getAttribute?.("aria-label") === "Close Terminal"));
+    assert.equal(window.localStorage.getItem("raticode.terminalTabs.v1"), null);
   } finally {
     await dom.unmount();
+  }
+});
+
+test("Open in terminal from the File explorer starts a new active terminal in the chosen folder, in the panel or the Terminal editor tab", async (t) => {
+  const root = "/workspace/gofer-flow";
+  const workflow = {
+    ...workflowFixture({ id: "review-pr", name: "Review PR" }),
+    projectName: "gofer-flow",
+    projectRoot: root,
+    sourceFormat: "rattish",
+    sourcePath: `${root}/.raticode/review-pr/workflow.rattish`,
+  };
+  const entries = {
+    [root]: [
+      { name: "docs", path: `${root}/docs`, isDirectory: true, isFile: false },
+      { name: "README.md", path: `${root}/README.md`, isDirectory: false, isFile: true },
+    ],
+    [`${root}/docs`]: [],
+  };
+  const workspace = {
+    async trustProjectRoot() {},
+    async listDirectory({ currentPath }) {
+      return { directory: currentPath, parent: path.dirname(currentPath), entries: entries[currentPath] ?? [] };
+    },
+  };
+  // A running terminal watches its size; the test page has no layout to watch.
+  const savedResizeObserver = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+  t.after(() => { globalThis.ResizeObserver = savedResizeObserver; });
+  // Each create call's folder, in order, as main.js would get it.
+  let creates = [];
+  const terminalBridge = {
+    busy: async () => [],
+    close: async () => {},
+    create: async ({ cwd }) => {
+      creates.push(cwd);
+      return { cwd, id: `open-in-terminal-${creates.length}`, shell: "bash" };
+    },
+    onData: () => () => {},
+    onExit: () => () => {},
+    resize: async () => {},
+    write: async () => {},
+  };
+  const sidebar = () => React.createElement(workflowSidebarModule.WorkflowSidebar, {
+    activeWorkflow: workflow, activeWorkflowId: workflow.id, loading: false, query: "", runState: {},
+    view: "code", workflows: [workflow], width: 272,
+    onCodeFileOpen() {}, onCloseCodeFile() {}, onCodeFilesystemChange() {}, onCreate() {}, onDeleteWorkflow() {},
+    onDuplicateWorkflow() {}, onQueryChange() {}, onRefresh() {}, onRenameWorkflow() {}, onResizeKeyDown() {},
+    onResizeStart() {}, onRunWorkflow() {}, onSelect() {}, onViewChange() {},
+  });
+  // The File explorer's row for a name; the project root's row shows the project's name.
+  const explorerRow = (dom, name) => allElements(dom.byLabel("Project sidebar")).find((node) => (
+    node.tagName === "BUTTON" && typeof reactProps(node).onContextMenu === "function"
+    && allElements(node).some((child) => child.tagName === "SPAN" && directText(child) === name)
+  ));
+  const openInTerminal = async (dom, name) => {
+    const row = explorerRow(dom, name);
+    const event = testEvent(row);
+    event.clientX = 100;
+    event.clientY = 100;
+    await React.act(async () => reactProps(row).onContextMenu(event));
+    const label = allElements(dom.byLabel("File actions")).find((node) => node.tagName === "SPAN" && directText(node) === "Open in terminal");
+    assert.ok(label, "the File explorer menu offers Open in terminal");
+    await dom.click(dom.ancestor(label, "BUTTON"));
+  };
+  // The terminal tab marked as the one showing: its name and folder.
+  const activeTerminal = (dom) => allElements(dom.container)
+    .find((node) => node.tagName === "BUTTON" && node.getAttribute("aria-current") === "true" && node.getAttribute("title")?.includes(" — "))
+    ?.getAttribute("title");
+  const waitFor = async (dom, ready) => {
+    for (let tries = 0; tries < 150 && !ready(); tries += 1) await dom.wait(20);
+    assert.ok(ready());
+  };
+
+  // Settings › Layout › Terminal location: Bottom panel.
+  const panelSettings = settingsModule.normalizeAppSettings({});
+  let dom = await mountReact(React.createElement(React.Fragment, null,
+    sidebar(),
+    React.createElement(bottomPanelModule.default, { projectRoot: root, settings: panelSettings }),
+  ), createFetchMock([]), { desktop: { workspace } });
+  // The test window exists once mounted; the terminals start only when asked.
+  window.goferTerminal = terminalBridge;
+  try {
+    await dom.flush();
+    await openInTerminal(dom, "docs");
+    await waitFor(dom, () => creates.length === 1);
+    assert.deepEqual(creates, [`${root}/docs`], "a folder opens at itself");
+    assert.equal(dom.byText("Terminal").getAttribute("aria-selected"), "true", "the bottom panel shows its terminals");
+    await waitFor(dom, () => activeTerminal(dom) === "bash 1 — docs");
+    const group = allElements(dom.container).find((node) => node.tagName === "SECTION" && node.getAttribute("aria-label")?.endsWith(" terminals"));
+    assert.equal(group.getAttribute("aria-label"), "gofer-flow terminals", "it joins the project's group");
+
+    await openInTerminal(dom, "README.md");
+    await waitFor(dom, () => creates.length === 2);
+    assert.equal(creates[1], root, "a file opens at its folder");
+    await waitFor(dom, () => activeTerminal(dom) === "bash 2 — gofer-flow");
+
+    await openInTerminal(dom, "gofer-flow");
+    await waitFor(dom, () => creates.length === 3);
+    assert.equal(creates[2], root, "the project root opens at itself");
+    await waitFor(dom, () => activeTerminal(dom) === "bash 3 — gofer-flow");
+  } finally {
+    await dom.unmount();
+    window.localStorage.removeItem("raticode.terminalTabs.v1");
+  }
+
+  // Terminal location: Editor tab. The new terminal opens in the Terminal editor tab.
+  creates = [];
+  const terminalPath = "raticode-terminal:workspace";
+  const editorSettings = settingsModule.normalizeAppSettings({ layout: { terminalLocation: "editor" } });
+  function EditorHarness() {
+    const [openPaths, setOpenPaths] = React.useState([]);
+    const [activePath, setActivePath] = React.useState("");
+    return React.createElement(React.Fragment, null,
+      sidebar(),
+      React.createElement(codeWorkspaceModule.default, {
+        active: true, activePath, openPaths, settings: editorSettings,
+        onActivePathChange: setActivePath, onClosePaths() {}, onOpenPathsChange: setOpenPaths,
+        terminalProjectRoot: root, workflow: { projectRoot: root },
+      }),
+      React.createElement("output", { "data-active-path": activePath }),
+      React.createElement(bottomPanelModule.default, { projectRoot: root, settings: editorSettings }),
+    );
+  }
+  dom = await mountReact(React.createElement(EditorHarness), createFetchMock([]), { desktop: { workspace } });
+  window.goferTerminal = terminalBridge;
+  try {
+    await dom.flush();
+    await openInTerminal(dom, "docs");
+    await waitFor(dom, () => creates.length === 1);
+    assert.deepEqual(creates, [`${root}/docs`]);
+    assert.ok(dom.byLabel("Close Terminal"), "the Terminal editor tab opened");
+    assert.equal(allElements(dom.container).find((node) => node.tagName === "OUTPUT").getAttribute("data-active-path"), terminalPath, "and is the active editor tab");
+    assert.equal(allElements(dom.byLabel("Bottom panel views")).some((node) => textOf(node) === "Terminal"), false, "the bottom panel has no terminal");
+    await waitFor(dom, () => activeTerminal(dom) === "bash 1 — docs");
+
+    await openInTerminal(dom, "README.md");
+    await waitFor(dom, () => creates.length === 2);
+    assert.equal(creates[1], root);
+    await waitFor(dom, () => activeTerminal(dom) === "bash 2 — gofer-flow");
+  } finally {
+    await dom.unmount();
+    window.localStorage.removeItem("raticode.terminalTabs.v1");
+    delete window.goferTerminal;
   }
 });
 
@@ -34564,7 +43526,7 @@ test("Settings > Browser offers Chrome, with Chrome's own pages opening in a Chr
   assert.doesNotMatch(markup, /data-testid="firefox-settings"/);
   assert.equal(browserTabsModule.browserPolicyFromSettings(settings.browser).engine, "chrome");
   assert.equal(browserTabsModule.browserPolicyFromSettings({ engine: "edge-of-tomorrow" }).engine, "raticode");
-  assert.deepEqual(settingsPopoverModule.settingsCategoriesForQuery("chrome"), ["browser"]);
+  assert.deepEqual(settingsCategoryIds("chrome"), ["browser", "plugins"]);
 
   const { default: ChromiumBrowserSettings, CHROMIUM_BROWSERS } = await viteServer.ssrLoadModule("/src/components/ChromiumBrowserSettings.jsx");
   const calls = [];
@@ -34601,8 +43563,8 @@ test("Settings > Browser offers Microsoft Edge, with Edge's own pages opening in
   assert.doesNotMatch(markup, /data-testid="chrome-settings"|data-testid="firefox-settings"/);
   assert.equal(browserTabsModule.browserPolicyFromSettings(settings.browser).engine, "edge");
   // "edge" also matches words such as "knowledge" in other categories.
-  assert.ok(settingsPopoverModule.settingsCategoriesForQuery("edge").includes("browser"));
-  assert.deepEqual(settingsPopoverModule.settingsCategoriesForQuery("microsoft edge"), ["browser"]);
+  assert.ok(settingsCategoryIds("edge").includes("browser"));
+  assert.deepEqual(settingsCategoryIds("microsoft edge"), ["browser"]);
 
   const { default: ChromiumBrowserSettings, CHROMIUM_BROWSERS } = await viteServer.ssrLoadModule("/src/components/ChromiumBrowserSettings.jsx");
   const calls = [];
@@ -35190,6 +44152,36 @@ test("a changed workflow is reviewed as a diff and approved at the version shown
   } finally { await dom.unmount(); }
 });
 
+test("Open from Workflow runs shows the trigger with its Review changes open", async () => {
+  const trigger = {
+    id: "trg_1", kind: "cron", label: "Digest", enabled: true, overlap: "skip", missed: "record", inputs: {},
+    config: { expression: "0 9 * * *", timezone: "UTC" }, approval: { state: "changed" },
+  };
+  const state = {
+    payload: rattishTriggersPayload({ triggers: [trigger], scheduler: { running: true, owner: "app", watchErrors: {} } }),
+    changes: { state: "changed", fingerprint: "sha256:new", files: [
+      { path: "workflow.rattish", role: "workflow", roleLabel: "Workflow", change: "changed", diffAvailable: true, truncated: false, diff: "@@ -1 +1 @@\n+edited" },
+    ] },
+    saved: [],
+    respond: () => null,
+  };
+  // Workflow runs' Open names the trigger; a trigger notice names only the workflow.
+  for (const triggerId of ["trg_1", ""]) {
+    let done = 0;
+    const focus = { workflowId: "digest", triggerId, review: true, seq: 1 };
+    const dom = await mountReact(
+      React.createElement(triggersSectionModule.RattishTriggersSection, { workflowId: "digest", focus, onFocusDone: () => { done += 1; } }),
+      rattishTriggersFetch(state),
+    );
+    try {
+      await dom.flush();
+      await dom.flush();
+      assert.ok(dom.byLabel("Changes to workflow.rattish"));
+      assert.ok(done >= 1);
+    } finally { await dom.unmount(); }
+  }
+});
+
 test("a workflow that changed again is not approved and the new diff loads", async () => {
   const trigger = {
     id: "trg_1", kind: "cron", label: "Digest", enabled: true, overlap: "skip", missed: "record", inputs: {},
@@ -35513,6 +44505,32 @@ test("a ticket's history lists its moves in order, folds long results and takes 
   } finally { await dom.unmount(); }
 });
 
+test("a ticket's history shows comments and status notes as formatted Markdown", async () => {
+  const body = "**Fixed** the `parser`, see [log](https://example.com/x)";
+  const state = {
+    reads: [],
+    sent: [],
+    comments: [{ id: "1", at: "2026-11-10T12:00:00+00:00", author: "rem", author_name: "Rem", kind: "comment", title: "", body, details: "## Full log\n\n- **one** step", checks: [] }],
+  };
+  const ticket = { ticket_id: "t1", scope: "rem", revision: 1, status: "in_review" };
+  const dom = await mountReact(React.createElement(ticketTimelineModule.default, { ticket, interval: 60_000 }), ticketTimelineFetch(state));
+  try {
+    await dom.flush();
+    const entry = allElements(dom.container).find(node => node.getAttribute?.("class") === "kb-entry-body");
+    assert.ok(entry, dom.text());
+    const tags = allElements(entry).map(node => node.tagName);
+    assert.ok(tags.includes("STRONG") && tags.includes("CODE") && tags.includes("A"), tags.join(","));
+    assert.equal(allElements(entry).find(node => node.tagName === "A").getAttribute("href"), "https://example.com/x");
+    assert.doesNotMatch(entry.textContent, /\*\*/);
+    assert.match(entry.textContent, /Fixed the parser, see log/);
+    // The full text under Show the full text is formatted too.
+    const details = allElements(dom.container).find(node => node.tagName === "DETAILS");
+    assert.ok(allElements(details).some(node => node.tagName === "H2" && node.textContent === "Full log"));
+    assert.ok(allElements(details).some(node => node.tagName === "LI"));
+    assert.doesNotMatch(details.textContent, /\*\*|##/);
+  } finally { await dom.unmount(); }
+});
+
 test("a ticket's Evidence shows the files its workers linked, who linked them and when, and marks deleted ones", async () => {
   const at = minutes => new Date(Date.now() - minutes * 60_000).toISOString();
   const file = (name, minutes, extra = {}) => ({ id: name, name, path: `/p/shots/${name}`, href: `/p/shots/${name}`, size: 2048, type: name.endsWith(".png") ? "image/png" : "text/plain", at: at(minutes), run_id: "run-1", thread_id: "thread-1", message_id: "m1", author: "Worker", missing: false, ...extra });
@@ -35547,6 +44565,25 @@ test("a ticket's Evidence shows the files its workers linked, who linked them an
     await older.flush();
     assert.doesNotMatch(older.text(), /Evidence/);
   } finally { await older.unmount(); }
+});
+
+test("a ticket's history opened again shows what it showed at once, while the new read is still under way", async () => {
+  const state = { reads: [], sent: [], comments: [{ id: "1", at: "2026-11-10T12:00:00+00:00", author: "rem", author_name: "Rem", kind: "comment", title: "Kept entry", body: "", details: "", checks: [] }] };
+  const ticket = { ticket_id: "t-kept", scope: "rem", revision: 1, status: "in_review" };
+  const first = await mountReact(React.createElement(ticketTimelineModule.default, { ticket, interval: 60_000 }), ticketTimelineFetch(state));
+  try {
+    await first.flush();
+    assert.match(first.text(), /Kept entry/);
+  } finally { await first.unmount(); }
+  // The backend now takes its time: the reopened history still draws the kept entry.
+  const hanging = createFetchMock([url => (String(url).endsWith("/kanban/timeline") ? new Promise(() => {}) : null)]);
+  const again = await mountReact(React.createElement(ticketTimelineModule.default, { ticket, interval: 60_000 }), hanging);
+  try {
+    await again.flush();
+    assert.match(again.text(), /Kept entry/);
+    assert.doesNotMatch(again.text(), /Loading its history/);
+    assert.equal(hanging.calls.filter(call => String(call.url).endsWith("/kanban/timeline")).length, 1);
+  } finally { await again.unmount(); }
 });
 
 function ticketPatchFetch(state) {
@@ -35712,6 +44749,59 @@ test("a worktree run's Changes tab discards after a confirm and shows conflicts 
   }
 });
 
+test("Review setup shows what changed since the approved version above Approve this setup", async () => {
+  const { WorktreeSetupNotice } = await viteServer.ssrLoadModule("/src/components/WorktreeSetup.jsx");
+  const approvedText = '{\n  "link": [\n    "deps"\n  ]\n}';
+  const waitingText = '{\n  "setup": [\n    "npm ci"\n  ],\n  "link": [\n    "deps"\n  ]\n}';
+  const diff = [
+    "--- approved/.raticode/worktree-setup.json",
+    "+++ now/.raticode/worktree-setup.json",
+    "@@ -1,4 +1,7 @@",
+    " {",
+    '+  "setup": [',
+    '+    "npm ci"',
+    "+  ],",
+    '   "link": [',
+    '     "deps"',
+    "   ]",
+  ].join("\n");
+  const base = { project: "/work/app", key: "k", configPath: ".raticode/worktree-setup.json", platform: "linux", commandAccess: { limited: true, summary: "Setup commands can change only the new worktree." }, pending: null, writeLimitLost: null };
+  const changed = {
+    ...base,
+    state: "changed",
+    file: { path: "/work/app/.raticode/worktree-setup.json", text: waitingText, sha256: "b".repeat(64), effective: { setup: ["npm ci"], link: ["deps"], copy: [] } },
+    approved: { text: approvedText, sha256: "a".repeat(64), approvedAt: "2026-12-01T10:00:00+00:00" },
+    changes: { diff, truncated: false },
+  };
+  const firstTime = { ...changed, state: "unapproved", approved: null, changes: null };
+  const setup = { status: "needs_approval", summary: "Project setup didn't run", projectPath: "/work/app" };
+  for (const [status, showsDiff] of [[changed, true], [firstTime, false]]) {
+    const api = { load: async () => status, approve: async () => status, revoke: async () => status };
+    const dom = await mountReact(React.createElement(WorktreeSetupNotice, { setup, api }), createFetchMock([]));
+    try {
+      await dom.click(dom.byText("Review setup"));
+      await dom.flush();
+      const text = dom.text();
+      if (!showsDiff) {
+        assert.doesNotMatch(text, /Changes since you approved it/);
+        assert.equal(dom.byText("The full setup file").parentNode.getAttribute("open"), "");
+        continue;
+      }
+      const heading = text.indexOf("Changes since you approved it");
+      assert.ok(heading >= 0 && heading < text.indexOf("Approve this setup"), text);
+      // The diff comes before both full texts, which stay folded.
+      assert.ok(heading < text.indexOf("The new version") && heading < text.indexOf("The version you approved 2026-12-01"), text);
+      assert.equal(dom.byText("The new version").parentNode.getAttribute("open"), null);
+      const shown = dom.byLabel("Setup file changes since you approved it");
+      const added = allElements(shown).find(node => node.tagName === "SPAN" && node.textContent === '+    "npm ci"');
+      assert.ok(added, "the added npm ci line is in the diff");
+      assert.match(added.getAttribute("class"), /emerald/);
+    } finally {
+      await dom.unmount();
+    }
+  }
+});
+
 test("the bottom panel shows a Changes tab only for a run with a worktree", async () => {
   const bottom = await viteServer.ssrLoadModule("/src/components/UnifiedBottomPanel.jsx");
   const without = renderToStaticMarkup(React.createElement(bottom.default, { changesProps: { worktree: null } }));
@@ -35831,13 +44921,13 @@ test("the Tests panel shows expected cost, results per case and the change since
 
     await dom.click(dom.byText("Add case"));
     await dom.change(dom.controlAfterLabel("Name"), "Birds");
-    await dom.change(dom.controlAfterLabel("Inputs (JSON object)"), "{\"topic\": \"birds\"");
+    await dom.change(dom.controlAfterLabel("Other inputs (JSON)"), "{\"topic\": \"birds\"");
     await dom.click(dom.byText("JSON field"));
     await dom.change(dom.byLabel("Expected JSON value"), "\"ok\"");
     await dom.click(dom.byExactText("Save case"));
-    assert.match(dom.text(), /Inputs must be a JSON object/);
+    assert.match(dom.text(), /Other inputs must be a JSON object/);
     assert.equal(posts.length, 0);
-    await dom.change(dom.controlAfterLabel("Inputs (JSON object)"), "{\"topic\": \"birds\"}");
+    await dom.change(dom.controlAfterLabel("Other inputs (JSON)"), "{\"topic\": \"birds\"}");
     await dom.click(dom.byExactText("Save case"));
     await dom.flush();
     assert.equal(posts.length, 1);
@@ -35850,6 +44940,154 @@ test("the Tests panel shows expected cost, results per case and the change since
     const run = posts.find((item) => item.url.endsWith("/tests/run"));
     assert.deepEqual(run.body, { skipJudge: false, expectedRevision: payload.revision });
     assert.ok(dom.byText("Stop"));
+  } finally { await dom.unmount(); }
+});
+
+test("the Tests case form draws one typed field per declared input and saves typed values", async () => {
+  const payload = {
+    ...workflowTestsFixture(),
+    inputs: {
+      topic: { type: "string", required: true, schema: { type: "string" } },
+      count: { type: "integer", required: false, default: 1, schema: { type: "integer", minimum: 1 } },
+      token: { type: "string", required: false, password: true, schema: { type: "string", format: "password" } },
+    },
+  };
+  payload.testSet.cases[1].inputs = { topic: "dogs", retired: true };
+  const posts = [];
+  const dom = await mountReact(
+    React.createElement(workflowTestsPanelModule.default, { workflowId: "summarizer", workflowName: "Summarizer" }),
+    createFetchMock([
+      (url, options = {}) => {
+        if (!String(url).includes("/workflows/summarizer/tests")) return null;
+        if ((options.method ?? "GET") === "GET") return { ok: true, status: 200, json: async () => payload };
+        const body = JSON.parse(options.body);
+        posts.push(body);
+        return { ok: true, status: 200, json: async () => ({ ...payload, testSet: body.testSet }) };
+      },
+    ]),
+  );
+  try {
+    await dom.flush();
+    await dom.click(dom.byText("Add case"));
+    // A field per declared input, starting from its default, and no JSON box.
+    assert.doesNotMatch(dom.text(), /Inputs \(JSON object\)|Other inputs \(JSON\)/);
+    assert.equal(dom.controlAfterLabel("topic").value, "");
+    assert.equal(dom.controlAfterLabel("count").value, "1");
+    assert.equal(dom.controlAfterLabel("count").getAttribute("type"), "number");
+    assert.equal(dom.controlAfterLabel("token").getAttribute("type"), "password");
+    assert.match(dom.text(), /Stored as plain text in workflow\.tests\.json\./);
+
+    await dom.change(dom.controlAfterLabel("count"), "1.5");
+    await dom.click(dom.byExactText("Save case"));
+    assert.match(dom.text(), /Required/);
+    assert.match(dom.text(), /Enter a whole number/);
+    assert.equal(posts.length, 0);
+
+    await dom.change(dom.controlAfterLabel("topic"), "birds");
+    await dom.change(dom.controlAfterLabel("count"), "3");
+    await dom.click(dom.byExactText("Save case"));
+    await dom.flush();
+    assert.equal(posts.length, 1);
+    assert.deepEqual(posts[0].testSet.cases.at(-1).inputs, { topic: "birds", count: 3 });
+    assert.equal(typeof posts[0].testSet.cases.at(-1).inputs.count, "number");
+
+    // A key the workflow doesn't declare stays in Other inputs and saves unchanged.
+    await dom.click(dom.ancestor(dom.byExactText("Dogs"), "BUTTON"));
+    await dom.click(dom.byExactText(" Edit"));
+    assert.equal(dom.controlAfterLabel("topic").value, "dogs");
+    assert.deepEqual(JSON.parse(dom.controlAfterLabel("Other inputs (JSON)").value), { retired: true });
+    await dom.click(dom.byExactText("Save case"));
+    await dom.flush();
+    assert.deepEqual(posts[1].testSet.cases.find((item) => item.id === "dogs").inputs, { topic: "dogs", retired: true });
+  } finally { await dom.unmount(); }
+});
+
+test("Tests checks suggest the workflow's outputs and steps, refuse a misspelt one, and the judge picks its provider and model from lists", async () => {
+  const payload = {
+    ...workflowTestsFixture(),
+    targets: ["status", "error", "outputs.summary", "nodes.score"],
+    modelNodes: [{ node: "score", type: "agent", provider: "codex", model: "gpt-5.5" }],
+  };
+  const posts = [];
+  const dom = await mountReact(
+    React.createElement(workflowTestsPanelModule.default, { workflowId: "summarizer", workflowName: "Summarizer" }),
+    createFetchMock([
+      (url) => (String(url).includes("/provider/capabilities")
+        ? { ok: true, status: 200, json: async () => ({ providers: [
+          { id: "codex", displayName: "Codex", available: true, models: [{ id: "gpt-5.5" }] },
+          { id: "claude_code", displayName: "Claude Code", available: true, models: [{ id: "claude-sonnet-5-5", displayName: "Sonnet 5.5" }] },
+          { id: "cursor", displayName: "Cursor", available: false, models: [] },
+        ] }) }
+        : null),
+      (url, options = {}) => {
+        if (!String(url).includes("/workflows/summarizer/tests")) return null;
+        if ((options.method ?? "GET") === "GET") return { ok: true, status: 200, json: async () => payload };
+        const body = JSON.parse(options.body);
+        posts.push(body);
+        return { ok: true, status: 200, json: async () => ({ ...payload, testSet: body.testSet }) };
+      },
+    ]),
+  );
+  const checks = () => allElements(dom.container).filter((node) => node.tagName === "FIELDSET");
+  const control = (scope, labelText) => {
+    const label = allElements(scope).find((node) => node.tagName === "LABEL" && textOf(node).includes(labelText));
+    assert.ok(label, `Unable to find label: ${labelText}`);
+    return allElements(label).find((node) => ["INPUT", "SELECT", "TEXTAREA"].includes(node.tagName));
+  };
+  const suggestions = (input) => {
+    const list = allElements(dom.container).find((node) => node.tagName === "DATALIST" && node.getAttribute("id") === input.getAttribute("list"));
+    assert.ok(list, "Unable to find the field's suggestions");
+    return allElements(list).filter((node) => node.tagName === "OPTION").map((node) => node.getAttribute("value"));
+  };
+  const choices = (select) => allElements(select).filter((node) => node.tagName === "OPTION").map((node) => [node.getAttribute("value"), textOf(node)]);
+  try {
+    await dom.flush();
+    await dom.click(dom.byText("Add case"));
+    await dom.click(dom.byText("JSON field"));
+    // Looks at suggests the workflow's outputs and steps and still takes typed steps.
+    assert.deepEqual(suggestions(control(checks()[0], "Looks at")), ["status", "error", "outputs.summary", "nodes.score"]);
+    await dom.change(control(checks()[0], "Looks at"), "outputs.summry");
+    await dom.change(dom.byLabel("Expected JSON value"), "\"ok\"");
+    await dom.click(dom.byExactText("Save case"));
+    assert.match(dom.text(), /Check 1: outputs\.summry isn't an output of this workflow; did you mean outputs\.summary\?/);
+    assert.equal(posts.length, 0);
+    await dom.change(control(checks()[0], "Looks at"), "outputs.summary[0]");
+
+    await dom.click(dom.byText("Model judgment"));
+    await dom.flush();
+    const judge = () => checks()[1];
+    assert.deepEqual(suggestions(control(judge(), "Looks at")), ["status", "error", "outputs.summary", "nodes.score"]);
+    await dom.change(control(judge(), "Looks at"), "nodes.scor.grade");
+    await dom.change(control(judge(), "criteria"), "Grades the summary.");
+    await dom.click(dom.byExactText("Save case"));
+    assert.match(dom.text(), /Check 2: nodes\.scor isn't a step of this workflow; did you mean nodes\.score\?/);
+    assert.equal(posts.length, 0);
+    await dom.change(control(judge(), "Looks at"), "nodes.score.grade");
+
+    // The judge's Provider is a menu of this computer's providers, starting on the workflow's.
+    const provider = control(judge(), "Provider");
+    assert.equal(provider.tagName, "SELECT");
+    assert.equal(provider.value, "");
+    assert.deepEqual(choices(provider), [["", "Workflow's (Codex)"], ["codex", "Codex"], ["claude-code", "Claude Code"]]);
+    assert.deepEqual(suggestions(control(judge(), "Model")), ["gpt-5.5"]);
+    await dom.change(provider, "claude-code");
+    assert.deepEqual(suggestions(control(judge(), "Model")), ["claude-sonnet-5-5"]);
+    await dom.change(control(judge(), "Model"), "claude-sonnet-5-5");
+
+    await dom.click(dom.byExactText("Save case"));
+    await dom.flush();
+    assert.equal(posts.length, 1);
+    assert.deepEqual(posts[0].testSet.cases.at(-1).checks, [
+      { type: "json", target: "outputs.summary[0]", equals: "ok" },
+      { type: "judge", target: "nodes.score.grade", criteria: "Grades the summary.", provider: "claude-code", model: "claude-sonnet-5-5" },
+    ]);
+
+    // Without targets (the workflow doesn't compile) nothing is checked; bare roots always pass.
+    const lib = await viteServer.ssrLoadModule("/src/lib/workflowTests.js");
+    assert.equal(lib.targetProblem("outputs.summry", null), "");
+    assert.equal(lib.targetProblem("outputs", payload.targets), "");
+    assert.equal(lib.targetProblem("status", payload.targets), "");
+    assert.equal(lib.targetProblem("outputs.anything", ["status", "error", "nodes.score"]), "outputs.anything isn't an output of this workflow, which has no outputs.");
   } finally { await dom.unmount(); }
 });
 
@@ -36288,6 +45526,9 @@ function workflowSecretsFetch(state) {
         const body = JSON.parse(options.body);
         state.posted.push(body);
         if (body.name.includes(" ")) return json({ error: "A secret name starts with a letter." }, 400);
+        if (state.secrets.includes(body.name) && !body.replace) {
+          return json({ error: `${body.name} is already saved. Choose Replace next to its name to change the value.` }, 409);
+        }
         state.secrets = [...new Set([...state.secrets, body.name])].sort();
         return json({ ...payload(), saved: { name: body.name } });
       }
@@ -36327,12 +45568,62 @@ test("workflow secrets show what the workflow needs and save a missing value wit
     const value = dom.controlAfterLabel("Value");
     assert.equal(value.getAttribute("type"), "password");
     await dom.change(value, "fake-secret-value");
-    await submitSecretForm(dom, "Replace DEPLOY_TOKEN");
+    await submitSecretForm(dom, "Save DEPLOY_TOKEN");
 
-    assert.deepEqual(state.posted, [{ name: "DEPLOY_TOKEN", value: "fake-secret-value" }]);
+    assert.deepEqual(state.posted, [{ name: "DEPLOY_TOKEN", value: "fake-secret-value", replace: false }]);
     assert.doesNotMatch(dom.text(), /fake-secret-value/);
     assert.match(textOf(dom.byLabel("Secrets this workflow uses")), /Saved/);
     assert.match(textOf(dom.byLabel("Saved secrets")), /DEPLOY_TOKEN/);
+  } finally { await dom.unmount(); }
+});
+
+for (const placement of ["settings", "inspector"]) {
+  test(`Add secret in ${placement} reports a duplicate and only Replace can change it`, async () => {
+    const state = { secrets: ["DEPLOY_TOKEN"], used: [], posted: [] };
+    const workflowId = placement === "inspector" ? "digest" : undefined;
+    const dom = await mountReact(
+      React.createElement(secretsSectionModule.WorkflowSecretsSection, { placement, workflowId }),
+      workflowSecretsFetch(state),
+    );
+    try {
+      await dom.flush();
+      await dom.click(dom.byExactText("Add secret"));
+      await dom.change(dom.controlAfterLabel("Name"), " DEPLOY_TOKEN ");
+      await dom.change(dom.controlAfterLabel("Value"), "fake-duplicate");
+      await submitSecretForm(dom, "Add secret");
+      assert.deepEqual(state.posted, [{ name: "DEPLOY_TOKEN", value: "fake-duplicate", replace: false }]);
+      assert.match(dom.text(), /DEPLOY_TOKEN is already saved\. Choose Replace/);
+      assert.doesNotMatch(dom.text(), /fake-duplicate/);
+
+      await dom.click(dom.byTitle("Replace the saved value of DEPLOY_TOKEN"));
+      assert.doesNotMatch(dom.text(), /already saved/);
+      assert.ok(dom.byExactText("Replace secret"));
+      assert.equal(dom.controlAfterLabel("Value").value, "");
+      assert.equal(reactProps(dom.controlAfterLabel("Name")).disabled, true);
+      await dom.change(dom.controlAfterLabel("Value"), "fake-replacement");
+      await submitSecretForm(dom, "Replace DEPLOY_TOKEN");
+      assert.deepEqual(state.posted[1], { name: "DEPLOY_TOKEN", value: "fake-replacement", replace: true });
+      assert.doesNotMatch(dom.text(), /already saved|fake-replacement/);
+      assert.ok(dom.byExactText("Add secret"));
+    } finally { await dom.unmount(); }
+  });
+}
+
+test("Save value for a missing workflow secret shows Replace if another window added it", async () => {
+  const state = { secrets: [], used: ["DEPLOY_TOKEN"], posted: [] };
+  const dom = await mountReact(
+    React.createElement(secretsSectionModule.WorkflowSecretsSection, { workflowId: "digest" }),
+    workflowSecretsFetch(state),
+  );
+  try {
+    await dom.flush();
+    await dom.click(dom.byTitle("Save DEPLOY_TOKEN in the keychain"));
+    state.secrets.push("DEPLOY_TOKEN");
+    await dom.change(dom.controlAfterLabel("Value"), "fake-duplicate");
+    await submitSecretForm(dom, "Save DEPLOY_TOKEN");
+    assert.equal(state.posted[0].replace, false);
+    assert.match(dom.text(), /DEPLOY_TOKEN is already saved\. Choose Replace/);
+    assert.ok(dom.byTitle("Replace the saved value of DEPLOY_TOKEN"));
   } finally { await dom.unmount(); }
 });
 
@@ -36382,6 +45673,64 @@ test("a refused secret keeps the form open with the error, and removal asks firs
     assert.equal(deletes.length, 1);
     assert.ok(String(deletes[0].url).includes("/rattish/secrets/OLD_TOKEN?workflowId=digest"));
     assert.match(dom.text(), /No secrets saved yet\./);
+  } finally { await dom.unmount(); }
+});
+
+test("Settings > Secrets lists every saved secret with no workflow open, adds one and removes one", async () => {
+  const state = { secrets: ["OLD_TOKEN", "SEARCH_KEY"], used: [], folder: ["FOLDER_TOKEN"], posted: [] };
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, initialCategory: "secrets", settings: settingsModule.normalizeAppSettings({}),
+    onChange() {}, onClose() {}, onResetAll() {},
+  }), workflowSecretsFetch(state));
+  try {
+    await dom.flush();
+    await dom.flush();
+    assert.ok(allElements(dom.container).some((el) => el.tagName === "H2" && textOf(el) === "Secrets"));
+    const loads = dom.fetchCalls.filter((call) => String(call.url).includes("/rattish/secrets"));
+    assert.ok(loads.length > 0);
+    for (const load of loads) assert.ok(String(load.url).endsWith("/rattish/secrets"), `no workflowId in ${load.url}`);
+    assert.match(dom.text(), /Workflows, MCP servers in Rem's list and local model servers read these secrets/);
+    assert.match(textOf(dom.byLabel("Saved secrets")), /OLD_TOKEN[\s\S]*SEARCH_KEY/);
+    assert.ok(dom.byTitle("Replace the saved value of OLD_TOKEN"));
+    assert.match(textOf(dom.byLabel("Secrets folder secrets")), /workflow-secret-FOLDER_TOKEN/);
+    assert.equal(
+      allElements(dom.container).find((node) => node.getAttribute?.("aria-label") === "Secrets this workflow uses"),
+      undefined,
+      "with no workflow there is no list of what one uses",
+    );
+
+    await dom.click(dom.byExactText("Add secret"));
+    await dom.change(dom.controlAfterLabel("Name"), "NEW_TOKEN");
+    await dom.change(dom.controlAfterLabel("Value"), "fake-new-value");
+    await submitSecretForm(dom, "Add secret");
+    assert.deepEqual(state.posted, [{ name: "NEW_TOKEN", value: "fake-new-value", replace: false }]);
+    const post = dom.fetchCalls.find((call) => call.options.method === "POST");
+    assert.ok(String(post.url).endsWith("/rattish/secrets"), `no workflowId in ${post.url}`);
+    assert.match(textOf(dom.byLabel("Saved secrets")), /NEW_TOKEN/);
+    assert.doesNotMatch(dom.text(), /fake-new-value/);
+
+    await dom.click(dom.byLabel("Remove OLD_TOKEN"));
+    await dom.click(dom.byExactText("Remove OLD_TOKEN"));
+    await dom.flush();
+    const [removal] = dom.fetchCalls.filter((call) => call.options.method === "DELETE");
+    assert.ok(String(removal.url).endsWith("/rattish/secrets/OLD_TOKEN"), `no workflowId in ${removal.url}`);
+    assert.doesNotMatch(textOf(dom.byLabel("Saved secrets")), /OLD_TOKEN/);
+    assert.deepEqual(state.secrets, ["NEW_TOKEN", "SEARCH_KEY"]);
+  } finally { await dom.unmount(); }
+});
+
+test("searching Settings for API key, token or keychain lists Secrets", async () => {
+  for (const query of ["secret", "key", "API key", "token", "keychain"]) {
+    assert.ok(settingsCategoryIds(query).includes("secrets"), query);
+  }
+  const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
+    open: true, settings: settingsModule.DEFAULT_APP_SETTINGS, onChange() {}, onClose() {}, onResetAll() {},
+  }), workflowSecretsFetch({ secrets: ["SEARCH_KEY"], used: [], posted: [] }));
+  try {
+    await dom.change(dom.byLabel("Search settings"), "API key");
+    await dom.flush();
+    assert.ok(allElements(dom.container).some((el) => el.tagName === "H2" && textOf(el) === "Secrets"), "API key shows Secrets");
+    assert.ok(dom.byExactText("Add secret"));
   } finally { await dom.unmount(); }
 });
 
@@ -36607,6 +45956,107 @@ test("workflow runs view pauses and resumes every trigger with one switch", asyn
   }
 });
 
+test("workflow runs view shows who runs triggers and turns Start at login on and off", async () => {
+  const View = workflowRunsViewModule.default;
+  const { triggersApi } = await viteServer.ssrLoadModule("/src/lib/rattishTriggers.js");
+  const posts = [];
+  let refuse = "";
+  const state = { pause: { paused: false, pausedAt: null }, triggers: 1, enabled: 1, scheduler: { running: true, owner: "app" }, login: { enabled: false } };
+  const fetchMock = createFetchMock([(url, options = {}) => {
+    if (!String(url).endsWith("/api/rattish/triggers/login") || options.method !== "POST") return null;
+    const body = JSON.parse(options.body);
+    posts.push(body);
+    if (refuse) return { ok: false, status: 400, json: async () => ({ error: refuse }) };
+    return { ok: true, status: 200, json: async () => ({ login: { supported: true, enabled: body.enabled, path: "/autostart/raticode-triggers.desktop" } }) };
+  }]);
+  const triggers = { ...triggersApi, pauseState: async () => state, setPaused: async () => state, setBudget: undefined };
+  const dom = await mountReact(React.createElement(View, { load: async () => allRunsPayload(), poll: () => () => {}, triggers }), fetchMock);
+  const byTestId = testId => allElements(dom.container).find(node => node.getAttribute?.("data-testid") === testId);
+  const alerts = () => allElements(dom.container).filter(node => node.getAttribute?.("role") === "alert").map(textOf);
+  try {
+    await dom.flush();
+    assert.match(textOf(byTestId("trigger-scheduler")), /^Running in Raticode$/);
+    const toggle = dom.byLabel("Start at login");
+    assert.equal(toggle.getAttribute("role"), "switch");
+    assert.equal(reactProps(toggle).checked, false);
+    assert.match(dom.text(), /so triggers still fire after a reboot\. No Raticode window is needed/);
+
+    await dom.change(toggle, true);
+    await dom.flush();
+    assert.deepEqual(posts, [{ enabled: true }]);
+    assert.equal(reactProps(dom.byLabel("Start at login")).checked, true);
+    assert.equal(reactProps(dom.byLabel("Pause all triggers")).checked, false, "Pause all triggers stays as it was");
+
+    refuse = "Start at login can't use a data folder path with % in it on Windows.";
+    await dom.change(dom.byLabel("Start at login"), false);
+    await dom.flush();
+    assert.deepEqual(posts.at(-1), { enabled: false });
+    assert.deepEqual(alerts(), [refuse]);
+    assert.equal(reactProps(dom.byLabel("Start at login")).checked, true, "a refusal keeps the switch as it was");
+  } finally {
+    await dom.unmount();
+  }
+});
+
+test("workflow runs view says when nothing runs triggers, or the background scheduler does", async () => {
+  const View = workflowRunsViewModule.default;
+  for (const [scheduler, text] of [
+    [{ running: false, paused: true }, /^Not running\. Nothing will fire until Raticode or its scheduler starts\.$/],
+    [{ running: true, owner: "background" }, /^Running in the background scheduler$/],
+  ]) {
+    const state = { pause: { paused: Boolean(scheduler.paused) }, triggers: 1, enabled: 1, scheduler, login: { enabled: true } };
+    const triggers = { pauseState: async () => state, setPaused: async () => state, setStartAtLogin: async () => ({ login: { enabled: false } }) };
+    const dom = await mountReact(React.createElement(View, { load: async () => allRunsPayload(), poll: () => () => {}, triggers }), createFetchMock([]));
+    try {
+      await dom.flush();
+      const line = allElements(dom.container).find(node => node.getAttribute?.("data-testid") === "trigger-scheduler");
+      assert.match(textOf(line), text);
+      assert.equal(reactProps(dom.byLabel("Start at login")).checked, true);
+    } finally {
+      await dom.unmount();
+    }
+  }
+});
+
+test("workflow runs view lists triggers that are on but not starting, and Open shows one", async () => {
+  const View = workflowRunsViewModule.default;
+  const opened = [];
+  let paused = false;
+  const item = {
+    triggerId: "trg_1", workflowId: "digest", workflowName: "Morning digest", projectRoot: "/projects/news",
+    kind: "cron", trigger: "Schedule · Every day at 9:00", reason: "changed",
+    text: "Workflow changed since you approved it.", since: "2026-11-16T08:00:00+00:00",
+  };
+  const state = () => ({
+    pause: { paused, pausedAt: paused ? "2026-11-16T09:00:00+00:00" : null }, triggers: 2, enabled: 2,
+    scheduler: { running: true, paused }, needsYou: paused ? [] : [item],
+  });
+  const triggers = { pauseState: async () => state(), setPaused: async (next) => { paused = next; return state(); } };
+  const dom = await mountReact(
+    React.createElement(View, { load: async () => allRunsPayload(), poll: () => () => {}, triggers, onOpenTrigger: (next) => opened.push(next) }),
+    createFetchMock([]),
+  );
+  try {
+    await dom.flush();
+    const list = dom.byLabel("Triggers that aren't starting");
+    assert.match(list.textContent, /^1 trigger isn't starting/);
+    assert.match(list.textContent, /Morning digest/);
+    assert.match(list.textContent, /Schedule · Every day at 9:00/);
+    assert.match(list.textContent, /Workflow changed since you approved it\./);
+
+    await dom.click(dom.byExactText("Open"));
+    assert.equal(opened.length, 1);
+    assert.equal(opened[0].workflowId, "digest");
+    assert.equal(opened[0].triggerId, "trg_1");
+
+    await dom.change(dom.byLabel("Pause all triggers"), true);
+    await dom.flush();
+    assert.doesNotMatch(dom.text(), /isn't starting/);
+  } finally {
+    await dom.unmount();
+  }
+});
+
 test("workflow runs view sets and removes a daily limit for every trigger", async () => {
   const View = workflowRunsViewModule.default;
   const budgets = [];
@@ -36652,6 +46102,32 @@ test("workflow runs view sets and removes a daily limit for every trigger", asyn
     assert.deepEqual(budgets.at(-1), { maxCostUsd: null, maxTokens: null });
     assert.match(dom.text(), /No daily limit for triggered runs\./);
   } finally {
+    await dom.unmount();
+  }
+});
+
+test("the away card says how many triggers aren't starting and opens Workflow runs", async () => {
+  const { WORKFLOW_RUNS_EVENT } = await viteServer.ssrLoadModule("/src/lib/allWorkflowRuns.js");
+  const away = () => {
+    const fixture = selfWorkFixture();
+    fixture.self_work.report = { ...fixture.self_work.report, unseen: true, summary: "Researched 1 project." };
+    return fixture;
+  };
+  const item = (n, reason) => ({ triggerId: `trg_${n}`, workflowId: `wf${n}`, workflowName: `Workflow ${n}`, kind: "cron", trigger: "Schedule", reason, text: "Skipped.", since: null });
+  const loadTriggers = async () => ({ pause: { paused: false }, needsYou: [item(1, "changed"), item(2, "daily_limit")] });
+  const dom = await mountReact(React.createElement(remAwayReportModule.default, { loadRuns: async () => null, loadTriggers }),
+    createFetchMock([url => url.startsWith("/api/rem/kanban") ? { ok: true, status: 200, json: async () => away() } : null]));
+  const line = () => allElements(dom.container).find(node => node.getAttribute?.("data-testid") === "rem-away-triggers");
+  const seen = [];
+  const listen = event => seen.push([event.type, event.detail]);
+  globalThis.window.addEventListener(WORKFLOW_RUNS_EVENT, listen);
+  try {
+    for (let attempt = 0; attempt < 60 && !line(); attempt += 1) { await dom.wait(5); await dom.flush(); }
+    assert.equal(textOf(line()), "2 triggers aren't starting");
+    await dom.click(allElements(line()).find(node => node.tagName === "BUTTON"));
+    assert.deepEqual(seen, [[WORKFLOW_RUNS_EVENT, {}]]);
+  } finally {
+    globalThis.window.removeEventListener(WORKFLOW_RUNS_EVENT, listen);
     await dom.unmount();
   }
 });
@@ -36826,7 +46302,7 @@ test("workflow shortcuts: the menu item, the Add shortcut dialog and Settings > 
     await settingsDom.flush();
     assert.deepEqual(removed, ["/api/workflow-shortcuts/aaaaaaaaaaa1"]);
   } finally { await settingsDom.unmount(); }
-  assert.deepEqual(settingsPopoverModule.settingsCategoriesForQuery("workflow shortcuts"), ["devices"]);
+  assert.deepEqual(settingsCategoryIds("workflow shortcuts"), ["devices"]);
 });
 
 test("workflow shortcuts: a changed workflow shows Changed: review, and the notice opens its review", async () => {
@@ -37048,7 +46524,8 @@ async function mountPosts(fixture, handlers = []) {
   const postsModule = await viteServer.ssrLoadModule("/src/components/SocialPostsWorkspace.jsx");
   const fetchMock = createFetchMock([...handlers, jsonResponse("/api/social", fixture)]);
   const dom = await mountReact(React.createElement(postsModule.default), fetchMock);
-  for (let attempt = 0; attempt < 40 && textOf(dom.container).includes("Loading posts"); attempt += 1) {
+  const loadingPosts = () => allElements(dom.container).some(node => node.getAttribute?.("aria-label") === "Loading posts");
+  for (let attempt = 0; attempt < 40 && loadingPosts(); attempt += 1) {
     await dom.wait(10);
     await dom.flush();
   }
@@ -37671,4 +47148,175 @@ test("Only ChatPane's two draft helpers set a thread's composer text, so every c
   assert.deepEqual(outside(/\bsetDraft\(/g), [], "Use changeThreadDraft (or loadThreadDraft for a thread switch) instead of setDraft");
   assert.deepEqual(outside(/\bsetChatDraft\(/g), [], "Save thread drafts through changeThreadDraft");
   assert.deepEqual(outside(/\bsetDraft\b(?!\] = useState)/g).filter(line => !source.split("\n")[line - 1].trim().startsWith("//")), [], "Don't pass setDraft around");
+});
+
+test("a backend that stopped unexpectedly shows why while it starts again, and a failure offers Restart backend and Open logs", async () => {
+  const { BackendRestartOverlay } = await viteServer.ssrLoadModule("/src/components/BackendRestartOverlay.jsx");
+  let send = null;
+  const actions = [];
+  let answer = "";
+  const desktop = {
+    onBackendRestart(callback) { send = callback; return () => { send = null; }; },
+    developer: { action: async (action) => { actions.push(action); return answer; } },
+  };
+  const dom = await mountReact(React.createElement(BackendRestartOverlay), createFetchMock([]), { desktop });
+  const overlay = () => allElements(document.body).find(el => el.getAttribute("data-testid") === "backend-restart");
+  try {
+    await React.act(async () => { send({ step: "starting", reason: "crash", exitCode: 1, signal: null }); });
+    assert.match(dom.text(), /The backend stopped unexpectedly \(exit code 1\), so Raticode is starting it again/);
+    assert.match(dom.text(), /The backend stopped\s*\(done\)/);
+    assert.equal(allElements(overlay()).filter(el => el.tagName === "BUTTON").length, 0, "no buttons while it starts");
+
+    await React.act(async () => { send({ step: "failed", reason: "crash", restarted: false, exitCode: 1, message: "The backend stopped unexpectedly 3 times in 10 minutes (last exit code 1), so Raticode didn't start it again." }); });
+    assert.match(dom.text(), /The backend keeps stopping/);
+    assert.match(dom.text(), /stopped unexpectedly 3 times in 10 minutes/);
+    assert.doesNotMatch(dom.text(), /Starting the backend/);
+    const buttons = allElements(overlay()).filter(el => el.tagName === "BUTTON").map(textOf);
+    assert.deepEqual(buttons, ["Open logs", "Restart backend", "Close"]);
+
+    answer = "Failed to open path";
+    await dom.click(dom.byText("Open logs"));
+    assert.match(dom.text(), /Failed to open path/);
+    answer = { cancelled: true };
+    await dom.click(dom.byText("Restart backend"));
+    assert.deepEqual(actions, ["logs", "restart"]);
+    // Cancelled at the unsaved-files question: the failure is shown again.
+    assert.match(dom.text(), /The backend keeps stopping/);
+    await dom.click(dom.byText("Close"));
+    assert.equal(overlay(), undefined);
+  } finally { await dom.unmount(); }
+});
+
+test("a backend that didn't start at launch shows why in the window with Try again and Open logs, and doesn't try again by itself", async () => {
+  const { BackendRestartOverlay } = await viteServer.ssrLoadModule("/src/components/BackendRestartOverlay.jsx");
+  let send = null;
+  const actions = [];
+  const desktop = {
+    onBackendRestart(callback) { send = callback; return () => { send = null; }; },
+    developer: { action: async (action) => { actions.push(action); return action === "restart" ? { cancelled: true } : ""; } },
+  };
+  const dom = await mountReact(React.createElement(BackendRestartOverlay), createFetchMock([]), { desktop });
+  const overlay = () => allElements(document.body).find(el => el.getAttribute("data-testid") === "backend-restart");
+  try {
+    await React.act(async () => { send({ step: "failed", reason: "startup", message: "ERROR gofer.ui: The data folder is in use by another Raticode (process 4242).\nQuit that copy and try again." }); });
+    assert.equal(textOf(allElements(overlay()).find(el => el.tagName === "H2")), "The backend didn't start");
+    const output = allElements(overlay()).find(el => el.tagName === "PRE");
+    assert.equal(textOf(output), "ERROR gofer.ui: The data folder is in use by another Raticode (process 4242).\nQuit that copy and try again.");
+    assert.match(dom.text(), /Open logs has the whole error/);
+    assert.doesNotMatch(dom.text(), /Starting the backend|Stopping the backend/, "no restart steps for a launch");
+    assert.equal(allElements(overlay()).find(el => el.getAttribute("role") === "alert")?.tagName, "SECTION");
+    const buttons = allElements(overlay()).filter(el => el.tagName === "BUTTON").map(textOf);
+    assert.deepEqual(buttons, ["Open logs", "Try again", "Close"]);
+    await dom.wait(300);
+    assert.deepEqual(actions, [], "nothing starts the backend again by itself");
+
+    const button = label => allElements(overlay()).find(el => el.tagName === "BUTTON" && textOf(el) === label);
+    await dom.click(button("Open logs"));
+    await dom.click(button("Try again"));
+    // Try again is Settings › Developer's Restart backend.
+    assert.deepEqual(actions, ["logs", "restart"]);
+    // Cancelled at the unsaved-files question: the failure is shown again.
+    assert.match(dom.text(), /The backend didn't start/);
+    await React.act(async () => { send({ step: "starting", reason: "restart" }); });
+    assert.match(dom.text(), /Starting the backend\s*\(in progress\)/);
+  } finally { await dom.unmount(); }
+});
+
+test("a backend restart shows its steps above Settings and leaves once the backend is ready", async () => {
+  const { BackendRestartOverlay } = await viteServer.ssrLoadModule("/src/components/BackendRestartOverlay.jsx");
+  const layer = className => Number(/\bz-\[(\d+)\]/.exec(className || "")?.[1] ?? 0);
+  // Restart and Feature Preview are clicked inside Settings, so the steps must draw over it.
+  const settingsLayer = layer(fs.readFileSync(new URL("../components/SettingsPopover.jsx", import.meta.url), "utf8"));
+  assert.ok(settingsLayer > 0);
+  let send = null;
+  const desktop = { onBackendRestart(callback) { send = callback; return () => { send = null; }; } };
+  const dom = await mountReact(React.createElement(BackendRestartOverlay), createFetchMock([]), { desktop });
+  const overlay = () => allElements(document.body).find(el => el.getAttribute("data-testid") === "backend-restart");
+  try {
+    assert.equal(overlay(), undefined);
+    await React.act(async () => { send({ step: "stopping", reason: "feature-preview" }); });
+    assert.ok(layer(overlay().getAttribute("class")) > settingsLayer);
+    assert.match(dom.text(), /Feature Preview changed/);
+    assert.match(dom.text(), /Stopping the backend\s*\(in progress\)/);
+    await React.act(async () => { send({ step: "starting", reason: "feature-preview" }); });
+    assert.match(dom.text(), /Stopping the backend\s*\(done\)/);
+    assert.match(dom.text(), /Starting the backend\s*\(in progress\)/);
+    await React.act(async () => { send({ step: "ready", reason: "feature-preview" }); });
+    assert.match(dom.text(), /The backend is ready/);
+    await dom.wait(800);
+    assert.equal(overlay(), undefined);
+    // A failure stays, with the reason, until the user closes it.
+    await React.act(async () => { send({ step: "failed", reason: "restart", message: "Port 41597 is in use." }); });
+    assert.match(dom.text(), /The backend didn't start/);
+    assert.match(dom.text(), /Port 41597 is in use/);
+    await dom.wait(800);
+    await dom.click(dom.byText("Close"));
+    assert.equal(overlay(), undefined);
+  } finally { await dom.unmount(); }
+  assert.equal(send, null);
+});
+
+test("RT Computer Use's thread for Rem's typed instruction goes back to work when its turn ends unfinished", async () => {
+  const remStore = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const remComposer = await viteServer.ssrLoadModule("/src/lib/remComposer.js");
+  remStore.resetRemHomeStore();
+  remComposer.resetRemComposer();
+  const requests = [], answers = [], ended = [];
+  let instruct = null;
+  // The desktop's checks after each turn: Rem sends it back once, then it's done.
+  const checks = [{ outcome: "continue", message: "Rem checked your last reply: keep going." }, { outcome: "done", message: "" }];
+  const desktop = {
+    features: { get: async () => ({ "computer-use": true }) },
+    computerVoice: {
+      async update(action, id) { return { id, active: false }; },
+      onState() { return () => {}; },
+      onInstruction(callback) { instruct = callback; return () => { instruct = null; }; },
+      async instructionResult(answer) { answers.push(answer); return true; },
+      async turnEnded(threadId, reply, how) { ended.push({ threadId, reply, how }); return checks.shift() ?? { outcome: "done", message: "" }; },
+    },
+  };
+  const replies = ["I saved near the grove. The game is still in Act 1.", "I beat the game."];
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/workflows", workflowsPayload([])),
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+    jsonResponse("/api/provider/capabilities", { providers: [
+      { id: "codex", displayName: "Codex", available: true, discoveryStatus: "ready", defaultModel: "visual", models: [{ id: "visual" }] },
+    ] }),
+    (url, options) => {
+      if (url !== "/api/chat/stream") return null;
+      requests.push(JSON.parse(options.body));
+      const body = replies[requests.length - 1] ?? "Done.";
+      return streamResponse([JSON.stringify({ type: "final", message: { body } }) + "\n"])(url);
+    },
+  ]);
+  const storage = { [settingsModule.SETTINGS_STORAGE_KEY]: JSON.stringify({
+    plugins: { enabled: EXPERIMENTAL_PLUGINS_ON }, layout: { assistantPaneContent: "rem" },
+    assistant: { provider: "codex", model: "visual", computerProvider: "codex", computerModel: "visual", resources: { computer: true, shell: false, browser: true } },
+  }) };
+  const dom = await mountReact(React.createElement(appModule.default), fetchMock, { desktop, storage });
+  try {
+    for (let tries = 0; tries < 100 && !(instruct && allElements(dom.container).some(node => node.getAttribute?.("aria-label") === "Start RT Computer Use")); tries++) {
+      await dom.wait(10);
+      await dom.flush();
+    }
+    await React.act(async () => instruct({ id: "i1", text: "Beat Baldur's Gate" }));
+    for (let tries = 0; tries < 100 && ended.length < 2; tries++) await dom.flush();
+    assert.equal(answers[0].ok, true);
+    const threadId = answers[0].threadId;
+    // Two turns in the same thread: the instruction, then Rem's message to keep going.
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests.map(request => request.conversationId), [threadId, threadId]);
+    assert.equal(requests[0].messages.at(-1).body, "Beat Baldur's Gate");
+    assert.equal(requests[1].messages.at(-1).body, "Rem checked your last reply: keep going.");
+    assert.deepEqual(ended, [
+      { threadId, reply: "I saved near the grove. The game is still in Act 1.", how: {} },
+      { threadId, reply: "I beat the game.", how: {} },
+    ]);
+    // The thread keeps the title its first message gave it.
+    assert.equal(chatThreadsModule.loadChatThread(threadId).title, "Beat Baldur's Gate");
+  } finally {
+    await dom.unmount();
+    remStore.resetRemHomeStore();
+    remComposer.resetRemComposer();
+  }
 });

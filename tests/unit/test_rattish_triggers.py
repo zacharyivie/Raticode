@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import select
 import shlex
 import shutil
 import socket
@@ -21,6 +22,7 @@ import pytest
 from typer.testing import CliRunner
 
 from gofer.cli.main import app
+from gofer.rattish import trigger_service
 from gofer.rattish.run_service import RattishRunResult
 from gofer.rattish.trigger_login import login_status, scheduler_command, set_login_enabled
 from gofer.rattish.trigger_service import (
@@ -29,6 +31,8 @@ from gofer.rattish.trigger_service import (
     TriggerEngine,
     TriggerRun,
     _ChangeHandler,
+    _Occurrence,
+    _WebhookServer,
     run_in_process,
     scheduler_status,
 )
@@ -38,8 +42,10 @@ from gofer.rattish.triggers import (
     describe_cron,
     occurrences_between,
     parse_cron,
+    parse_iso,
     preview_cron,
 )
+from tests.helpers.stand_ins import free_port
 
 runner = CliRunner()
 START = datetime(2026, 11, 9, 12, 0, 30, tzinfo=UTC)
@@ -118,13 +124,6 @@ def _wait_for(condition: Callable[[], bool], *, timeout: float = 5.0) -> None:
 
 
 @pytest.fixture
-def data_dir(tmp_path: Path) -> Path:
-    path = tmp_path / "data"
-    path.mkdir()
-    return path
-
-
-@pytest.fixture
 def source(tmp_path: Path) -> Path:
     project = tmp_path / "project"
     project.mkdir()
@@ -164,12 +163,6 @@ def _statuses(store: TriggerStore, trigger_id: str | None = None) -> list[str]:
 
 def _settled(engine: TriggerEngine, runs: FakeRuns, expected: int) -> None:
     _wait_for(lambda: runs.finished >= expected and not engine._threads)
-
-
-def _free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
 
 
 @pytest.mark.parametrize(
@@ -437,6 +430,47 @@ def test_no_more_than_sixteen_triggered_runs_go_at_once(data_dir: Path, source: 
     finally:
         runs.release.set()
         _settled(engine, runs, MAX_ACTIVE_RUNS)
+
+
+def test_a_queued_start_with_no_room_turns_its_own_entry_skipped(
+    data_dir: Path, source: Path
+) -> None:
+    engine, runs, _ = _engine(data_dir)
+    trigger_id = _cron(engine.store, source, overlap="queue")
+    record = engine.store.get(trigger_id)
+    engine.become_owner()
+    event_id = engine.store.add_event(record, status="queued", at=START, message="Waiting.")
+    engine._active["elsewhere"] = MAX_ACTIVE_RUNS
+
+    outcome = engine._start(_Occurrence(record), START, event_id=event_id)
+
+    assert (outcome.status, outcome.event_id, outcome.run_id) == ("skipped", event_id, None)
+    [entry] = engine.store.events(trigger_id=trigger_id)
+    assert (entry.id, entry.status, entry.message) == (
+        event_id,
+        "skipped",
+        "Skipped because 16 triggered runs were already going.",
+    )
+    assert runs.started == []
+
+
+def test_a_start_while_the_scheduler_stops_is_skipped_at_its_scheduled_time(
+    data_dir: Path, source: Path
+) -> None:
+    engine, runs, _ = _engine(data_dir)
+    trigger_id = _cron(engine.store, source)
+    record = engine.store.get(trigger_id)
+    engine._stopping = True
+    due = START - timedelta(seconds=30)
+
+    outcome = engine.dispatch(_Occurrence(record, scheduled_for=due), now=START)
+
+    [entry] = engine.store.events(trigger_id=trigger_id)
+    assert (outcome.status, outcome.event_id) == ("skipped", entry.id)
+    assert (entry.status, entry.message) == ("skipped", "The scheduler was stopping.")
+    assert entry.scheduled_for is not None
+    assert datetime.fromisoformat(entry.scheduled_for) == due
+    assert runs.started == []
 
 
 def test_a_failed_run_shows_why_in_trigger_history(data_dir: Path, source: Path) -> None:
@@ -1046,7 +1080,7 @@ def webhook(data_dir: Path, source: Path) -> Iterator[tuple[TriggerEngine, FakeR
     engine = TriggerEngine(
         data_dir, runner=runs, poll_seconds=0.02, standby_seconds=0.02, enable_watchers=False
     )
-    port = _free_port()
+    port = free_port()
     engine.store.set_webhook_port(port)
     record, token = engine.store.create(kind="webhook", source_path=source)
     assert token is not None
@@ -1279,9 +1313,116 @@ def test_webhook_accepts_a_body_of_exactly_one_mebibyte(
     assert runs.started[0].events[0]["payload"] == {"ref": "main"}
 
 
+def test_webhook_handles_at_most_eight_calls_at_once() -> None:
+    server = _WebhookServer(("127.0.0.1", 0), cast(TriggerEngine, SimpleNamespace()))
+    port = int(server.server_address[1])
+    before = {thread.ident for thread in threading.enumerate()}
+    serving = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    serving.start()
+
+    def handlers() -> int:
+        return sum(
+            1
+            for thread in threading.enumerate()
+            if thread.ident not in before and "process_request_thread" in thread.name
+        )
+
+    clients: list[socket.socket] = []
+    most = 0
+    try:
+        # Fifty callers that start a call and never finish its headers.
+        for _ in range(50):
+            client = socket.create_connection(("127.0.0.1", port), timeout=5)
+            client.sendall(b"POST /rattish-hooks/x HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+            clients.append(client)
+            most = max(most, handlers())
+        watch_until = time.monotonic() + 0.5
+        while time.monotonic() < watch_until:
+            most = max(most, handlers())
+            time.sleep(0.01)
+        assert most == trigger_service.WEBHOOK_MAX_HANDLERS
+
+        # Every caller past the limit is closed straight away, without an answer.
+        waiting = list(clients)
+        closed = 0
+        give_up = time.monotonic() + 3
+        while waiting and time.monotonic() < give_up:
+            readable, _, _ = select.select(waiting, [], [], 0.1)
+            for client in readable:
+                waiting.remove(client)
+                try:
+                    data = client.recv(1)
+                except ConnectionResetError:
+                    data = b""
+                assert data == b""
+                closed += 1
+        assert closed == 50 - trigger_service.WEBHOOK_MAX_HANDLERS
+    finally:
+        for client in clients:
+            client.close()
+        server.shutdown()
+        server.server_close()
+        serving.join(timeout=5)
+
+
+@pytest.mark.parametrize("slow_part", ["headers", "body"])
+def test_webhook_closes_a_call_that_trickles_past_its_time_limit(
+    webhook: tuple[TriggerEngine, FakeRuns, str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    slow_part: str,
+) -> None:
+    monkeypatch.setattr(trigger_service, "WEBHOOK_REQUEST_SECONDS", 1, raising=False)
+    engine, runs, url, token = webhook
+    parts = urlsplit(url)
+    head = f"POST {parts.path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n"
+    if slow_part == "body":
+        head += "Content-Length: 100\r\n\r\n"
+        trickle = b'{"ref": "' + b"m" * 200
+    else:
+        trickle = b"X-Slow: " + b"a" * 200
+    stop = threading.Event()
+
+    with socket.create_connection((parts.hostname, parts.port), timeout=5) as connection:
+        connection.sendall(head.encode("latin-1"))
+        started = time.monotonic()
+
+        def send_one_byte_at_a_time() -> None:
+            # Each byte comes well inside any per-read timeout; only a limit on the
+            # whole call can end this.
+            for byte in trickle:
+                if stop.wait(0.2):
+                    return
+                try:
+                    connection.sendall(bytes([byte]))
+                except OSError:
+                    return
+
+        sender = threading.Thread(target=send_one_byte_at_a_time, daemon=True)
+        sender.start()
+        received = b""
+        try:
+            while chunk := connection.recv(65536):
+                received += chunk
+        except (ConnectionResetError, TimeoutError):
+            pass
+        elapsed = time.monotonic() - started
+        stop.set()
+        sender.join(timeout=5)
+
+    assert elapsed < 3
+    if slow_part == "body":
+        assert received.split(b" ", 2)[1] == b"408"
+    else:
+        assert received == b""
+    assert runs.started == []
+    assert engine.store.events() == []
+
+
 def test_webhook_listener_only_opens_when_a_webhook_exists(data_dir: Path, source: Path) -> None:
     engine, _, _ = _engine(data_dir, enable_webhooks=True)
-    engine.store.set_webhook_port(_free_port())
+    engine.store.set_webhook_port(free_port())
     _cron(engine.store, source)
     engine.become_owner()
     assert engine._webhook_server is None
@@ -1926,3 +2067,201 @@ def test_trigger_pause_api(data_dir: Path, source: Path) -> None:
     with pytest.raises(TriggerError, match="true or false"):
         set_trigger_pause_payload(data_dir, {"paused": "yes"})
     assert set_trigger_pause_payload(data_dir, {"paused": False})["pause"]["paused"] is False
+
+
+def test_pause_payload_lists_triggers_that_are_on_but_not_starting(
+    data_dir: Path, source: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gofer.rattish import triggers as trigger_module
+    from gofer.ui.rattish_triggers import set_trigger_pause_payload, trigger_pause_payload
+
+    other = source.parent.parent / "other" / "workflow.rattish"
+    other.parent.mkdir()
+    other.write_text(WORKFLOW.replace("Trigger Test", "Limited"), encoding="utf-8")
+    store = TriggerStore(data_dir)
+    changed = _cron(store, source, label="Nightly report")
+    limited = _cron(
+        store, other, config={"expression": "0 9 * * *", "timezone": "UTC"}, daily_max_tokens=100
+    )
+    _cron(store, source, enabled=False)
+    source.write_text(WORKFLOW.replace("echo hello", "echo changed"), encoding="utf-8")
+    store.start_spend("run-1", limited, datetime.now(UTC))
+    store.finish_spend("run-1", cost_usd=0.1, tokens=150)
+
+    snapshots: list[str] = []
+    take = trigger_module.take_snapshot
+
+    def counted(path: str | Path, *args: Any, **kwargs: Any) -> Any:
+        snapshots.append(str(path))
+        return take(path, *args, **kwargs)
+
+    monkeypatch.setattr(trigger_module, "take_snapshot", counted)
+    needs = trigger_pause_payload(data_dir)["needsYou"]
+
+    by_trigger = {item["triggerId"]: item for item in needs}
+    assert {key: item["reason"] for key, item in by_trigger.items()} == {
+        changed: "changed",
+        limited: "daily_limit",
+    }
+    first, second = by_trigger[changed], by_trigger[limited]
+    assert first["text"] == "Workflow changed since you approved it."
+    assert (first["workflowName"], first["trigger"]) == ("Trigger Test", "Nightly report")
+    assert first["since"] is not None
+    assert second["text"] == (
+        "Daily limit reached. This trigger's runs reached the daily limit: 150 of 100 tokens "
+        "used today. New triggered starts are skipped until midnight (UTC)."
+    )
+    assert (second["workflowName"], second["trigger"]) == (
+        "Limited",
+        "Schedule · Every day at 9:00",
+    )
+    assert second["workflowId"] == store.get(limited).workflow_id
+    # Each workflow is read once a poll, however many of its triggers are on.
+    assert sorted(snapshots) == sorted({str(source.resolve()), str(other.resolve())})
+
+    assert set_trigger_pause_payload(data_dir, {"paused": True})["needsYou"] == []
+
+
+def test_pause_payload_names_unapproved_and_cant_start_triggers(
+    data_dir: Path, source: Path, tmp_path: Path
+) -> None:
+    from gofer.ui.rattish_triggers import trigger_pause_payload
+
+    store = TriggerStore(data_dir)
+    unapproved = _cron(store, source, actor="agent")
+    runs_edits = _cron(store, source, run_unapproved=True)
+    watched = tmp_path / "inbox"
+    watched.mkdir()
+    record, _ = store.create(
+        kind="file", source_path=source, config={"path": str(watched), "glob": "*.txt"}
+    )
+    store.add_event(
+        record, status="failed", at=START, message="Can't start: The watched folder is gone."
+    )
+    source.write_text(WORKFLOW.replace("echo hello", "echo changed"), encoding="utf-8")
+
+    by_trigger = {item["triggerId"]: item for item in trigger_pause_payload(data_dir)["needsYou"]}
+
+    assert runs_edits not in by_trigger
+    assert by_trigger[unapproved]["reason"] == "unapproved"
+    assert by_trigger[unapproved]["text"] == "Waiting for you to approve this workflow version."
+    assert by_trigger[unapproved]["since"] == store.get(unapproved).created_at
+    # The file trigger's workflow changed too: approval comes first, as Open shows it.
+    assert by_trigger[record.id]["reason"] == "changed"
+    store.update(record.id, run_unapproved=True, actor="user")
+    cant = {item["triggerId"]: item for item in trigger_pause_payload(data_dir)["needsYou"]}
+    assert cant[record.id]["reason"] == "cant_start"
+    assert cant[record.id]["text"] == "Can't start: The watched folder is gone."
+    assert cant[record.id]["trigger"] == f"File change · {watched}"
+
+
+def test_pause_payload_names_a_trigger_whose_files_changed_in_a_run(
+    data_dir: Path, source: Path
+) -> None:
+    from gofer.rattish.triggers import iso
+    from gofer.ui.rattish_triggers import trigger_pause_payload
+
+    store = TriggerStore(data_dir)
+    marked = _cron(store, source, label="Marked")
+    unmarked = _cron(store, source, label="Unmarked")
+    approval = store.approval(marked)
+    assert approval is not None and approval.snapshot is not None
+    at = START + timedelta(minutes=5)
+    assert store.mark_changed_in_run(
+        marked,
+        approved_fingerprint=approval.snapshot.fingerprint,
+        path=str(source),
+        role="workflow",
+        run_id="run-1",
+        now=at,
+    )
+
+    by_trigger = {item["triggerId"]: item for item in trigger_pause_payload(data_dir)["needsYou"]}
+
+    # The files on disk still match the approved version: only the run's mark stops it.
+    assert unmarked not in by_trigger
+    item = by_trigger[marked]
+    assert item["reason"] == "changed_in_run"
+    assert item["text"] == "Workflow changed since you approved it."
+    assert item["since"] == iso(at)
+    assert (item["workflowName"], item["trigger"]) == ("Trigger Test", "Marked")
+
+
+def _limit_skip(store: TriggerStore, trigger_id: str, at: datetime) -> None:
+    store.add_event(
+        store.get(trigger_id),
+        status="skipped",
+        at=at,
+        message=(
+            "Daily limit reached. Triggered runs on this computer reached the daily limit: "
+            "200 of 100 tokens used today. New triggered starts are skipped until midnight (UTC)."
+        ),
+    )
+
+
+@pytest.fixture
+def fixed_noon(monkeypatch: pytest.MonkeyPatch) -> datetime:
+    """Pins the clock the list reads to START and this computer's time zone to UTC."""
+    from gofer.rattish import triggers as trigger_module
+    from gofer.ui import rattish_triggers
+
+    monkeypatch.setattr(rattish_triggers, "utc_now", lambda: START)
+    monkeypatch.setattr(trigger_module, "system_timezone", lambda: "UTC")
+    return START
+
+
+def test_pause_payload_names_triggers_stopped_by_the_computer_daily_limit(
+    data_dir: Path, source: Path, fixed_noon: datetime
+) -> None:
+    from gofer.ui.rattish_triggers import trigger_pause_payload
+
+    today = fixed_noon.replace(hour=0, minute=0, second=0)
+    store = TriggerStore(data_dir)
+    streak = _cron(store, source, label="Streak")
+    broken = _cron(store, source, label="Broken")
+    store.set_daily_budget(max_tokens=100)
+    store.start_spend("run-1", streak, fixed_noon - timedelta(hours=3))
+    store.finish_spend("run-1", cost_usd=None, tokens=200)
+    # Yesterday's skip sits right before today's, yet a skip from yesterday never counts.
+    for at in (today - timedelta(hours=1), today + timedelta(hours=9), today + timedelta(hours=10)):
+        _limit_skip(store, streak, at)
+    # A started run breaks the streak, so the skip before it isn't the since time.
+    _limit_skip(store, broken, today + timedelta(hours=8))
+    store.add_event(store.get(broken), status="passed", at=today + timedelta(hours=8, minutes=30))
+    _limit_skip(store, broken, today + timedelta(hours=11))
+
+    by_trigger = {item["triggerId"]: item for item in trigger_pause_payload(data_dir)["needsYou"]}
+
+    assert {key: item["reason"] for key, item in by_trigger.items()} == {
+        streak: "computer_daily_limit",
+        broken: "computer_daily_limit",
+    }
+    assert by_trigger[streak]["text"] == (
+        "Daily limit reached. Triggered runs on this computer reached the daily limit: "
+        "200 of 100 tokens used today. New triggered starts are skipped until midnight (UTC)."
+    )
+    assert parse_iso(by_trigger[streak]["since"]) == today + timedelta(hours=9)
+    assert parse_iso(by_trigger[broken]["since"]) == today + timedelta(hours=11)
+
+
+def test_computer_daily_limit_has_no_since_when_the_newest_entry_is_not_a_limit_skip(
+    data_dir: Path, source: Path, fixed_noon: datetime
+) -> None:
+    from gofer.ui.rattish_triggers import trigger_pause_payload
+
+    today = fixed_noon.replace(hour=0, minute=0, second=0)
+    store = TriggerStore(data_dir)
+    ran_last = _cron(store, source, label="Ran last")
+    no_history = _cron(store, source, label="No history")
+    store.set_daily_budget(max_tokens=100)
+    store.start_spend("run-1", ran_last, today + timedelta(hours=10))
+    store.finish_spend("run-1", cost_usd=None, tokens=200)
+    _limit_skip(store, ran_last, today + timedelta(hours=9))
+    store.add_event(store.get(ran_last), status="passed", at=today + timedelta(hours=10))
+
+    by_trigger = {item["triggerId"]: item for item in trigger_pause_payload(data_dir)["needsYou"]}
+
+    assert by_trigger[ran_last]["reason"] == "computer_daily_limit"
+    assert by_trigger[ran_last]["since"] is None
+    assert by_trigger[no_history]["reason"] == "computer_daily_limit"
+    assert by_trigger[no_history]["since"] is None

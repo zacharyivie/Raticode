@@ -3,6 +3,7 @@ package dev.raticode.mobile
 import android.graphics.Bitmap
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -50,6 +51,41 @@ class RemConversationsUiTest {
             .executeShellCommand("cp ${file.absolutePath} /data/local/tmp/raticode-rem-conversations-$name.png").close()
     }
 
+    @Test fun disconnectingDuringRenameKeepsTheDraftWithoutSendingIt() {
+        val thread = RemConversationThread("login", "Fix the login", startedBy = "user", rems = listOf("rem"))
+        var connected by mutableStateOf(true)
+        val changes = mutableListOf<org.json.JSONObject>()
+        compose.setContent {
+            RaticodeTheme {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    Column(Modifier.safeDrawingPadding()) {
+                        Header("Conversations", onBack = {}, backLabel = "Back to chat")
+                        ConversationList(listOf(thread), listOf(Rems.DEFAULT), emptyMap(), connected, emptySet(),
+                            onToggle = {}, onOpen = {}, onChange = {}, onMarkAllRead = {},
+                            onRename = { original, title -> changes.add(RemConversations.change(original, title = title)); null })
+                    }
+                }
+            }
+        }
+        compose.onNodeWithContentDescription("Options for ${thread.title}").performClick()
+        compose.onNodeWithText("Rename").performClick()
+        val name = compose.onNodeWithTag("remConversationName")
+        val save = compose.onNodeWithText("Save")
+        name.performTextReplacement("Safari login")
+        save.assertIsEnabled()
+        compose.runOnIdle { connected = false }
+        save.assertIsNotEnabled().performTouchInput { click() }
+        name.assertTextContains("Safari login")
+        compose.onNodeWithText("Cancel").assertIsEnabled()
+        Screenshots.take("rem-rename-disconnected.png")
+        compose.runOnIdle { connected = true }
+        save.assertIsEnabled()
+        assertEquals(0, changes.size)
+        save.performClick()
+        assertEquals(thread.id, changes.single().getString("root_id"))
+        assertEquals("Safari login", changes.single().getString("title"))
+    }
+
     @Test fun yourUnreadThreadsListInForYouAndEachHeaderClosesAndOpensItsSection() {
         val now = OffsetDateTime.now().toString()
         val rems = listOf(Rems.DEFAULT, RemPerson("cody", "Cody", "teal"))
@@ -71,7 +107,7 @@ class RemConversationsUiTest {
                 Surface(Modifier.size(400.dp, 720.dp), color = MaterialTheme.colorScheme.background) {
                     ConversationList(threads, rems, emptyMap(), canChange = true, collapsed = collapsed,
                         onToggle = { collapsed = RemConversations.toggle(collapsed, it) }, onOpen = {},
-                        onChange = { id, _, _, markRead -> if (markRead == true) read.add(id) })
+                        onChange = {}, onRename = { _, _ -> null }, onMarkAllRead = { threads -> read.addAll(threads.map { it.id }) })
                 }
             }
         }
@@ -132,7 +168,7 @@ class RemConversationsUiTest {
                     Column {
                         Header("Conversations", onBack = {}, backLabel = "Back to chat") { MineChip(mine) { mine = it } }
                         ConversationList(shown, rems, emptyMap(), canChange = true, collapsed = collapsed,
-                            onToggle = { collapsed = RemConversations.toggle(collapsed, it) }, onOpen = {}, onChange = { _, _, _, _ -> },
+                            onToggle = { collapsed = RemConversations.toggle(collapsed, it) }, onOpen = {}, onChange = {}, onRename = { _, _ -> null }, onMarkAllRead = {},
                             mine = mine, remId = remId, onShowAll = { mine = false })
                     }
                 }

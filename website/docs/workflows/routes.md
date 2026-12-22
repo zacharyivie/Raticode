@@ -65,8 +65,9 @@ Routes can have `when` predicates and an `otherwise` fallback.
 - Every matching conditional route fires. A list is not a first-match switch.
 - `otherwise` matches only when no conditional route from that completion matched.
 - Unconditional routes fire independently.
+- An [approval gate](../nodes/approval-gate.md) that's rejected or times out still succeeds, so its unconditional routes fire after a rejection too. The compiler warns with `RATTISH_APPROVAL_ROUTE_IGNORES_ANSWER` about a gate route with no condition, or a `when` that doesn't read the gate's own output, and suggests `TARGET when node.GATE.output.approved`. An `otherwise` after such a guarded route is fine (from 0.8.0).
 
-To route `when failed`, set `allow-fail: true` on the node. Without it, the compiler rejects the route as unreachable (`RATTISH_UNREACHABLE_FAILURE_ROUTE`).
+To route `when failed`, set `allow-fail: true` on the node. Without it, the compiler rejects the route as unreachable (`RATTISH_UNREACHABLE_FAILURE_ROUTE`). The same goes for a route that compares the node's own status in a way a failure can match, such as `node.check.status == "failure"` or `node.check.status != "success"` on node `check`. Comparing another node's status needs nothing extra.
 
 ```rattish
 Rattish: 1

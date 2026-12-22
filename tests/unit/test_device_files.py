@@ -17,25 +17,15 @@ import pytest
 from gofer.devices import files as files_module
 from gofer.devices.files import DeviceFiles
 from gofer.devices.registry import DeviceRegistry, PairingError
+from tests.helpers.stand_ins import MemorySecrets
 
 # A limit far above the 10 MiB default, for the store's explicit ``limit`` argument.
 LARGE_LIMIT = 2_000_000_000
 
 
-class Secrets:
-    def __init__(self) -> None:
-        self.values: dict[str, str] = {}
-
-    def get(self, key: str) -> str | None:
-        return self.values.get(key)
-
-    def put(self, key: str, value: str) -> None:
-        self.values[key] = value
-
-
 @pytest.fixture
 def files(tmp_path):
-    registry = DeviceRegistry(tmp_path / "state", Secrets(), initialize=True)
+    registry = DeviceRegistry(tmp_path / "state", MemorySecrets(), initialize=True)
     yield DeviceFiles(registry)
     registry.close()
 
@@ -282,7 +272,7 @@ def test_large_snapshot_and_chunks_keep_memory_bounded(files, tmp_path, monkeypa
 
 
 def test_migrates_files_stored_as_blobs_or_chunk_rows(tmp_path):
-    registry = DeviceRegistry(tmp_path / "state", Secrets(), initialize=True)
+    registry = DeviceRegistry(tmp_path / "state", MemorySecrets(), initialize=True)
     try:
         files = DeviceFiles(registry)
         done, partial = offer(files, b"finished file"), offer(files, b"abcdefgh")

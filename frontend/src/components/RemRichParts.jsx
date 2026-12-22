@@ -1,6 +1,7 @@
 // Rich parts of a Rem message: result card, details, follow-ups, message actions and
 // live progress. The phone draws the same parts from the same fields (RemRich.kt).
 import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useCopied } from "../lib/useCopied.js";
 import { ArrowDown, Check, ChevronDown, ChevronUp, Copy, ExternalLink, FileText, MessageSquare, Reply, X } from "lucide-react";
 import ChatSources from "./ChatSources.jsx";
 import MarkdownContent from "./MarkdownContent.jsx";
@@ -163,16 +164,10 @@ export function FollowUps({ suggestions }) {
 
 // Copy, reply, and how long the reply took. Shown on hover or focus.
 export function MessageActions({ message }) {
-  const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    if (!copied) return undefined;
-    const timer = window.setTimeout(() => setCopied(false), 2000);
-    return () => window.clearTimeout(timer);
-  }, [copied]);
+  const { copied, copy: copyToClipboard } = useCopied({ resetMs: 2000 });
   const meta = replyMeta(message.meta);
-  const copy = async () => {
-    try { await navigator.clipboard.writeText(messageCopyText(message)); setCopied(true); } catch { /* the button stays as it was */ }
-  };
+  // A refused copy leaves the button as it was.
+  const copy = () => void copyToClipboard(messageCopyText(message));
   const text = messageCopyText(message);
   return <div className="rem-msg-actions">
     {/* A message that is still sending has no ID in the chat yet. */}

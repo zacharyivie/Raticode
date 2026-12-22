@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from gofer.core import computers as registry
+from gofer.utils.list_text import and_list
 
 STRATEGIES = ("overflow", "balanced", "manual")
 DEFAULT_STRATEGY = "overflow"
@@ -136,11 +137,6 @@ def _ordered(order: Iterable[Any], known: Mapping[str, Mapping[str, Any]]) -> li
     return first + [computer_id for computer_id in known if computer_id not in first]
 
 
-def _joined(words: list[str]) -> str:
-    """Words in a sentence: "A", "A and B", "A, B and C"."""
-    return words[0] if len(words) == 1 else f"{', '.join(words[:-1])} and {words[-1]}"
-
-
 def notice(
     consumer: str, entry: Mapping[str, Any] | None, known: Mapping[str, Mapping[str, Any]]
 ) -> str:
@@ -156,11 +152,11 @@ def notice(
     if any(known.get(c, {}).get("this_computer") for c in computers):
         return ""
     paired = [str(known[c].get("name") or "Desktop") for c in computers if c in known]
-    picked = f"only {_joined(paired)}" if paired else "only unpaired computers"
+    picked = f"only {and_list(paired)}" if paired else "only unpaired computers"
     return (
         f"Rem's work starts only on this computer for now, so with {picked} picked, every "
         "task waits. A waiting research or conversation task can still go to "
-        f"{_joined(paired) if paired else 'a paired desktop'} when you pick Run there."
+        f"{and_list(paired) if paired else 'a paired desktop'} when you pick Run there."
     )
 
 

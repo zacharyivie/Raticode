@@ -20,8 +20,9 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from datetime import datetime, timedelta
 from typing import Any
+
+from gofer.ui.rem_home_store import hidden_in_run
 
 MAX_QUERY = 200
 MAX_TERMS = 8
@@ -114,33 +115,6 @@ def _matches(fields: list[tuple[str, str]], terms: list[str]) -> bool:
     return all(term.casefold() in folded for term in terms)
 
 
-def _duplicate_notice(db: sqlite3.Connection, message: dict[str, Any]) -> bool:
-    """Whether the chat leaves this legacy "Started <task>." notice out (``duplicate_notices``)."""
-    work = message.get("work") or {}
-    run = str(work.get("run_id") or "")
-    if not run or message.get("id") != f"queued-{run}":
-        return False
-    if message.get("body") != f"Started {work.get('title')}.":
-        return False
-    try:
-        written = datetime.fromisoformat(str(message.get("created_at")))
-    except ValueError:
-        return False
-    for (body,) in db.execute(
-        "SELECT body FROM messages WHERE json_extract(body, '$.work.run_id') = ?", (run,)
-    ):
-        other = json.loads(body)
-        if other.get("id") == message.get("id") or other.get("kind") == "task_update":
-            continue
-        try:
-            reply = datetime.fromisoformat(str(other.get("created_at")))
-        except ValueError:
-            continue
-        if abs(reply - written) < timedelta(seconds=5):
-            return True
-    return False
-
-
 def search_messages(
     db: sqlite3.Connection, query: Any, *, before: int | None = None, limit: int = 50
 ) -> dict[str, Any]:
@@ -170,12 +144,9 @@ def search_messages(
     for seq, body in db.execute(sql, args):
         message = json.loads(body)
         fields = _fields(message)
-        # The chat leaves out a request edited and sent again, and its cancelled note.
-        if (
-            not _matches(fields, terms)
-            or message.get("replaced_by")
-            or _duplicate_notice(db, message)
-        ):
+        # The chat leaves out a request edited and sent again, its cancelled note and
+        # legacy duplicate start notices.
+        if not _matches(fields, terms) or hidden_in_run(db, message):
             continue
         total += 1
         if before is not None and seq >= before:

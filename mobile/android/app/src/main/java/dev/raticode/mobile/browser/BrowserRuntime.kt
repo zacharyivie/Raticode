@@ -380,20 +380,13 @@ internal class BrowserRuntime private constructor(private val app: Application) 
         ask = null
     }
 
-    /** Opens an app link the user agreed to. Intent links lose any named component and permission grants first. */
+    /** Opens an app link the user agreed to, built by [BrowserAppLinks.appIntent], or its https fallback page when no app takes it. */
     fun openApp(context: Context, url: String): Boolean {
         ask = null
-        val intent = try {
-            if (url.startsWith("intent:", ignoreCase = true)) Intent.parseUri(url, Intent.URI_INTENT_SCHEME).apply {
-                component = null; selector = null
-                flags = flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
-                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION).inv()
-            } else Intent(Intent.ACTION_VIEW, url.toUri())
-        } catch (_: Exception) { notice = "This link to another app isn't valid."; return false }
-        intent.addCategory(Intent.CATEGORY_BROWSABLE)
-        if (context !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val intent = BrowserAppLinks.appIntent(url, fromActivity = context is Activity)
+            ?: run { notice = "This link to another app isn't valid."; return false }
         return try { context.startActivity(intent); true } catch (_: ActivityNotFoundException) {
-            val fallback = intent.getStringExtra("browser_fallback_url")?.takeIf { it.startsWith("https://") && BrowserAddress.isWeb(it) }
+            val fallback = BrowserAppLinks.fallbackAddress(intent.getStringExtra(BrowserAppLinks.FALLBACK_EXTRA))
             if (fallback != null) { active?.let { load(it, fallback) }; true }
             else { notice = "No app on this phone opens this link."; false }
         } catch (_: SecurityException) { notice = "No app on this phone opens this link."; false }

@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useCopied } from "./useCopied.js";
 import { hasUnsavedCodeChanges } from "./codeEditorSessions.js";
 import { commitDiffPath } from "./commitDiff.js";
+import { loadCommitRems } from "./commitRems.js";
+import { prefetchCommitDiff } from "./detailPrefetch.js";
 import { cleanCommitMessage } from "./commitMessage.js";
 import { dismissGenerationJob, jobIsRunning, latestGenerationJob } from "./generationJobs.js";
 import { shareInFlight, startPolling } from "./refresh.js";
+import { entriesAfterCommit, messageAfterFailedCommit, stagingAllowedDuring } from "./sourceControlActions.js";
 import { parentWorkspacePath } from "./workspacePaths.js";
 
 const HISTORY_WAIT_POLL_MS = 15000;
@@ -21,10 +25,18 @@ export function useSourceControl({ rootPath, sidebarView, confirm, refreshTree, 
   const [gitStaging, setGitStaging] = useState(false);
   const pendingStagingRef = useRef(null);
   const gitOperationRef = useRef(false);
+  // The action changeSourceControl is running, so staging can go on beside a fetch or push.
+  const [runningAction, setRunningAction] = useState("");
+  const runningActionRef = useRef("");
+  // Counts staging changes, so a push's answer doesn't overwrite staging made while it ran.
+  const stagingCountRef = useRef(0);
+  const commitPendingRef = useRef(null);
   const currentRootRef = useRef(rootPath);
   currentRootRef.current = rootPath;
   const gitStatusPending = sourceControlRoot !== rootPath;
   const gitBusy = gitOperationBusy || gitStaging || gitStatusPending;
+  // Stage and unstage buttons stay usable while a fetch, push or publish waits on the network.
+  const stagingBusy = gitStaging || gitStatusPending || (gitOperationBusy && !stagingAllowedDuring(runningAction));
   const [branchRequest, setBranchRequest] = useState(null);
   const [branchDraft, setBranchDraft] = useState("");
   useEffect(() => { setHistoryMenu(null); setBranchRequest(null); setWorktreeStartPoint(""); setWorktreeFormOpen(false); setIntegrationRequest(null); setIntegrationSource(""); setWorktreeMenu(null); }, [rootPath]);
@@ -110,13 +122,15 @@ export function useSourceControl({ rootPath, sidebarView, confirm, refreshTree, 
     sourceControlShownRef.current = shown;
   }, [sidebarView]);
   const [gitHistory, setGitHistory] = useState({ active: false, commits: [], loading: false });
+  // The Rem that made each commit Raticode recorded, by hash; History names it on the row.
+  const [commitRems, setCommitRems] = useState({});
   const [historyQuery, setHistoryQuery] = useState("");
   const [historyRefs, setHistoryRefs] = useState(null);
   const [historyLimit, setHistoryLimit] = useState(100);
   const historySelectionRef = useRef({ refs: historyRefs, limit: historyLimit });
   historySelectionRef.current = { refs: historyRefs, limit: historyLimit };
   const [expandedCommits, setExpandedCommits] = useState(() => new Set());
-  const [copiedCommitHash, setCopiedCommitHash] = useState("");
+  const { copied: copiedCommitHash, copy: copyToClipboard } = useCopied({ resetMs: 1400 });
   const [worktrees, setWorktrees] = useState({ active: false, items: [], loading: false });
   const [integrationSource, setIntegrationSource] = useState("");
   const [integrationRequest, setIntegrationRequest] = useState(null);
@@ -131,7 +145,7 @@ export function useSourceControl({ rootPath, sidebarView, confirm, refreshTree, 
   const [worktreeCreateBranch, setWorktreeCreateBranch] = useState(false);
 
   const loadSourceControlStatus = useCallback(async () => {
-    if (!rootPath || pendingStagingRef.current?.rootPath === rootPath || gitStatusLoadingRef.current?.rootPath === rootPath) return;
+    if (!rootPath || pendingStagingRef.current?.rootPath === rootPath || commitPendingRef.current === rootPath || gitStatusLoadingRef.current?.rootPath === rootPath) return;
     const request = { rootPath };
     gitStatusLoadingRef.current = request;
     try {
@@ -165,6 +179,8 @@ export function useSourceControl({ rootPath, sidebarView, confirm, refreshTree, 
     if (gitBusy) return;
     const rect = event.currentTarget.getBoundingClientRect();
     setHistoryMenu({ source: commit.shortHash, hash: commit.hash, x: event.clientX ?? rect.left, y: event.clientY ?? rect.bottom, trigger: event.currentTarget.querySelector("button") });
+    // The diff starts loading while the menu is open, so "Open commit diff" shows it sooner.
+    prefetchCommitDiff(rootPath, commit.hash);
   }
 
   async function historyAction(kind) {
@@ -214,7 +230,9 @@ export function useSourceControl({ rootPath, sidebarView, confirm, refreshTree, 
 
   async function changeSourceControl(action, value) {
     if (action === "commit" && (generationRef.current || generatingMessage || loadingCommitJob)) return;
-    if (gitStatusPending || gitOperationRef.current || gitOperationBusy || (pendingStagingRef.current && action !== "commit") || (action === "commit" && (!value?.trim() || !stagedCount || sourceControl.entries.some(entry => entry.status === "!")))) return;
+    const staging = action === "stage" || action === "unstage";
+    const operationRunning = gitOperationRef.current || gitOperationBusy;
+    if (gitStatusPending || (operationRunning && !(staging && stagingAllowedDuring(runningActionRef.current))) || (pendingStagingRef.current && action !== "commit") || (action === "commit" && (!value?.trim() || !stagedCount || sourceControl.entries.some(entry => entry.status === "!")))) return;
     const changesWorkingTree = (["switch", "stash-switch", "stash-apply", "pull", "reset-soft", "reset-hard", "detach-commit", "branch-commit"].includes(action) || /^(merge|rebase)-/.test(action)) || action.startsWith("revert");
     if ((changesWorkingTree || action === "stage") && hasUnsavedCodeChanges(rootPath)) {
       setGitError("Save your unsaved editor changes before changing the Git working tree.");
@@ -226,6 +244,7 @@ export function useSourceControl({ rootPath, sidebarView, confirm, refreshTree, 
       const paths = bulk ? value : [value];
       const selected = new Set(paths);
       gitStatusLoadingRef.current = null;
+      stagingCountRef.current += 1;
       setGitStaging(true);
       setGitError("");
       setGitNotice("");
@@ -268,12 +287,23 @@ export function useSourceControl({ rootPath, sidebarView, confirm, refreshTree, 
     const discardTarget = bulk ? `all ${value.length} ${action === "revert-staged" ? "staged" : "unstaged"} files` : value;
     if (action.startsWith("revert") && !await confirm({ confirmLabel: "Discard changes", danger: true, message: `Discard ${action === "revert-staged" ? "staged" : "unstaged"} changes to ${discardTarget}? New files will be moved to the trash.` })) return;
     gitOperationRef.current = true;
+    runningActionRef.current = action; setRunningAction(action);
     setGitBusy(true);
     if (changesWorkingTree) window.dispatchEvent(new CustomEvent("gofer:git-working-tree-busy", { detail: { rootPath, busy: true } }));
     setGitError("");
     setGitNotice("");
+    const stagingCountAtStart = stagingCountRef.current;
+    // A commit shows at once: the message clears and the staged files leave Changes.
+    // A failed commit puts both back.
+    const commitShown = action === "commit" ? { message: value, sourceControl } : null;
     try {
       if (pendingStagingRef.current && !await pendingStagingRef.current) return;
+      if (commitShown) {
+        commitPendingRef.current = rootPath;
+        gitStatusLoadingRef.current = null;
+        setCommitMessage("");
+        setSourceControl((current) => { commitShown.sourceControl = current; return { ...current, entries: entriesAfterCommit(current.entries) }; });
+      }
       if (action === "commit") {
         value = await cleanCommitMessage(value);
         if (!value.trim()) throw new Error("The message had only Co-authored-by lines. Write a message before committing.");
@@ -292,30 +322,39 @@ export function useSourceControl({ rootPath, sidebarView, confirm, refreshTree, 
         result = await bridge.gitRepoAction(rootPath, "branch-delete-force", value);
         if (!result) throw new Error("Unable to delete branch.");
       }
-      if (result.error) { if (result.active) setSourceControl(result); throw new Error(result.error); }
+      if (result.error) { if (result.active && !commitShown) setSourceControl(result); throw new Error(result.error); }
       setBlockedBranch(result.switchBlocked ? result.requestedBranch : "");
       setGitNotice(result.notice || (action === "commit" ? "Committed staged changes." : ""));
       if (result.switchBlocked) return;
-      if (action === "commit") {
-        setCommitMessage(""); window.localStorage.removeItem(`rem-commit-draft:${draftKey}`);
-        if (commitJobRef.current) {
-          try { await dismissGenerationJob(commitJobRef.current.id); }
-          catch { setGitNotice("Committed staged changes. Could not clear the saved draft."); }
-        }
+      if (commitShown) {
+        commitPendingRef.current = null;
+        window.localStorage.removeItem(`rem-commit-draft:${draftKey}`);
+        const job = commitJobRef.current;
+        if (job) void dismissGenerationJob(job.id).catch(() => setGitNotice("Committed staged changes. Could not clear the saved draft."));
       }
-      setSourceControl(result);
-      await Promise.all([refreshTree(), loadGitPanels()]);
-      onFilesystemChange?.({ type: "git", rootPath });
+      // Staging done while a fetch or push ran is newer than the status that came back with it.
+      if (stagingCountRef.current === stagingCountAtStart) setSourceControl(result);
+      else void loadSourceControlStatus();
+      // The action has answered: its buttons free up now and the tree and panels refresh behind.
+      void Promise.allSettled([refreshTree(), loadGitPanels()]).then(() => onFilesystemChange?.({ type: "git", rootPath }));
       return true;
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause);
       setGitError(message);
+      if (commitShown && currentRootRef.current === rootPath) {
+        commitPendingRef.current = null;
+        setCommitMessage((current) => messageAfterFailedCommit(current, commitShown.message));
+        setSourceControl(commitShown.sourceControl);
+        void loadSourceControlStatus();
+      }
       if (action === "switch" && /would be overwritten/i.test(message)) setBlockedBranch(value);
-      if (changesWorkingTree || bulk) { await refreshTree(); onFilesystemChange?.({ type: "git", rootPath }); }
+      if (changesWorkingTree || bulk) void Promise.resolve(refreshTree()).catch(() => {}).then(() => onFilesystemChange?.({ type: "git", rootPath }));
     } finally {
+      if (commitPendingRef.current === rootPath) commitPendingRef.current = null;
       if (changesWorkingTree) window.dispatchEvent(new CustomEvent("gofer:git-working-tree-busy", { detail: { rootPath, busy: false } }));
       setGitBusy(false);
       gitOperationRef.current = false;
+      runningActionRef.current = ""; setRunningAction("");
     }
   }
 
@@ -335,6 +374,7 @@ export function useSourceControl({ rootPath, sidebarView, confirm, refreshTree, 
       if (gitPanelsLoadingRef.current !== request || currentRootRef.current !== rootPath) return;
       if (historyPayload?.error) throw new Error(historyPayload.error);
       if (includeHistory && historySelectionRef.current.refs === historyRefs && historySelectionRef.current.limit === historyLimit) setGitHistory({ ...historyPayload, active: Boolean(historyPayload?.active), commits: historyPayload?.commits ?? [], loading: false });
+      if (includeHistory && historyPayload?.commits?.length) void loadCommitRems(rootPath).then(found => { if (currentRootRef.current === rootPath) setCommitRems(found); });
       const worktreeRead = await worktreeResult;
       if (worktreeRead.error) throw worktreeRead.error;
       const worktreePayload = worktreeRead.value;
@@ -397,8 +437,8 @@ export function useSourceControl({ rootPath, sidebarView, confirm, refreshTree, 
     setHistoryLimit(100);
     setHistoryQuery("");
     setGitHistory({ active: false, commits: [], loading: false });
+    setCommitRems({});
     setExpandedCommits(new Set());
-    setCopiedCommitHash("");
     setWorktreeMenu(null);
     setIntegrationSource("");
     setIntegrationRequest(null);
@@ -410,13 +450,7 @@ export function useSourceControl({ rootPath, sidebarView, confirm, refreshTree, 
   }, [loadSourceControlStatus, rootPath]);
 
   async function copyCommitHash(commit) {
-    try {
-      await navigator.clipboard.writeText(commit.hash.slice(0, 8));
-      setCopiedCommitHash(commit.hash);
-      window.setTimeout(() => setCopiedCommitHash(""), 1400);
-    } catch (copyError) {
-      setExplorerError(copyError instanceof Error ? copyError.message : "Unable to copy commit ID");
-    }
+    if (!(await copyToClipboard(commit.hash.slice(0, 8), commit.hash))) setExplorerError("Unable to copy commit ID");
   }
 
   function openBranchMenu(event, branch) {
@@ -594,11 +628,11 @@ export function useSourceControl({ rootPath, sidebarView, confirm, refreshTree, 
 
   return {
     sourceControl, loadSourceControlStatus, clearSourceControl, loadGitPanels, changeSourceControl,
-    gitBusy, gitOperationBusy, gitStatusPending, setGitBusy, gitOperationRef, setIntegrationBusy, integrationChanged,
+    gitBusy, stagingBusy, gitOperationBusy, gitStatusPending, setGitBusy, gitOperationRef, setIntegrationBusy, integrationChanged,
     gitError, setGitError, gitNotice, setGitNotice, blockedBranch, setBlockedBranch, remote, setRemote,
     sourceTab, setSourceTab, stagedCount,
     commitMessage, editCommitMessage, generatingMessage, loadingCommitJob, generateCommitMessage,
-    gitHistory, setGitHistory, historyQuery, setHistoryQuery, historyRefs, setHistoryRefs, historyLimit, setHistoryLimit,
+    gitHistory, setGitHistory, commitRems, historyQuery, setHistoryQuery, historyRefs, setHistoryRefs, historyLimit, setHistoryLimit,
     expandedCommits, setExpandedCommits, copiedCommitHash, copyCommitHash,
     historyMenu, setHistoryMenu, openHistoryMenu, historyAction, branchRequest, setBranchRequest, branchDraft, setBranchDraft,
     worktrees, worktreeMenu, setWorktreeMenu, openBranchMenu, deleteBranch, createBranchWorktree,

@@ -128,6 +128,56 @@ def test_unapproved_setup_does_not_run_and_waits_for_approval(tmp_path: Path) ->
     assert state["file"]["effective"]["link"] == ["deps"]
 
 
+def test_review_shows_a_diff_since_the_approved_version_only_when_it_changed(
+    tmp_path: Path,
+) -> None:
+    root = project(tmp_path, {"link": ["deps"]})
+    data = tmp_path / "data"
+    setup_file = root / ".raticode" / "worktree-setup.json"
+    # A first-time setup has nothing to compare with.
+    assert worktree_setup.status(data, root)["changes"] is None
+    approve_current(data, root)
+    assert worktree_setup.status(data, root)["changes"] is None
+
+    setup_file.write_text(json.dumps({"setup": ["npm ci"], "link": ["deps"]}, indent=2))
+    state = worktree_setup.status(data, root)
+    assert state["state"] == "changed"
+    changes = state["changes"]
+    assert changes["truncated"] is False
+    lines = changes["diff"].splitlines()
+    assert lines[:2] == [
+        "--- approved/.raticode/worktree-setup.json",
+        "+++ now/.raticode/worktree-setup.json",
+    ]
+    assert '+  "setup": [' in lines and '+    "npm ci"' in lines
+    assert not [line for line in lines[2:] if line.startswith("-") and "deps" in line]
+
+    # The CLI prints the same diff under the state.
+    from gofer.cli.commands import system
+
+    printed = system.setup_status_text(state)
+    assert "Changes since you approved it:" in printed
+    assert changes["diff"] in printed
+
+    # Back to the approved text: nothing to show.
+    setup_file.write_text(json.dumps({"link": ["deps"]}, indent=2))
+    assert worktree_setup.status(data, root)["changes"] is None
+
+
+def test_a_long_setup_diff_is_cut_at_the_line_cap(tmp_path: Path) -> None:
+    from gofer.rattish.trigger_approval import MAX_DIFF_LINES
+
+    root = project(tmp_path, {"link": ["deps"]})
+    data = tmp_path / "data"
+    approve_current(data, root)
+    # Blank lines are valid JSON, and each one is a line of the diff.
+    long = '{"link": ["deps"],' + "\n" * MAX_DIFF_LINES + '"setup": "npm ci"}'
+    (root / ".raticode" / "worktree-setup.json").write_text(long)
+    changes = worktree_setup.status(data, root)["changes"]
+    assert changes["truncated"] is True
+    assert len(changes["diff"].splitlines()) == MAX_DIFF_LINES
+
+
 def test_approved_setup_links_copies_and_runs_in_the_new_worktree(tmp_path: Path) -> None:
     root = project(tmp_path, SETUP)
     data = tmp_path / "data"
@@ -843,6 +893,51 @@ def test_installed_packages_matching_uv_lock_and_package_lock_still_link(tmp_pat
     assert not (second / ".venv").exists() and not (second / "node_modules").exists()
 
 
+@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="needs O_NOFOLLOW")
+def test_pin_checks_never_read_through_a_committed_link_or_out_of_node_modules(
+    tmp_path: Path,
+) -> None:
+    # A lockfile committed as a link to a file outside the worktree: the pin check reads
+    # nothing from it, so its pins can't decide whether node_modules links.
+    outside = tmp_path / "outside-lock.json"
+    pinned = {"node_modules/react": {"version": "99.0.0"}}
+    outside.write_text(json.dumps({"lockfileVersion": 3, "packages": pinned}))
+    root = pinned_project(tmp_path, {"package.json": '{"name": "app"}\n'})
+    (root / "package-lock.json").symlink_to(outside)
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "linked lockfile")
+    install_npm(root / "node_modules", react="18.3.1")
+    checkout = worktree(root, tmp_path)
+    assert (checkout / "package-lock.json").is_symlink()
+    assert worktree_setup._read_pin_file(checkout / "package-lock.json") is None
+    step = derived_steps(root, checkout)["node_modules"]
+    assert not step.get("skipped"), step
+    assert step["detail"] == "Found from package-lock.json"
+    # A lockfile key that climbs out of node_modules names no package to check: the
+    # package.json two folders above the project's node_modules is never read.
+    escape = tmp_path / "x"
+    escape.mkdir()
+    (escape / "package.json").write_text(json.dumps({"name": "x", "version": "0.0.0"}))
+    lock = {
+        "lockfileVersion": 3,
+        "packages": {
+            "node_modules/react": {"version": "18.3.1"},
+            "node_modules/../../x": {"version": "1.0.0"},
+            "node_modules/./react": {"version": "1.0.0"},
+            "node_modules/a//b": {"version": "1.0.0"},
+        },
+    }
+    assert set(worktree_setup._npm_lock_pins(json.dumps(lock), "node_modules/")) == {"react"}
+    (root / "package-lock.json").unlink()
+    (root / "package-lock.json").write_text(json.dumps(lock))
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "escaping key")
+    second = worktree(root, tmp_path, "second")
+    step = derived_steps(root, second)["node_modules"]
+    assert not step.get("skipped"), step
+    assert (second / "node_modules").is_symlink()
+
+
 def test_pin_files_without_exact_versions_link_as_before(tmp_path: Path) -> None:
     root = pinned_project(
         tmp_path,
@@ -1191,6 +1286,8 @@ def test_a_setup_approved_write_limited_never_runs_with_full_access_unseen(
     state = worktree_setup.status(data, root)
     assert state["state"] == "access_changed"
     assert "bubblewrap (bwrap) isn't installed" in state["writeLimitLost"]
+    # The same text waits again, so the review has no changes to show.
+    assert state["changes"] is None
     # Rem's chat lists the same version again, saying it now runs with full access.
     (listed,) = worktree_setup.waiting(data, [str(root)])
     assert listed["state"] == "access_changed" and listed["sha256"] == state["file"]["sha256"]
@@ -1322,3 +1419,24 @@ def test_command_output_reads_as_text_whatever_its_line_endings_and_bytes(tmp_pa
     )
     assert step["ok"]
     assert step["output"] == "one\ntwo\nthree \ufffd\ncafé"
+
+
+def test_a_wrapped_setup_command_longer_than_one_argument_still_starts(tmp_path: Path) -> None:
+    """A write-limited setup command and the emulator lane are bubblewrap commands with
+    a mount per hidden file. Given as a list they start as their own program, with no
+    ``sh -c`` taking the whole command as one argument, which Linux caps at 128 KiB."""
+    filler = [f"--ro-bind-try=/home/user/.config/app-{index}/entry" for index in range(4_000)]
+    argv = ["/bin/sh", "-c", 'echo "args=$#"', "sh", *filler]
+    assert len(shlex.join(argv)) > 128 * 1024
+
+    deadline = time.monotonic() + 30
+    step = worktree_setup._run_command(argv, tmp_path, dict(os.environ), deadline, None)
+
+    assert step["ok"], step
+    assert f"args={len(filler)}" in step["output"]
+    assert step["command"] == shlex.join(argv)
+    # A string still runs through the shell, as an approved setup line is written.
+    line = worktree_setup._run_command(
+        "echo one && echo two", tmp_path, dict(os.environ), time.monotonic() + 30, None
+    )
+    assert line["ok"] and "one\ntwo" in line["output"], line

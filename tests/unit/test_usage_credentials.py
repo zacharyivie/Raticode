@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
+from gofer.core import secrets_folder
 from gofer.core import usage_credentials as credentials
 from gofer.core.provider_profiles import ProviderProfile, save_provider_profiles
 from gofer.core.usage_ledger import now_iso, record_invocation, usage_db
@@ -31,6 +34,111 @@ def store(monkeypatch):
     store = MemoryStore()
     monkeypatch.setattr(credentials, "_secret_store", lambda: store)
     return store
+
+
+@pytest.fixture
+def folder(tmp_path):
+    """A scratch headless secrets folder, turned off again after the test."""
+    path = tmp_path / "secrets"
+    path.mkdir(mode=0o700)
+    secrets_folder.configure_secrets_dir(path)
+    yield path
+    secrets_folder.configure_secrets_dir(None)
+
+
+def _put_secret(folder: Path, name: str, value: str, mode: int = 0o600) -> None:
+    path = folder / name
+    path.write_text(value, encoding="utf-8")
+    path.chmod(mode)
+
+
+def _saved_cursor_record(tmp_path, store) -> tuple[str, str]:
+    """Save a cursor key twice; return the keychain account and the older record."""
+    credentials.save_usage_credentials(
+        "cursor", None, {"admin_api_key": "old-keychain-key"}, data_dir=tmp_path
+    )
+    (account,) = store.values
+    older = store.values[account]
+    credentials.save_usage_credentials(
+        "cursor", None, {"admin_api_key": "keychain-key"}, data_dir=tmp_path
+    )
+    return account, older
+
+
+def _bad_record(kind: str, store: MemoryStore, account: str, older: str) -> str:
+    """A keychain record for [account] that resolve_usage_credentials must refuse."""
+    if kind == "stale revision":
+        return older
+    if kind == "garbled":
+        return '{"revision": "tampered-key", "values"'
+    values: dict[str, object] = (
+        {"admin_api_key": "tampered-key", "bogus": "x"}
+        if kind == "unknown field"
+        else {"admin_api_key": 12345}
+    )
+    revision = json.loads(store.values[account])["revision"]
+    return json.dumps({"revision": revision, "values": values})
+
+
+@pytest.mark.parametrize("kind", ["stale revision", "unknown field", "non-string value", "garbled"])
+def test_bad_keychain_record_is_refused_without_a_value(tmp_path, store, kind):
+    assert secrets_folder.configured_secrets_dir() is None
+    account, older = _saved_cursor_record(tmp_path, store)
+    store.values[account] = _bad_record(kind, store, account, older)
+    with pytest.raises(credentials.UsageCredentialError, match="OS credential store") as exc:
+        credentials.resolve_usage_credentials("cursor", data_dir=tmp_path)
+    assert "keychain-key" not in str(exc.value)
+    assert "tampered-key" not in str(exc.value)
+    assert exc.value.__cause__ is None
+    payload = credentials.usage_credentials_payload("cursor", data_dir=tmp_path)
+    assert payload["storage_available"] is False
+    assert not any(field["configured"] for field in payload["fields"])
+    assert "keychain-key" not in json.dumps(payload)
+    assert "tampered-key" not in json.dumps(payload)
+
+
+def test_stale_keychain_record_falls_back_to_the_secrets_folder(tmp_path, store, folder):
+    account, older = _saved_cursor_record(tmp_path, store)
+    store.values[account] = older
+    _put_secret(folder, "usage-cursor-admin_api_key", "folder-key")
+    assert credentials.resolve_usage_credentials("cursor", data_dir=tmp_path) == {
+        "admin_api_key": "folder-key"
+    }
+
+
+def test_locked_keychain_falls_back_to_the_secrets_folder(tmp_path, store, folder, monkeypatch):
+    _saved_cursor_record(tmp_path, store)
+    _put_secret(folder, "usage-cursor-admin_api_key", "folder-key")
+
+    def locked():
+        raise RuntimeError("sensitive keyring diagnostic")
+
+    monkeypatch.setattr(credentials, "_secret_store", locked)
+    assert credentials.resolve_usage_credentials("cursor", data_dir=tmp_path) == {
+        "admin_api_key": "folder-key"
+    }
+    payload = credentials.usage_credentials_payload("cursor", data_dir=tmp_path)
+    fields = {field["name"]: field for field in payload["fields"]}
+    assert fields["admin_api_key"]["configured"] is True
+    assert fields["email"]["configured"] is False
+    assert payload["storage_available"] is False
+    text = json.dumps(payload)
+    assert "folder-key" not in text
+    assert "sensitive" not in text
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no owner-only file modes")
+def test_open_secrets_folder_file_is_refused_not_read(tmp_path, store, folder):
+    account, older = _saved_cursor_record(tmp_path, store)
+    store.values[account] = older
+    _put_secret(folder, "usage-cursor-admin_api_key", "open-folder-key", mode=0o644)
+    with pytest.raises(credentials.UsageCredentialError, match="secrets folder file") as exc:
+        credentials.resolve_usage_credentials("cursor", data_dir=tmp_path)
+    assert "chmod 600" in str(exc.value)
+    assert "open-folder-key" not in str(exc.value)
+    # With nothing saved in the keychain, the folder is read directly and refused the same.
+    with pytest.raises(credentials.UsageCredentialError, match="secrets folder file"):
+        credentials.resolve_usage_credentials("cursor", data_dir=tmp_path / "other")
 
 
 def test_secret_save_mask_preserve_replace_remove_and_no_disk_leak(tmp_path, store):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -21,6 +22,7 @@ from gofer.ui.report_outputs import (
 )
 from gofer.ui.tool_server import TOOL_FAILURE_HINT, ToolServer
 from gofer.utils.atomic_output import mkdir_without_links, open_binary_input
+from gofer.utils.list_text import and_list
 
 if TYPE_CHECKING:
     from gofer.ui.rem_home import RemHome
@@ -36,11 +38,31 @@ def artifact_root(run: dict[str, Any]) -> Path:
     return Path(base) / "reports" / "rem"
 
 
+def same_report(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Whether two receipts are for the same report file."""
+    return bool(a.get("path")) and os.path.normpath(str(a["path"])) == os.path.normpath(
+        str(b.get("path") or "")
+    )
+
+
+def newest_receipts(artifacts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The receipts still standing: not superseded, and only the newest one per path.
+
+    A report saved again at the same path replaces the earlier save, so the earlier
+    receipt's hash no longer describes the file. save_report marks it superseded; runs
+    saved before it did still hold both, and the later one stands for the file.
+    """
+    standing = [a for a in artifacts if not a.get("superseded")]
+    return [
+        a
+        for index, a in enumerate(standing)
+        if not any(same_report(a, later) for later in standing[index + 1 :])
+    ]
+
+
 def validate_artifacts(run: dict[str, Any]) -> None:
     artifacts = [
-        a
-        for a in run.get("artifacts", [])
-        if a.get("epoch") == run["epoch"] and not a.get("superseded")
+        a for a in newest_receipts(run.get("artifacts", [])) if a.get("epoch") == run["epoch"]
     ]
     if not artifacts:
         raise ValueError(
@@ -74,8 +96,7 @@ def ignored_note(template: str, arguments: dict[str, Any]) -> str:
     fields = [name for name in REPORT_FIELDS if arguments.get(name)]
     if not fields:
         return ""
-    names = fields[0] if len(fields) == 1 else ", ".join(fields[:-1]) + " and " + fields[-1]
-    return template.format(fields=names, verb="was" if len(fields) == 1 else "were")
+    return template.format(fields=and_list(fields), verb="was" if len(fields) == 1 else "were")
 
 
 def readable_brains(library: Any, brain_config: dict[str, Any]) -> Callable[[str], None]:
@@ -236,7 +257,14 @@ def artifact_tools(
             with home.store.connect() as db:
                 current = home.store.get(db, "runs", run["id"])
                 receipt["superseded"] = current["epoch"] != run["epoch"]
-                current.setdefault("artifacts", []).append(receipt)
+                saved = current.setdefault("artifacts", [])
+                if not receipt["superseded"]:
+                    # Saving again at a path replaces that file, so the earlier
+                    # receipt's hash is stale and would fail every later check.
+                    for earlier in saved:
+                        if not earlier.get("superseded") and same_report(earlier, receipt):
+                            earlier["superseded"] = True
+                saved.append(receipt)
                 home.store.put(db, "runs", current)
                 home.store.event(
                     db, "artifact.saved", {"run_id": run["id"], "path": result["path"]}

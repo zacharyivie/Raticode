@@ -27,6 +27,7 @@ from gofer.core.provider_colors import account_style, provider_style
 from gofer.core.usage_ledger import (
     LOCAL_ROWS,
     TOKEN_FIELDS,
+    empty_totals,
     read_ledger_mark,
     summarize_calls,
     usage_db,
@@ -657,20 +658,10 @@ def _grouped_activity(rows: list[Any], ties: _Ties) -> dict[str, Any]:
         if first is None or row[_FIRST_AT] < first:
             firsts[account] = row[_FIRST_AT]
 
-    def empty() -> dict[str, Any]:
-        return {
-            "calls": 0,
-            "reported_calls": 0,
-            "unknown_calls": 0,
-            "partial_calls": 0,
-            "estimated_calls": 0,
-            **dict.fromkeys(TOKEN_FIELDS),
-            "estimated_total_tokens": None,
-        }
-
-    total = empty()
+    total = empty_totals()
     groups = {
-        account: {"provider": account[0], "profile": account[1], **empty()} for account in firsts
+        account: {"provider": account[0], "profile": account[1], **empty_totals()}
+        for account in firsts
     }
     reported_total = 3 + TOKEN_FIELDS.index("total_tokens")
     for (provider, profile, estimated, partial), found in sums.items():

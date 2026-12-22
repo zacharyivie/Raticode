@@ -24,6 +24,13 @@ if sys.argv[1:2] == ["_pdf-text"]:
 
     raise SystemExit(_pdf_text_main(sys.argv[2:]))
 
+if sys.argv[1:2] == ["_mcp-launch"]:
+    # The packaged app starts an unattended turn's local MCP servers through itself, in
+    # a folder no turn can write (gofer.core.mcp_launch); it loads only the standard library.
+    from gofer.core.mcp_launch import main as _mcp_launch_main
+
+    raise SystemExit(_mcp_launch_main(sys.argv[2:]))
+
 if sys.argv[1:3] == ["ui", "second-brain"]:
     # Rem starts this MCP server for every provider turn. Serve it without building
     # the full command tree; help and unusual arguments fall through to Typer below.
@@ -56,10 +63,6 @@ from gofer.cli.commands import (
     workflows,
 )
 from gofer.utils.version import installed_version
-
-ORGANIZATIONS_REMOVED = (
-    "Organizations was removed in this version. Several Rems replace it; see Settings › Rems."
-)
 
 app = typer.Typer(
     name="Raticode",
@@ -96,18 +99,6 @@ app.command("schema")(schema.schema_command)
 app.command("api")(api.api_command)
 app.command("wait")(api.wait_command)
 app.command("completion")(api.completion_command)
-
-
-@app.command(
-    "org",
-    hidden=True,
-    add_help_option=False,
-    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
-)
-def removed_org_command() -> None:
-    """Organizations was removed; this says so for one release, then goes."""
-    typer.echo(ORGANIZATIONS_REMOVED, err=True)
-    raise typer.Exit(1)
 
 
 ui_app = typer.Typer(help="Run the workflow studio API", no_args_is_help=True)
@@ -305,6 +296,17 @@ def browser(
     from gofer.ui.browser_tools import serve_browser
 
     serve_browser(capability_file)
+
+
+@ui_app.command("computer", hidden=True)
+def computer(
+    capability_file: Path = typer.Option(..., "--capability-file"),
+    next_wait: int = typer.Option(0, "--next-wait"),
+) -> None:
+    """Serve RT Computer Use's tools for this computer's screen over MCP stdio."""
+    from gofer.ui.computer_tools import serve_computer
+
+    serve_computer(capability_file, next_wait)
 
 
 @ui_app.command("reports", hidden=True)

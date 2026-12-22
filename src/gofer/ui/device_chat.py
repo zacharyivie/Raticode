@@ -109,6 +109,7 @@ def unattended_workflow(workflow: dict[str, Any], provider: str) -> dict[str, An
         **(workflow.get("remResources") or {}),
         "agents": False,
         "browser": False,
+        "computer": False,
         "mcpServers": [],
     }
     kept = {

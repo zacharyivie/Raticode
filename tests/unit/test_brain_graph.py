@@ -17,6 +17,7 @@ from gofer.ui.brain_graph import (
     folder_project,
     project_key,
     project_root,
+    receipts,
     root_name,
     windows,
 )
@@ -59,6 +60,26 @@ def receipt_store(data_dir: Path, artifacts: list[dict[str, Any]], project_dir: 
     )
     db.commit()
     db.close()
+
+
+@pytest.mark.parametrize("folder", ["notes#2", "q?x"])
+def test_receipts_open_the_store_in_a_folder_named_with_uri_characters(tmp_path, folder):
+    # A raw "file:" URI cuts the path at # or ?: it opened (or created) the wrong file.
+    data_dir = tmp_path / folder
+    data_dir.mkdir()
+    receipt_store(data_dir, [{"path": "/brain/report.html", "sha256": "abc"}], str(REPO))
+    before = sorted(path.name for path in tmp_path.iterdir())
+
+    [receipt] = receipts(data_dir)
+
+    assert (receipt["path"], receipt["runId"], receipt["taskTitle"]) == (
+        "/brain/report.html",
+        "run-1",
+        "Audit search",
+    )
+    assert folder in before
+    assert sorted(path.name for path in tmp_path.iterdir()) == before
+    assert sorted(path.name for path in data_dir.iterdir()) == ["rem-home.sqlite3"]
 
 
 def test_project_names_roots_and_report_folders():

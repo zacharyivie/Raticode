@@ -77,7 +77,7 @@ class Store:
         self.config = config
 
     @contextmanager
-    def connect(self) -> Iterator[None]:
+    def read(self) -> Iterator[None]:
         yield None
 
     def setting(self, db: None, name: str) -> dict[str, Any]:

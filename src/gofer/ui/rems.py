@@ -23,6 +23,7 @@ import random
 import re
 import secrets
 import sqlite3
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -44,6 +45,14 @@ NAMES_FILE = Path(__file__).with_name("rem_names.csv")
 # Built-in pictures: Rem's rat in another colour. The apps draw each one.
 PICTURES = ("teal", "amber", "rose", "violet", "lime", "sky", "coral", "slate")
 DEFAULT_PICTURE = "rem"
+# Version 1 uses the existing palette independently for fur and background.
+PICTURE_PARTS_VERSION = 1
+PICTURE_CHOICES = {
+    "face": ("cheerful", "sleepy", "curious"),
+    "ears": ("round", "pointed", "folded"),
+    "fur": PICTURES,
+    "background": PICTURES,
+}
 # Settings each Rem keeps for itself. The default Rem's are the plain keys.
 SCOPED_KEYS = frozenset(
     {
@@ -58,6 +67,8 @@ SCOPED_KEYS = frozenset(
         # Today's use of each allowance (rem_self_work_daily): a Rem counts only its own.
         "self_work_daily",
         "objectives",
+        # Its ordered fallback providers (rem_provider_fallbacks).
+        "fallback_providers",
     }
 )
 # What an added Rem may set for itself in ``config@<id>``; the rest comes from the
@@ -75,7 +86,7 @@ CONFIG_KEYS = frozenset(
 )
 
 # A Rem's self-work switches; each takes only true or false.
-SELF_WORK_FLAGS = ("enabled", "auto_approve_proposals", "auto_pull_backlog")
+SELF_WORK_FLAGS = ("enabled", "auto_approve_proposals", "auto_pull_backlog", "retry_blocked")
 
 # Turning on a Rem's "Approve its own backlog tickets" needs confirm_auto_approve: true.
 AUTO_APPROVE_CONFIRM = (
@@ -264,7 +275,7 @@ def repair_models(db: sqlite3.Connection, store: Any) -> list[str]:
     Python, skipping one that isn't JSON. Returns the settings keys and run ids changed.
     """
     from gofer.ui.rem_home_models import ACTIVE
-    from gofer.ui.rem_home_store import PAUSED
+    from gofer.ui.rem_home_store import PAUSED, with_internals
 
     if store.setting(db, MODEL_REPAIR).get("done"):
         return []
@@ -286,6 +297,8 @@ def repair_models(db: sqlite3.Connection, store: Any) -> list[str]:
             continue
         if not isinstance(run, dict) or not run.get("rem_id"):
             continue
+        # The run's config is kept beside its body (RUN_SIDE_FIELDS).
+        run = with_internals(db, run, ("config",))
         config = dict(run.get("config") or {})
         fixed = _fitted(dict(config), empty="cli-default")
         if fixed != config:
@@ -359,11 +372,48 @@ def _unused_suggestion(items: list[dict[str, Any]], shown: Any) -> str:
     return suggested_name(taken)
 
 
-def _clean_picture(value: Any, fallback: str) -> str:
-    picture = str(value or fallback)
+def _valid_picture_parts(parts: Any) -> bool:
+    return (
+        isinstance(parts, dict)
+        and parts.keys() == {"version", *PICTURE_CHOICES}
+        and type(parts["version"]) is int
+        and parts["version"] == PICTURE_PARTS_VERSION
+        and all(parts[key] in choices for key, choices in PICTURE_CHOICES.items())
+    )
+
+
+def picture_fields(item: Mapping[str, Any]) -> dict[str, Any]:
+    """A Rem's picture for the board, history and old messages, including colour-only rows."""
+    fields = {"picture": item.get("picture")}
+    parts = item.get("picture_parts")
+    if _valid_picture_parts(parts):
+        fields["picture_parts"] = parts
+    return fields
+
+
+def _set_picture(item: dict[str, Any], payload: Mapping[str, Any], fallback: str) -> None:
+    """A plain picture edit recolours fur. Only an explicit restore removes the parts."""
+    if "colour_only_picture" in payload:
+        if "picture" not in item or type(payload.get("revision")) is not int:
+            raise RemRefused("Reload this Rem before restoring its picture.")
+        colour = payload["colour_only_picture"]
+        if {"picture", "picture_parts"} & payload.keys() or colour not in PICTURES:
+            raise RemRefused("Choose one colour-only picture to restore.")
+        item.pop("picture_parts", None)
+        item["picture"] = colour
+        return
+    picture = payload.get("picture") or fallback
     if picture not in PICTURES:
         raise RemRefused("Pick one of the pictures shown.")
-    return picture
+    if "picture_parts" in payload:
+        parts = payload["picture_parts"]
+        if not _valid_picture_parts(parts):
+            raise RemRefused("Choose a valid face, ears, fur colour and background colour.")
+        item["picture_parts"] = dict(parts)
+        picture = parts["fur"]
+    elif _valid_picture_parts(item.get("picture_parts")):
+        item["picture_parts"] = {**item["picture_parts"], "fur": picture}
+    item["picture"] = picture
 
 
 def _clean_instructions(value: Any) -> str:
@@ -399,6 +449,18 @@ def _clean_config(value: Any) -> dict[str, Any]:
             name: account for name, account in accounts.items() if account
         }
     return cleaned
+
+
+def _check_fallbacks(payload: Mapping[str, Any]) -> None:
+    """Refuse a fallback list that can't be saved, before anything is written."""
+    if "fallback_providers" not in payload:
+        return
+    from gofer.ui import rem_provider_fallbacks as fallbacks
+
+    try:
+        fallbacks.clean_list(payload["fallback_providers"])
+    except ValueError as exc:
+        raise RemRefused(str(exc)) from None
 
 
 def _check_revision(saved: dict[str, Any], payload: Mapping[str, Any]) -> None:
@@ -442,7 +504,14 @@ def _check_auto_approve(
 def _apply_scoped(
     db: sqlite3.Connection, store: Any, rem_id: str, payload: Mapping[str, Any], *, new: bool
 ) -> None:
-    """Write a Rem's own projects, max threads, self-work switch and models."""
+    """Write a Rem's own projects, max threads, self-work switch, models and fallbacks."""
+    if "fallback_providers" in payload:
+        from gofer.ui import rem_provider_fallbacks as fallbacks
+
+        try:
+            fallbacks.write_list(db, store, rem_id, payload["fallback_providers"])
+        except ValueError as exc:
+            raise RemRefused(str(exc)) from None
     if "projects" in payload:
         projects = payload.get("projects")
         if not isinstance(projects, list) or not all(isinstance(p, str) for p in projects):
@@ -520,6 +589,7 @@ def add(
     _check_auto_approve(db, store, None, payload)
     # Checked before anything is written, so a refused Rem is never half added.
     _clean_config(payload.get("config"))
+    _check_fallbacks(payload)
     if len(saved["items"]) >= MAX_REMS:
         raise RemRefused(f"You can add at most {MAX_REMS} Rems.")
     if str(payload.get("name") or "").strip().lstrip("@"):
@@ -530,16 +600,16 @@ def add(
         # Left blank: the name the form showed (``suggested_name``) if it is still free,
         # else another unused one from the list.
         name = _unused_suggestion(saved["items"], payload.get("suggested_name"))
-    used = {item.get("picture") for item in saved["items"]}
-    fallback = next((p for p in PICTURES if p not in used), PICTURES[0])
+    counts = Counter(item.get("picture") for item in saved["items"])
+    fallback = min(PICTURES, key=counts.__getitem__)
     identity = _unused_id(db, store, saved["items"], name)
     item = {
         "id": identity,
         "name": name,
-        "picture": _clean_picture(payload.get("picture"), fallback),
         "instructions": _clean_instructions(payload.get("instructions")),
         "created_at": (clock or datetime.now(UTC)).isoformat(),
     }
+    _set_picture(item, payload, fallback)
     saved["items"].append(item)
     _save(db, store, saved)
     _apply_scoped(db, store, identity, payload, new=True)
@@ -554,7 +624,7 @@ def edit(
     if rem_id == DEFAULT_ID:
         if "name" in payload and str(payload["name"]).strip() != DEFAULT_NAME:
             raise RemRefused("The default Rem is always named Rem.")
-        if {"picture", "instructions"} & set(payload):
+        if {"picture", "picture_parts", "colour_only_picture", "instructions"} & set(payload):
             raise RemRefused("The default Rem keeps its picture and needs no description.")
         if "config" in payload:
             # Its models and accounts are Rem's shared settings, with the open projects,
@@ -568,12 +638,16 @@ def edit(
     if item is None:
         raise RemRefused("That Rem was removed.")
     _clean_config(payload.get("config"))
+    _check_fallbacks(payload)
     if "name" in payload:
         name = _clean_name(payload["name"])
         _check_unique(saved["items"], name, skip=rem_id)
         item["name"] = name
-    if "picture" in payload:
-        item["picture"] = _clean_picture(payload["picture"], item.get("picture") or PICTURES[0])
+    if {"picture", "picture_parts", "colour_only_picture"} & payload.keys():
+        before = picture_fields(item)
+        _set_picture(item, payload, item.get("picture") or PICTURES[0])
+        if before != picture_fields(item):
+            item["previous_picture"] = before
     if "instructions" in payload:
         item["instructions"] = _clean_instructions(payload["instructions"])
     _save(db, store, saved)
@@ -582,10 +656,13 @@ def edit(
 
 
 def remove(db: sqlite3.Connection, store: Any, rem_id: str, payload: Mapping[str, Any]) -> None:
-    """Remove an added Rem. Its open tickets go back to the default Rem.
+    """Remove an added Rem. Its tickets, tasks and objectives go to the default Rem.
 
-    Running work finishes under its own name; old messages keep a copy of its name and
-    picture (``former``), so the chat still says who wrote them.
+    All in the caller's transaction, so nothing is left owned by a Rem that is gone: its
+    tickets lose their assignee, its tasks their ``rem_id`` (their next runs use Rem's
+    models and accounts), and its objectives join Rem's list (``take_over``). Running
+    work finishes under its own name; old messages keep a copy of its name and picture
+    (``former``), so the chat still says who wrote them.
     """
     if rem_id == DEFAULT_ID:
         raise RemRefused("The default Rem can't be removed.")
@@ -596,7 +673,7 @@ def remove(db: sqlite3.Connection, store: Any, rem_id: str, payload: Mapping[str
         raise RemRefused("That Rem was already removed.")
     saved["items"] = [entry for entry in saved["items"] if entry["id"] != rem_id]
     former = store.setting(db, "rems_former")
-    former[rem_id] = {"name": item["name"], "picture": item.get("picture")}
+    former[rem_id] = {"name": item["name"], **picture_fields(item)}
     store.set_setting(db, "rems_former", former)
     _save(db, store, saved)
     for row in db.execute(
@@ -609,8 +686,56 @@ def remove(db: sqlite3.Connection, store: Any, rem_id: str, payload: Mapping[str
             "UPDATE kanban_tickets SET body=? WHERE id=?",
             (json.dumps(ticket, ensure_ascii=False, sort_keys=True), row[0]),
         )
+    hand_tasks_back(db, store, rem_id)
+    from gofer.ui import rem_objectives
+
+    rem_objectives.take_over(db, store, ScopedStore(store, rem_id), rem_id)
     for key in SCOPED_KEYS - {"config", "conversation"}:
         db.execute("DELETE FROM settings WHERE key=?", (scoped(key, rem_id),))
+
+
+def hand_tasks_back(db: sqlite3.Connection, store: Any, rem_id: str) -> list[str]:
+    """Give every task ``rem_id`` owns to the default Rem, each as a new revision.
+
+    A run already going keeps its own ``rem_id``; the task's next runs are Rem's.
+    Returns the task ids changed.
+    """
+    changed = []
+    for (body,) in db.execute(
+        "SELECT body FROM tasks WHERE json_extract(body, '$.rem_id')=?", (rem_id,)
+    ).fetchall():
+        task = json.loads(body)
+        task.pop("rem_id", None)
+        task["revision"] = int(task.get("revision") or 0) + 1
+        store.put(db, "tasks", task)
+        db.execute(
+            "INSERT OR REPLACE INTO revisions VALUES(?,?,?)",
+            (task["id"], task["revision"], json.dumps(task, ensure_ascii=False, sort_keys=True)),
+        )
+        changed.append(str(task["id"]))
+    return changed
+
+
+def task_owner(db: sqlite3.Connection, store: Any, value: Any) -> dict[str, str]:
+    """The ``rem_id`` part of a task the user gives to ``value``, or RemRefused.
+
+    Any Rem may own any task; empty for the default Rem, as a task it makes has.
+    """
+    if not isinstance(value, str) or value not in ids(db, store):
+        raise RemRefused("Pick one of your Rems to own this task.")
+    return tag(value)
+
+
+def owned_tasks(db: sqlite3.Connection) -> dict[str, int]:
+    """How many tasks each added Rem owns, deleted ones left out."""
+    return {
+        str(owner): int(count)
+        for owner, count in db.execute(
+            "SELECT json_extract(body, '$.rem_id'), COUNT(*) FROM tasks "
+            "WHERE json_extract(body, '$.rem_id') IS NOT NULL "
+            "AND json_extract(body, '$.deleted_at') IS NULL GROUP BY 1"
+        ).fetchall()
+    }
 
 
 def former(db: sqlite3.Connection, store: Any) -> dict[str, Any]:
@@ -820,17 +945,38 @@ def listing(
 
     ``projects`` are the open projects, each with the names of the Rems it is enabled
     for; ``accounts`` the coding agent accounts per provider; ``providers`` the chat and
-    work providers to pick from.
+    work providers to pick from. Each Rem's ``open_tickets``, ``tasks`` and
+    ``open_objectives`` are what Remove's confirmation names: the tickets, tasks and
+    objectives that go to the default Rem with it. Its ``tickets_go_to`` is the Rem its
+    instructions say gets the tickets it files (``handed_to``), or None, shown under its
+    What it's for field.
     """
     from gofer.core.provider_accounts import adapters, list_accounts
-    from gofer.core.provider_usage import PROVIDER_LABELS
+    from gofer.core.provider_capabilities import PROVIDER_BINARIES
+    from gofer.core.provider_groups import provider_label
+    from gofer.ui import rem_objectives
+    from gofer.ui import rem_provider_fallbacks as fallbacks
+    from gofer.ui.rem_home_models import with_app_defaults
+    from gofer.ui.rem_kanban import OPEN_STATUSES
 
     config = store.setting(db, "config")
     saved = stored(db, store)
     shown = []
     owners: dict[str, list[str]] = {}
-    for item in everyone(db, store):
+    statuses = sorted(OPEN_STATUSES)
+    open_tickets = {
+        str(owner or DEFAULT_ID): int(count)
+        for owner, count in db.execute(
+            "SELECT json_extract(body, '$.assignee_rem'), COUNT(*) FROM kanban_tickets "
+            f"WHERE status IN ({', '.join('?' for _ in statuses)}) GROUP BY 1",
+            statuses,
+        ).fetchall()
+    }
+    listed = everyone(db, store)
+    tasks = owned_tasks(db)
+    for item in listed:
         identity = str(item["id"])
+        objectives = rem_objectives.read(db, ScopedStore(store, identity))
         projects = list(
             store.setting(db, scoped("self_work_projects", identity)).get("projects") or []
         )
@@ -838,6 +984,9 @@ def listing(
         for root in projects:
             owners.setdefault(root, []).append(str(item["name"]))
         own = store.setting(db, scoped("config", identity)) if identity != DEFAULT_ID else {}
+        # Match ScopedStore and worker_config without changing the overrides the editor saves.
+        work = config_for(config, own) if identity != DEFAULT_ID else config
+        model = with_app_defaults(work).get("model")
         shown.append(
             {
                 **item,
@@ -848,9 +997,18 @@ def listing(
                     "enabled": bool(settings.get("enabled", identity == DEFAULT_ID)),
                     "auto_pull_backlog": bool(settings.get("auto_pull_backlog")),
                     "auto_approve_proposals": bool(settings.get("auto_approve_proposals")),
+                    # "Retry blocked tasks": on unless the user turned it off.
+                    "retry_blocked": settings.get("retry_blocked") is not False,
                 },
                 "config": {key: own[key] for key in sorted(CONFIG_KEYS) if key in own},
+                "work_model": "" if model == "cli-default" else str(model or ""),
+                # Its ordered fallback providers, empty unless the user set some.
+                "fallback_providers": fallbacks.read_list(db, store, identity),
                 "running": int((running or {}).get(identity, 0)),
+                "open_tickets": open_tickets.get(identity, 0),
+                "tasks": tasks.get(identity, 0),
+                "open_objectives": len(rem_objectives.open_items(objectives)),
+                "tickets_go_to": handed_to(str(item.get("instructions") or ""), listed, identity),
             }
         )
     opened = [
@@ -863,9 +1021,7 @@ def listing(
         names = sorted(list_accounts(data_dir, provider))
         if names:
             accounts.append({"provider": provider, "label": adapter.label, "accounts": names})
-    providers = [
-        {"id": key, "label": label} for key, label in PROVIDER_LABELS.items() if key != "jev"
-    ]
+    providers = [{"id": key, "label": provider_label(key)} for key in PROVIDER_BINARIES]
     # What "Same as Rem" runs: the default Rem's work and chat selections.
     defaults = {key: str(config.get(key) or "") for selection in SELECTIONS for key in selection}
     return {
@@ -879,6 +1035,9 @@ def listing(
         "accounts": accounts,
         "providers": providers,
         "former": former(db, store),
+        # How long a fallback stands in and how many a Rem lists (rem_provider_fallbacks).
+        "fallback_hours": int(fallbacks.SWAP_DURATION.total_seconds() // 3600),
+        "fallback_max": fallbacks.MAX_FALLBACKS,
     }
 
 
@@ -930,7 +1089,13 @@ def persona(
 
 
 # Settings of added Rems that are the user's choices, kept when the chat is cleared.
-KEPT_PREFIXES = ("config@", "self_work@", "self_work_projects@", "self_work_objectives@")
+KEPT_PREFIXES = (
+    "config@",
+    "self_work@",
+    "self_work_projects@",
+    "self_work_objectives@",
+    "fallback_providers@",
+)
 
 
 def kept_after_clear(db: sqlite3.Connection) -> dict[str, dict[str, Any]]:

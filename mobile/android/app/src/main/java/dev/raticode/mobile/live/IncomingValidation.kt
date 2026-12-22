@@ -167,7 +167,7 @@ internal object IncomingValidation {
                 repeat(approvals.length()) { i ->
                     val a = approvals.getJSONObject(i)
                     a.fields(*(listOf("approval_id", "action_digest", "source", "title", "summary", "requested_at", "instruction_required") +
-                        listOf("options", "reply").filter { a.has(it) }).toTypedArray())
+                        listOf("options", "reply", "next").filter { a.has(it) }).toTypedArray())
                     a.uuid("approval_id"); require(a.string("action_digest", 64).matches(Regex("[0-9a-f]{64}")))
                     // Only "workflow" today; the phone shows only those, and an older desktop's other kinds don't hide them.
                     a.string("source", 10)
@@ -179,6 +179,19 @@ internal object IncomingValidation {
                         require(labels.toSet().size == labels.size)
                     }
                     if (a.has("reply")) require(a.string("reply", 10) in setOf("optional", "required"))
+                    if (a.has("next")) {
+                        val steps = a.getJSONArray("next"); require(steps.length() <= 10)
+                        repeat(steps.length()) { n ->
+                            val step = steps.getJSONObject(n)
+                            step.fields(*(listOf("answer", "runs", "may_run") + listOf("option").filter { step.has(it) }).toTypedArray())
+                            require(step.string("answer", 10) in setOf("approve", "reject", "option", "timeout"))
+                            if (step.has("option")) require(step.string("option", 60).isNotEmpty())
+                            for (key in listOf("runs", "may_run")) {
+                                val names = step.getJSONArray(key); require(names.length() <= 32)
+                                repeat(names.length()) { k -> require((names.get(k) as? String).let { it != null && it.length in 1..160 }) }
+                            }
+                        }
+                    }
                 }
             }
             "desktop.result" -> {

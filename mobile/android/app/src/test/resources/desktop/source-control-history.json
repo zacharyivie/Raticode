@@ -78,7 +78,12 @@
         "refs/remotes/origin/main",
         "refs/tags/v1"
       ],
-      "is_head": false
+      "is_head": false,
+      "rem": {
+        "id": "cody-1a2b3c4d",
+        "name": "Cody",
+        "picture": "teal"
+      }
     }
   ],
   "has_more": false

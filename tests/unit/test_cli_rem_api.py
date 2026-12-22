@@ -239,6 +239,55 @@ def test_take_back_removes_a_message_rem_hasnt_read_and_prints_it(backend):
     assert "Rem has already read this message" in refused.stdout + refused.stderr
 
 
+def test_send_to_gives_an_auto_routed_message_to_another_rem_and_refuses_agents(backend):
+    import http.client
+
+    from gofer.ui import headless, rem_routing
+
+    service, project, sent = backend
+    ham = service.change_rems("add", {"name": "Hamtaro", "projects": [str(project)]})["added"]
+    pax = service.change_rems("add", {"name": "Pax", "projects": [str(project)]})["added"]
+    # Rem's routing call gets no usable answer here, so the work goes to the first Rem with
+    # the project, Hamtaro, as a guess.
+    cli("rem", "say", "Fix the failing tests in project", "--request-id", "m1")
+    deadline = time.monotonic() + 30
+    while not (service.store.find_message("m1") or {}).get("routed_to"):
+        assert time.monotonic() < deadline, "Rem never routed the message"
+        time.sleep(0.05)
+    routed = service.store.find_message("m1") or {}
+    assert routed["routed_to"] == [ham["id"]]
+    assert routed["auto_routed"] is True and routed["route_guess"] is True
+
+    # An agent token can't make the user's choice.
+    agent = headless.AgentTokenStore(service.data_dir).create("ci")
+    port = json.loads(client_module.api_files(service.data_dir).endpoint_file.read_text())["port"]
+    connection = http.client.HTTPConnection("127.0.0.1", int(port), timeout=10)
+    connection.request(
+        "POST",
+        "/api/rem/messages/m1/route",
+        json.dumps({"rem_id": pax["id"]}),
+        {"Content-Type": "application/json", "Authorization": f"Bearer {agent}"},
+    )
+    response = connection.getresponse()
+    refusal = json.loads(response.read())
+    connection.close()
+    assert response.status == 403 and refusal["code"] == "agent_token_forbidden"
+    assert (service.store.find_message("m1") or {})["routed_to"] == [ham["id"]]
+
+    # The user sends it to Pax: Pax alone has it, in its lane, and the note says so.
+    moved = cli("rem", "send-to", "m1", "Pax")
+    assert moved["command"] == "rem send-to"
+    assert ("POST", "/rem/messages/m1/route") in sent
+    message = service.store.find_message("m1") or {}
+    assert message["routed_to"] == [pax["id"]] and message["sent_by_you"] is True
+    assert "auto_routed" not in message and "route_guess" not in message
+    with service.store.read() as db:
+        lane = service.store.setting(db, rem_routing.lane_key(pax["id"]))
+    assert lane["turn_state"] == "replying" and lane["pending"] == "m1"
+    again = runner.invoke(app, ["rem", "send-to", "m1", "Pax", "--output", "text"])
+    assert again.exit_code != 0 and "Pax already has this message" in again.stdout + again.stderr
+
+
 def test_follow_prints_new_messages_as_json_lines(backend):
     service, _, _ = backend
     start = cli("rem", "messages", "--tail", "0")["data"]["last"]
@@ -875,6 +924,7 @@ def test_selfwork_status_set_export_apply_and_report(backend, tmp_path):
         "--max-threads",
         "2",
         "--no-auto-pull-backlog",
+        "--no-retry-blocked",
         "--session-token-limit",
         "500000",
         "--daily-token-limit",
@@ -886,6 +936,7 @@ def test_selfwork_status_set_export_apply_and_report(backend, tmp_path):
     )["data"]
     assert changed["settings"]["max_threads"] == 2
     assert changed["settings"]["daily_allowance_percent"] == 11
+    assert changed["settings"]["retry_blocked"] is False
     assert changed["state"]["daily_allowance"]["cap_percent"] == 11
     exported = runner.invoke(app, ["selfwork", "export"])
     settings = json.loads(exported.stdout)
@@ -901,6 +952,7 @@ def test_selfwork_status_set_export_apply_and_report(backend, tmp_path):
         "pace_aim_percent": 97,
         "pace_lead_hours": 3,
         "auto_approve_proposals": False,
+        "retry_blocked": False,
         "provider_accounts": {},
     }
     settings["max_threads"] = 3
@@ -908,6 +960,7 @@ def test_selfwork_status_set_export_apply_and_report(backend, tmp_path):
     target.write_text(json.dumps(settings))
     applied = cli("selfwork", "apply", "--file", str(target))["data"]
     assert applied["settings"]["max_threads"] == 3
+    assert applied["settings"]["retry_blocked"] is False
     target.write_text(json.dumps({"budget": 5}))
     assert cli("selfwork", "apply", "--file", str(target), code=2)
     report = cli("selfwork", "report", "--mark-seen")
@@ -1802,6 +1855,7 @@ def test_rems_from_the_cli_with_their_own_objectives_and_confirmed_auto_approval
     pax = next(r for r in added["data"]["rems"] if r["name"] == "Pax")
     # Without a name, the Rem gets an unused rat name from the bundled list.
     unnamed = cli("rem", "rems", "add")["data"]
+    assert pax["picture"] == "teal" and unnamed["added"]["picture"] == "amber"
     assert unnamed["added"]["name"] in rems.name_list()
     assert unnamed["added"]["name"].casefold() not in {"rem", "pax"}
     assert pax["projects"] == [str(project)] and pax["self_work"]["enabled"] is False
@@ -1811,6 +1865,12 @@ def test_rems_from_the_cli_with_their_own_objectives_and_confirmed_auto_approval
     assert next(r for r in edited["data"]["rems"] if r["name"] == "Pax")["self_work"][
         "auto_approve_proposals"
     ]
+    # "Retry blocked tasks" is on for an added Rem until it's turned off.
+    assert pax["self_work"]["retry_blocked"] is True
+    cli("rem", "rems", "edit", "Pax", "--retry-blocked", "maybe", code=2)
+    edited = cli("rem", "rems", "edit", "Pax", "--retry-blocked", "off")
+    paxed = next(r for r in edited["data"]["rems"] if r["name"] == "Pax")
+    assert paxed["self_work"]["retry_blocked"] is False
     # Each Rem's objectives are its own; --rem picks the Rem.
     cli("selfwork", "objectives", "add", "--rem", "Pax", "--text", "Fix what Hamtaro files")
     cli("selfwork", "objectives", "add", "--rem", "pax", "--project", "project", "--text", "Ship")
@@ -1818,3 +1878,46 @@ def test_rems_from_the_cli_with_their_own_objectives_and_confirmed_auto_approval
     assert {i["text"] for i in listed} >= {"Fix what Hamtaro files"}
     assert [i["text"] for i in cli("selfwork", "objectives")["data"]["items"]] == []
     cli("selfwork", "objectives", "--rem", "Juno", code=2)
+
+
+def test_rems_fallback_providers_from_the_cli_and_stop_using_fallback(backend):
+    service, _, _ = backend
+    service.configure({"provider": "claude_code"})
+    fallbacks = '[{"provider": "codex", "model": "gpt-5.5"}, {"provider": "cursor"}]'
+    edited = cli("rem", "rems", "edit", "rem", "--fallbacks", fallbacks)["data"]
+    rem = next(r for r in edited["rems"] if r["id"] == "rem")
+    assert rem["fallback_providers"] == [
+        {"provider": "codex", "model": "gpt-5.5"},
+        {"provider": "cursor", "model": ""},
+    ]
+    cli("rem", "rems", "edit", "rem", "--fallbacks", "not json", code=ExitCode.USAGE)
+    service.fallbacks.failed("rem", "claude_code", "", "maintenance", "claude_code")
+    listed = cli("rem", "rems", "list", "--output", "text")
+    assert "using fallback Codex (gpt-5.5)" in " ".join(listed.stdout.split())
+    stopped = cli("rem", "rems", "edit", "rem", "--stop-fallback")["data"]
+    assert next(r for r in stopped["rems"] if r["id"] == "rem")["fallback"] is None
+    assert service.fallbacks.provider_for("rem", "claude_code") == "claude_code"
+
+
+def test_tasks_archive_unarchive_and_list_archived(backend):
+    from tests.unit.test_rem_task_archive import _finished
+
+    service, _, _ = backend
+    clock = datetime.now(UTC)
+    with service.store.connect() as db:
+        _finished(db, service.store, "recent", clock - timedelta(hours=2))
+        _finished(db, service.store, "old", clock - timedelta(days=9))
+    assert [task["id"] for task in cli("rem", "tasks", "list")["data"]] == ["recent"]
+    assert [task["id"] for task in cli("rem", "tasks", "list", "--archived")["data"]] == ["old"]
+
+    archived = cli("rem", "tasks", "archive", "--output", "text").stdout
+    assert "Archived 1 task." in archived
+    assert cli("rem", "tasks", "list")["data"] == []
+    listed = cli("rem", "tasks", "list", "--archived")["data"]
+    assert [task["id"] for task in listed] == ["recent", "old"]
+    assert [task["archived_by"] for task in listed] == ["user", "age"]
+
+    back = cli("rem", "tasks", "unarchive", "recent", "old")
+    assert back["command"] == "rem tasks unarchive"
+    assert back["data"] == {"restored": ["recent"], "count": 1, "skipped": 0}
+    assert [task["id"] for task in cli("rem", "tasks", "list")["data"]] == ["recent"]

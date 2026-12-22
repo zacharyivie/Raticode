@@ -168,7 +168,9 @@ class RemRichUiTest {
         compose.onNodeWithText("Vector search for Second Brain").assertExists()
         compose.onAllNodesWithText("vector-search", substring = false).assertCountEquals(0)
         compose.onNodeWithContentDescription("Video: Talk, youtube.com").assertExists()
-        // Live progress for the running task, each step said in words.
+        // Live progress for the running task, each step said in words, once its card's arrow shows it.
+        compose.onNodeWithContentDescription("Check in progress").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Show progress").performScrollTo().performClick()
         compose.onNodeWithContentDescription("Check in progress").assertExists()
         compose.onNodeWithText("Checking the work", substring = true).assertExists()
         screenshot("rich-collapsed.png")

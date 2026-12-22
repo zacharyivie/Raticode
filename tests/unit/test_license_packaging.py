@@ -257,9 +257,14 @@ def test_every_shipped_python_package_has_a_review_for_its_locked_version():
 
 
 def test_the_shipped_electron_carries_chromiums_december_security_fixes_and_has_a_review():
-    """Electron 45.6.1 brings Chromium 156.0.8078.129, whose 1 December 2026 update fixed 151
-    security bugs (15 critical). The app must not ship an older Electron, and the release's
-    license check must name the locked version."""
+    """Electron 45.6.1 brought Chromium 156.0.8078.129, whose 1 December 2026 update fixed 151
+    security bugs (15 critical); 45.7.0 (9 December) adds 84 more upstream backports to
+    ANGLE, Chromium, Dawn, Skia, V8 and WebRTC; 45.8.0 (16 December) backports more ANGLE,
+    Chromium, Dawn, PDFium, Skia and V8 fixes with Chromium 156.0.8078.149, 45.8.1
+    (17 December) moves to Chromium 156.0.8078.157, and 45.8.2 (18 December) moves to
+    Chromium 156.0.8078.159, whose 17 December update fixed 17 security bugs (1 critical,
+    13 high). The app must not ship an older Electron, and the release's license check must
+    name the locked version."""
     lock = json.loads((ROOT / "frontend/package-lock.json").read_text())
     locked = lock["packages"]["node_modules/electron"]["version"]
     wanted = lock["packages"][""]["devDependencies"]["electron"]
@@ -268,9 +273,9 @@ def test_the_shipped_electron_carries_chromiums_december_security_fixes_and_has_
     def parts(version: str) -> tuple[int, ...]:
         return tuple(int(part) for part in version.lstrip("^~").split("."))
 
-    assert parts(locked) >= (45, 6, 1)
+    assert parts(locked) >= (45, 8, 2)
     # A fresh install can't resolve the range to an Electron without those fixes.
-    assert parts(wanted) >= (45, 6, 1)
+    assert parts(wanted) >= (45, 8, 2)
     assert manifest["devDependencies"]["electron"] == wanted
     reviews = json.loads((ROOT / "packaging/licenses/reviewed.json").read_text())["npm"]
     assert reviews.get(f"electron@{locked}", {}).get("version") == locked
@@ -295,6 +300,25 @@ def test_the_shipped_dompurify_has_the_safe_for_templates_fix_and_a_review():
     assert reviews.get(f"dompurify@{locked}", {}).get("version") == locked
 
 
+def test_every_semver_copy_has_the_range_redos_fix_and_the_shipped_one_a_review():
+    """GHSA-rfgr-cjwv-66j6 (CVE-2026-137201, 15 December 2026): semver before 5.7.3, 6.3.2
+    and 7.8.6 takes quadratic time to parse a crafted version range. electron-updater ships
+    with the app and pins its own semver ~7.7.3, so the overrides lift every copy, that one
+    included, to a fixed release of its major."""
+    lock = json.loads((ROOT / "frontend/package-lock.json").read_text())
+    fixed = {5: (5, 7, 3), 6: (6, 3, 2), 7: (7, 8, 6)}
+    copies = {
+        path: tuple(int(part) for part in entry["version"].split("."))
+        for path, entry in lock["packages"].items()
+        if path.endswith("node_modules/semver")
+    }
+    assert copies
+    assert {path: v for path, v in copies.items() if v < fixed[v[0]]} == {}
+    shipped = lock["packages"]["node_modules/electron-updater/node_modules/semver"]["version"]
+    reviews = json.loads((ROOT / "packaging/licenses/reviewed.json").read_text())["npm"]
+    assert reviews.get(f"semver@{shipped}", {}).get("version") == shipped
+
+
 def test_the_shipped_filelock_has_its_december_lock_fixes_and_a_review():
     """filelock before 4.3.0 has 30 advisories published 4 December 2026 (CVE-2026-144333 to
     CVE-2026-144405), several of them another local account turning a lock into a write or
@@ -311,6 +335,40 @@ def test_the_shipped_filelock_has_its_december_lock_fixes_and_a_review():
     assert tuple(int(part) for part in locked[0].split(".")) >= (4, 3, 0)
     reviews = json.loads((ROOT / "packaging/licenses/reviewed.json").read_text())["python"]
     assert reviews.get("filelock", {}).get("version") == locked[0]
+
+
+def test_the_shipped_pypdf_has_its_size_limits_for_hostile_pdfs_and_a_review():
+    """pypdf 7.2.0 (26 November 2026) caps memory for embedded-file dictionaries and indexed
+    color-space lookup tables, and validates cmap sizes before splitting them. Rem and the
+    Second Brain read PDFs that a web page, an attachment or an agent can supply."""
+    import tomllib
+
+    locked = [
+        package["version"]
+        for package in tomllib.loads((ROOT / "uv.lock").read_text())["package"]
+        if package["name"] == "pypdf"
+    ]
+    assert len(locked) == 1
+    assert tuple(int(part) for part in locked[0].split(".")) >= (7, 2, 0)
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    assert "pypdf>=7.2.0" in project["dependencies"]
+    reviews = json.loads((ROOT / "packaging/licenses/reviewed.json").read_text())["python"]
+    assert reviews.get("pypdf", {}).get("version") == locked[0]
+
+
+def test_the_phones_geckoview_carries_firefox_162_0_1s_security_fix():
+    """Firefox 162 (MFSA 2026-136, 8 December 2026) fixes 61 high-rated engine bugs,
+    including sandbox escapes, and Firefox 162.0.1 (MFSA 2026-142, 15 December 2026) one
+    more high-rated layout bug, CVE-2026-151049. The phone's built-in browser opens pages
+    from anywhere on GeckoView, so it must ship that build or newer.
+    162.0.20261214154921 is the Maven release build with the same build ID as Firefox
+    162.0.1 build1."""
+    import tomllib
+
+    catalog = tomllib.loads((ROOT / "mobile/android/gradle/libs.versions.toml").read_text())
+    version = catalog["versions"]["geckoview"]
+    major, minor, build = version.split(".")
+    assert (int(major), int(minor), int(build)) >= (162, 0, 20261214154921), version
 
 
 def test_bundle_includes_packages_only_the_pairing_extra_needs(license_build):

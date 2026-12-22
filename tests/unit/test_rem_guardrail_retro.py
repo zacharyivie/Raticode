@@ -13,6 +13,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from gofer.ui import rem_guardrail_retro as retro
 from gofer.ui import rem_project_checks as project_checks
 from gofer.ui import rem_ticket_activity as activity
@@ -392,6 +394,51 @@ def test_a_retro_run_adds_only_proposals_that_cite_two_runs_and_keep_checks(boar
         )
     )
     assert len(retro_calls(fake)) == 1
+
+
+@pytest.mark.parametrize("retry", ["same", "legacy", "moved"])
+def test_retried_retro_posts_one_update_even_without_a_pass(board, retry):
+    home, _, project = board
+    seed_failures(home.store, BASE - timedelta(days=1))
+    with home.store.read() as db:
+        config = home.store.setting(db, "config")
+    work = home.self_work
+    assert work._begin_retro(work.view()["settings"], config, {str(project)}, None, BASE)
+    (record,) = retro_state(home)["passes"]
+    run_id = record["run_id"]
+    assert home._finish(run_id, "blocked", "Provider stopped")
+    work.reconcile()
+    patch = {}
+    if retry == "legacy":
+        # Older versions discarded the pass when the run blocked.
+        with home.store.connect() as db:
+            run = home.store.get(db, "runs", run_id)
+            run.pop("self_work_pass", None)
+            home.store.put(db, "runs", run)
+    elif retry == "moved":
+        other = project.parent / "other"
+        other.mkdir()
+        patch["project_dir"] = str(other)
+    home.instruct(
+        record["thread_id"], {"request_id": "retry-retro", "body": "Try again"}, recipe_patch=patch
+    )
+    home._update(run_id, worker_result=answer(good("Decimal totals regression test")))
+    assert home._finish(run_id, "succeeded", "Reviewed")
+    assert [entry["run_id"] for entry in home.store.outbox()] == (
+        [] if retry == "same" else [run_id]
+    )
+    work.reconcile()
+    home.deliver_outcomes()
+    (update,) = [
+        m for m in home.store.conversation()["messages"] if m["id"] == f"finished-{run_id}-1"
+    ]
+    assert update["work"]["state"] == "succeeded"
+    ticket = ticket_or_none(home, "Decimal totals regression test")
+    if retry == "same":
+        assert ticket and ticket["tags"] == ["Guardrail"]
+        assert update["work"]["tickets"][0]["ticket_id"] == ticket["ticket_id"]
+    else:
+        assert ticket is None
 
 
 def test_no_retro_run_starts_when_no_cause_repeats(board):

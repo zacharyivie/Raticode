@@ -16,6 +16,9 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -129,13 +132,6 @@ def stand_in(tmp_path: Path) -> Iterator[Path]:
         if real is not None:
             accounts.register_adapter(real)
         accounts._status_cache.clear()
-
-
-@pytest.fixture
-def data_dir(tmp_path: Path) -> Path:
-    path = tmp_path / "data"
-    path.mkdir()
-    return path
 
 
 def _sign_in(data_dir: Path, name: str, email: str) -> Path:
@@ -286,6 +282,131 @@ def _reading(data_dir: Path, name: str, provider: str, weekly: float) -> None:
         },
         data_dir=data_dir,
     )
+
+
+def test_accounts_overview_bounds_concurrent_checks_and_keeps_account_order(
+    data_dir: Path, stand_in: Path
+) -> None:
+    names = ["a", "b", "c", "d"]
+    for index, name in enumerate(names, 1):
+        accounts.create_account(name, provider="codex", data_dir=data_dir)
+        _reading(data_dir, name, "codex", index * 10)
+
+    soon = (datetime.now(UTC) + timedelta(days=1)).isoformat()
+    started = {name: threading.Event() for name in names}
+    release = {name: threading.Event() for name in names}
+    finished: list[str] = []
+
+    def check(profile: ProviderProfile, **options: Any) -> dict[str, Any]:
+        assert options == {"data_dir": data_dir, "refresh": True}
+        name = profile.name
+        started[name].set()
+        assert release[name].wait(10)
+        finished.append(name)
+        return {
+            "state": accounts.SIGNED_IN,
+            "identity": "shared" if name in ("a", "d") else name,
+            "login_expires_at": soon if name == "d" else None,
+        }
+
+    with ThreadPoolExecutor(1) as pool:
+        result = pool.submit(accounts.accounts_overview, data_dir, check=check, refresh=True)
+        try:
+            assert started["a"].wait(5)
+            assert started["b"].wait(5), "the second check waited for the first"
+            assert started["c"].wait(5)
+            assert not started["d"].wait(0.1), "more than three checks ran at once"
+            release["b"].set()
+            assert started["d"].wait(5)
+            assert finished == ["b"]
+        finally:
+            for event in release.values():
+                event.set()
+        overview = result.result(timeout=10)
+
+    rows = overview["accounts"]
+    assert [row["name"] for row in rows] == names
+    assert [row["last_reading"]["seven_day"] for row in rows] == [10, 20, 30, 40]
+    assert [row["name"] for row in rows if row["sign_in_ends_soon"]] == ["d"]
+    assert [warning["accounts"] for warning in overview["warnings"]] == [["a", "d"]]
+    assert rows[0]["duplicate_of"] == ["d"] and rows[3]["duplicate_of"] == ["a"]
+    assert all("identity" not in row for row in rows)
+
+
+def test_account_lists_share_a_pending_check_but_refresh_reads_again(
+    data_dir: Path, stand_in: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = accounts.create_account("work", provider="codex", data_dir=data_dir)
+    started, release = threading.Event(), threading.Event()
+    calls: list[str] = []
+
+    def read_status(executable: str, env: dict[str, str], folder: Path) -> dict[str, Any]:
+        calls.append(folder.name)
+        if len(calls) == 1:
+            started.set()
+            assert release.wait(10)
+            return {"state": accounts.NEEDS_SIGN_IN}
+        return {"state": accounts.SIGNED_IN}
+
+    adapter = accounts.require_adapter("codex")
+    accounts.register_adapter(replace(adapter, status_reader=read_status))
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(accounts.accounts_overview, data_dir)
+        try:
+            assert started.wait(5)
+            second = pool.submit(accounts.accounts_overview, data_dir)
+            assert accounts.quick_status(profile, data_dir=data_dir, timeout=0.1) is None
+            assert not second.done()
+            assert calls == [profile.account_id]
+        finally:
+            release.set()
+        original = first.result(timeout=5)["accounts"][0]
+        assert second.result(timeout=5)["accounts"][0] == original
+    assert original["needs_sign_in"]
+    assert accounts.accounts_overview(data_dir)["accounts"][0] == original
+    assert len(calls) == 1
+    fresh = accounts.accounts_overview(data_dir, refresh=True)["accounts"][0]
+    assert fresh["state"] == accounts.SIGNED_IN
+    assert accounts.accounts_overview(data_dir)["accounts"][0] == fresh
+    assert len(calls) == 2
+    monkeypatch.setattr(accounts, "STATUS_TTL_SECONDS", 0)
+    accounts.accounts_overview(data_dir)
+    assert len(calls) == 3
+
+
+def test_refresh_does_not_join_a_pending_account_list_read(data_dir: Path, stand_in: Path) -> None:
+    accounts.create_account("a", provider="codex", data_dir=data_dir)
+    accounts.create_account("b", provider="claude_code", data_dir=data_dir)
+    started, other, release = threading.Event(), threading.Event(), threading.Event()
+    calls: list[bool] = []
+
+    def check(profile: ProviderProfile, *, refresh: bool, **options: Any) -> dict[str, Any]:
+        if profile.name == "b":
+            other.set()
+            return {"state": accounts.UNAVAILABLE}
+        calls.append(refresh)
+        if refresh:
+            return {"state": accounts.SIGNED_IN}
+        started.set()
+        assert release.wait(10)
+        return {"state": accounts.NEEDS_SIGN_IN}
+
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(accounts.accounts_overview, data_dir, check=check, provider="codex")
+        try:
+            assert started.wait(5)
+            second = pool.submit(accounts.accounts_overview, data_dir, check=check)
+            # The second list has already requested a by the time it starts b.
+            assert other.wait(5)
+            refreshed = accounts.accounts_overview(
+                data_dir, check=check, provider="codex", refresh=True
+            )
+            assert refreshed["accounts"][0]["state"] == accounts.SIGNED_IN
+        finally:
+            release.set()
+        assert first.result()["accounts"][0]["needs_sign_in"]
+        assert second.result()["accounts"][0]["needs_sign_in"]
+    assert calls == [False, True]
 
 
 def test_rem_chooses_per_provider_and_still_reads_the_claude_only_setting(

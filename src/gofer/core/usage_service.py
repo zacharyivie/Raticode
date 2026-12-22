@@ -120,6 +120,23 @@ def _with_activity(
     }
 
 
+# Settings › Usage's two tabs, which the desktop reads apart so each shows as soon as it's
+# ready: "allowance" (each account's allowance, the same for every period) and "tokens"
+# (the period's token use, cost, verified work and standing parts).
+USAGE_SECTIONS = ("allowance", "tokens")
+
+
+def usage_sections(value: str | None) -> tuple[str, ...]:
+    """The sections a comma-separated ``sections`` query names; all of them when empty."""
+    if not value:
+        return USAGE_SECTIONS
+    named = tuple(part.strip() for part in value.split(",") if part.strip())
+    unknown = [part for part in named if part not in USAGE_SECTIONS]
+    if unknown or not named:
+        raise ValueError(f"Unknown usage section. Use {' or '.join(USAGE_SECTIONS)}.")
+    return tuple(section for section in USAGE_SECTIONS if section in named)
+
+
 def usage_overview(
     data_dir: Path | None = None,
     *,
@@ -128,26 +145,27 @@ def usage_overview(
     start: str | None = None,
     end: str | None = None,
     tz: str | None = None,
+    sections: tuple[str, ...] = USAGE_SECTIONS,
 ) -> dict[str, Any]:
     """Allowances per provider account and Raticode's own token use for one period.
 
     ``period`` is 24h, 7d, 30d, 3mo, 6mo, 1y, 5y, all or custom (with ``start`` and
     ``end`` dates); ``days`` is the older form. Raises UsageRangeError, a ValueError.
+    ``sections`` (USAGE_SECTIONS) leaves out the parts a caller doesn't show.
     """
     window = resolve_range(period=period, days=days, start=start, end=end, tz=tz)
-    return {
-        "scope": "device",
-        "days": window.days,
-        "observed_at": now_iso(),
+    overview: dict[str, Any] = {"scope": "device", "days": window.days, "observed_at": now_iso()}
+    if "allowance" in sections:
         # Each account's weekly window as a chart of its own readings, with its pace.
-        "accounts": with_weekly_burndown(allowance_accounts(data_dir), data_dir),
-        **usage_history(data_dir, window),
-        "api_cost": _api_cost(data_dir, window),
+        overview["accounts"] = with_weekly_burndown(allowance_accounts(data_dir), data_dir)
+    if "tokens" in sections:
+        overview.update(usage_history(data_dir, window))
+        overview["api_cost"] = _api_cost(data_dir, window)
         # How often Rem's tickets passed review on their own in this period.
-        "verified_work": _verified_work(data_dir, window),
+        overview["verified_work"] = _verified_work(data_dir, window)
         # The parts of Rem's prompts that repeat every turn and sent the most text.
-        "standing_parts": safe_standing_parts(data_dir),
-    }
+        overview["standing_parts"] = safe_standing_parts(data_dir)
+    return overview
 
 
 def _verified_work(data_dir: Path | None, window: Any) -> dict[str, Any] | None:
@@ -255,12 +273,17 @@ async def refresh_usage(
     # HTTP handlers have separate event loops; a threading guard coalesces them.
     key = _key(data_dir)
     period = {"days": days, **(query or {})}
-    overview = usage_overview(data_dir, **period)
+    # A bad period is refused before any provider is asked.
+    resolve_range(**{k: v for k, v in period.items() if k != "sections"})
     with _refresh_lock:
-        if key in _refreshing:
-            return {**overview, "refreshing": True}
-        _refreshing.add(key)
+        busy = key in _refreshing
+        if not busy:
+            _refreshing.add(key)
+    if busy:
+        return {**usage_overview(data_dir, **period), "refreshing": True}
     try:
+        # The rows as shown now, without their charts, to fall back on when a read fails.
+        previous = {row["id"]: row for row in allowance_accounts(data_dir)}
         with usage_db(data_dir) as db:
             checked = {
                 row["id"]: (row["checked_at"], json.loads(row["payload"]))
@@ -269,7 +292,6 @@ async def refresh_usage(
             limits = db.execute(
                 "SELECT * FROM usage_rate_limits ORDER BY observed_at DESC"
             ).fetchall()
-        previous = {row["id"]: row for row in overview["accounts"]}
 
         async def refresh(identity: dict[str, Any]) -> None:
             stamp, snapshot = checked.get(identity["id"], (None, {}))

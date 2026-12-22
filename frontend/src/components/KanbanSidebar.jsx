@@ -1,13 +1,13 @@
 import { useEffect, useRef } from "react";
 import { Settings2, SquareKanban } from "lucide-react";
 import { openRemThread } from "../lib/remHomeStore.js";
-import { activityLine, cappedThreads, markReportSeen, modeLabel, openSelfWorkSettings, selfWorkLine, selfWorkWindows, useKanban } from "../lib/remKanban.js";
+import { activityLine, cappedThreads, markReportSeen, modeLabel, openSelfWorkSettings, reportTicketIds, selfWorkLine, selfWorkWindows, useKanban } from "../lib/remKanban.js";
 import SelfWorkReport from "./SelfWorkReport.jsx";
 import "./Kanban.css";
 
 // Self-work's status, and what Rem did while the user was away.
 export default function KanbanSidebar({ active, open, onOpen }) {
-  const { selfWork, error, run } = useKanban(active, 5000);
+  const { board, selfWork, error, run } = useKanban(active, 5000);
   const seenRef = useRef("");
   const updated = selfWork?.report.updated_at;
   // Opening this panel with something new is how the report gets read on the desktop.
@@ -21,7 +21,7 @@ export default function KanbanSidebar({ active, open, onOpen }) {
     {error ? <p role="alert" className="kb-side-error">{error}</p> : null}
     {selfWork ? <>
       <SelfWorkPanel view={selfWork} />
-      <SelfWorkReport report={selfWork.report} />
+      <SelfWorkReport report={selfWork.report} ticketIds={reportTicketIds(board, selfWork)} />
     </> : <p role="status" className="kb-side-note">Loading…</p>}
   </section>;
 }

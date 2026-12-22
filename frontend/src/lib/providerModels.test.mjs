@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { antigravityFamily, menuModels } from "./providerModels.js";
+import { antigravityFamily, apiModelChoices, menuModels } from "./providerModels.js";
 
 const provider = {
   models: [
@@ -32,4 +32,11 @@ test("a saved Antigravity xhigh model ID picks its model and the Extra High effo
   assert.deepEqual(antigravityFamily(models, "gemini-4-neon-high"), { family: models[0], effort: "" });
   assert.deepEqual(antigravityFamily(models, "gemini-4-carbon-xhigh"), { family: null, effort: "" });
   assert.deepEqual(antigravityFamily(models, ""), { family: null, effort: "" });
+});
+
+test("official API profiles offer only supported model speeds and local IDs stay verbatim", () => {
+  const speeds = { fast: ["terra", "sol"], ultrafast: ["sol"] };
+  assert.deepEqual(apiModelChoices(speeds, ["terra", "terra@fast"]).map(item => item.id),
+    ["terra", "terra@fast", "sol", "sol@fast", "sol@ultrafast"]);
+  assert.deepEqual(apiModelChoices(undefined, ["terra"]), [{ id: "terra" }]);
 });

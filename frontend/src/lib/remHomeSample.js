@@ -182,7 +182,22 @@ export function remHomeScene(scene = "busy") {
     const owned = servingObjectives(tasks()).map(task => (task.id === "task-flaky-test" ? { ...task, rem_id: "cody-f70f" } : task));
     return { conversation, messages: messages(), tasks: owned, objectives: sampleObjectives(), decisions: sampleDecisions(), rems };
   }
-  return { conversation, messages: messages(), tasks: servingObjectives(tasks()), objectives: sampleObjectives(), decisions: sampleDecisions() };
+  return { conversation, messages: messages(), tasks: servingObjectives(tasks()), objectives: sampleObjectives(), decisions: sampleDecisions(), archivedTasks: archivedTasks() };
+}
+
+// Finished tasks in Archived tasks, newest first: one the user archived, then ones that
+// finished more than a week ago. The fixture pages through these as the backend would.
+function archivedTasks() {
+  const finished = (id, title, type, days, extra = {}) => ({
+    id, revision: 1, state: "enabled", type, title, prompt: "", project_dir: PROJECT, schedule: { kind: "once" }, acceptance_criteria: [],
+    last_run: { id: `run-${id}`, state: "succeeded", finished_at: ago(60 * 24 * days) }, archived_by: "age", ...extra,
+  });
+  return [
+    finished("task-changelog", "Draft the 0.4 changelog", "develop", 2, { archived_at: ago(60), archived_by: "user" }),
+    finished("task-ci-cache", "Speed up the CI cache", "maintain", 9),
+    finished("task-sqlite-wal", "Read up on SQLite WAL limits", "research", 12),
+    finished("task-onboarding", "Tidy the onboarding steps", "develop", 18, { last_run: { id: "run-task-onboarding", state: "cancelled", finished_at: ago(60 * 24 * 18) } }),
+  ];
 }
 
 // Rem's decisions for the busy scene: one request waiting on the user, with its evidence,

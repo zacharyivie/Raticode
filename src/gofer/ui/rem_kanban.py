@@ -24,6 +24,7 @@ from gofer.ui import rem_ticket_review as review
 from gofer.ui import rems
 from gofer.ui.rem_home_models import RemConflict, TicketRequest, now
 from gofer.ui.rem_home_store import RUN_TICKET_ID, RemHomeStore, encode
+from gofer.utils.list_text import and_list
 from gofer.utils.sql_ids import rows_for_ids
 
 # In review: a Rem ticket's run finished its work and its independent review is checking it.
@@ -45,8 +46,18 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # The user's choice alone: new self-work ideas become accepted Backlog tickets instead of
     # waiting for approval, for as long as self-work runs.
     "auto_approve_proposals": False,
+    # Self-work gets the Rem's own blocked tickets and tasks going again (rem_self_work_retries),
+    # only blocks from the last 24 hours. On for every install that never saved it.
+    "retry_blocked": True,
     "revision": 0,
 }
+
+
+def stored_settings(db: sqlite3.Connection, store: Any) -> dict[str, Any]:
+    """The self-work settings ``store`` holds, with DEFAULT_SETTINGS for any not saved."""
+    return {**DEFAULT_SETTINGS, **store.setting(db, "self_work")}
+
+
 # What one board response may carry, so a phone's reply always fits its message limit.
 BOARD_BYTES = 700_000
 BOARD_TICKETS = 500
@@ -87,14 +98,6 @@ class KanbanRefused(ValueError):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
-
-
-def refuse_organization(payload: dict[str, Any]) -> None:
-    """Refuse a request for an organization ticket from an app older than their removal."""
-    if payload.get("scope") == "organization" or payload.get("organization_id"):
-        raise KanbanRefused(
-            "unavailable", "Organizations was removed from Raticode, with its tickets."
-        )
 
 
 def title_words(title: str) -> frozenset[str]:
@@ -369,7 +372,7 @@ def waits_view(
     notice = ""
     if gone:
         names = [f"{w['key']} “{w['title']}”" if w["key"] else w["title"] for w in gone]
-        subject = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+        subject = and_list(names)
         kinds = {w["status"] for w in gone}
         how = (
             "cancelled"
@@ -645,7 +648,7 @@ def _participants(
             "participant_id": str(item["id"]),
             "kind": "rem",
             "name": str(item["name"]),
-            "picture": str(item.get("picture") or "rem"),
+            **rems.picture_fields(item),
             "title": "Default Rem" if item["id"] == rems.DEFAULT_ID else "Rem",
             "paused": False,
             "projects": assignments[str(item["id"])]["projects"],
@@ -776,8 +779,27 @@ def ticket_view(
     }
 
 
-def _newest(ticket: dict[str, Any]) -> str:
-    return str(ticket.get("updated_at") or ticket.get("created_at") or "")
+# The board leaves declined proposals out.
+_NOT_DECLINED = "json_extract(body,'$.proposal.state') IS NOT 'declined'"
+# Newest change first: updated_at, else created_at. Of tickets changed at the same moment the
+# one written last comes first, as when the board sorted every ticket in table order and
+# reversed the list.
+_NEWEST_FIRST = (
+    "COALESCE(NULLIF(json_extract(body,'$.updated_at'),''),"
+    "NULLIF(json_extract(body,'$.created_at'),''),'') DESC, rowid DESC"
+)
+
+
+def _board_tickets(
+    db: sqlite3.Connection, where: str, values: Iterable[Any], limit: int
+) -> list[dict[str, Any]]:
+    """The newest ``limit`` tickets the board shows that match ``where``, newest first."""
+    rows = db.execute(
+        f"SELECT body FROM kanban_tickets WHERE {where} AND {_NOT_DECLINED} "
+        f"ORDER BY {_NEWEST_FIRST} LIMIT ?",
+        (*values, limit),
+    )
+    return [json.loads(row[0]) for row in rows]
 
 
 class RemKanban:
@@ -843,17 +865,31 @@ class RemKanban:
     # Views ---------------------------------------------------------------------
 
     def board(self) -> dict[str, Any]:
+        """Open tickets and the newest closed ones, with how many of each status there are.
+
+        The phone and desktop ask for this every few seconds, so only the tickets it may show
+        are read and decoded; the rest are counted in SQL.
+        """
         with self.store.read() as db:
             config = self.store.setting(db, "config")
+            open_marks = ",".join("?" * len(OPEN_STATUSES))
+            statuses = sorted(OPEN_STATUSES)
             stored = [
-                t for t in read_tickets(db) if (t.get("proposal") or {}).get("state") != "declined"
+                *_board_tickets(db, f"status IN ({open_marks})", statuses, BOARD_TICKETS),
+                *_board_tickets(db, f"status NOT IN ({open_marks})", statuses, CLOSED_TICKETS),
             ]
+            # In the order each status first appears in the table, as the counts always were.
+            counts: dict[str, int] = {
+                status: count
+                for status, count, _ in db.execute(
+                    "SELECT status, count(*), min(rowid) FROM kanban_tickets "
+                    f"WHERE {_NOT_DECLINED} GROUP BY status ORDER BY 3"
+                )
+            }
             spent = rem_ticket_usage(db, stored, self.data_dir)
-            # Declined proposals aren't shown, but a ticket may still wait for one.
-            shown_ids = {t["id"] for t in stored}
-            extra = tickets_by_id(
-                db, (i for t in stored for i in wait_ids(t) if i not in shown_ids)
-            )
+            # The tickets these wait for may be older, closed or declined, so not read above.
+            read_ids = {t["id"] for t in stored}
+            extra = tickets_by_id(db, (i for t in stored for i in wait_ids(t) if i not in read_ids))
             nodes = rem_nodes([*stored, *extra.values()])
             everyone = rems.everyone(db, self.store)
             names = {str(item["id"]): str(item["name"]) for item in everyone}
@@ -886,23 +922,18 @@ class RemKanban:
                     )
                 )
         participants = _participants(config, everyone, assignments, usables)
-        opened = sorted((t for t in tickets if t["status"] in OPEN_STATUSES), key=_newest)
-        closed = sorted((t for t in tickets if t["status"] not in OPEN_STATUSES), key=_newest)
         shown: list[dict[str, Any]] = []
         used = 0
-        for ticket in [*reversed(opened), *list(reversed(closed))[:CLOSED_TICKETS]]:
+        for ticket in tickets:
             used += len(ticket["description"]) + 700
             used += sum(len(w["title"]) + 120 for w in ticket["waits_for"])
             if used > BOARD_BYTES or len(shown) >= BOARD_TICKETS:
                 break
             shown.append(ticket)
-        counts: dict[str, int] = {}
-        for ticket in tickets:
-            counts[ticket["status"]] = counts.get(ticket["status"], 0) + 1
         return {
             "tickets": shown,
             **participants,
-            "earlier": len(tickets) - len(shown),
+            "earlier": sum(counts.values()) - len(shown),
             "counts": counts,
         }
 
@@ -1022,7 +1053,6 @@ class RemKanban:
 
     def act(self, actor: str, payload: dict[str, Any], request_id: str) -> dict[str, Any] | None:
         """Carry out one board request from the desktop, a phone or Rem."""
-        refuse_organization(payload)
         action = payload.get("action")
         if action == "create":
             return self.create(actor, payload, request_id)
@@ -1342,7 +1372,6 @@ class RemKanban:
 
     def patch(self, payload: dict[str, Any]) -> dict[str, Any]:
         """A ticket's full patch, where it lands and whether it merges cleanly; a read."""
-        refuse_organization(payload)
         identity = self._ticket_id(payload)
         with self.store.read() as db:
             ticket = get_ticket(db, identity)
@@ -1437,14 +1466,9 @@ class RemKanban:
 
     def timeline(self, payload: dict[str, Any]) -> dict[str, Any]:
         """One ticket's timeline, oldest first, with the ticket as the board shows it now."""
-        refuse_organization(payload)
         identity = self._ticket_id(payload)
-        with self.store.read() as db:
-            stale = evidence.rem_stale(db, get_ticket(db, identity))
-        if stale:
-            # Replies saved since the ticket last moved, or before Raticode kept evidence.
-            with self.store.connect() as db:
-                evidence.collect_rem(db, get_ticket(db, identity), self.data_dir)
+        # Replies saved since the ticket last moved, or before Raticode kept evidence.
+        evidence.collect_rem_tickets(self.store, [identity], self.data_dir)
         with self.store.read() as db:
             ticket = get_ticket(db, identity)
             config = self.store.setting(db, "config")
@@ -1484,7 +1508,6 @@ class RemKanban:
         A phone opens an evidence tile with this, so it can only name a file the ticket's
         workers linked.
         """
-        refuse_organization(payload)
         ticket_id = self._ticket_id(payload)
         roots: list[str] = []
         address = evidence.rem_address(ticket_id)

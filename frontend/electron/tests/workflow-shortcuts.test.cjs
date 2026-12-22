@@ -1,7 +1,8 @@
 // Workflow shortcuts in the main process (workflow-shortcuts.cjs): registering keys,
-// what a press does, following the run, and the Run sheet's page. The backend, the
-// clipboard, notices and the sheet window are fakes; the Wayland test uses a fake KDE
-// shortcut service on a private bus. Nothing reaches the developer's desktop.
+// what a press does and following the run. The Run sheet itself has its own tests in
+// workflow-run-sheet.test.cjs. The backend, the clipboard, notices and the sheet window
+// are fakes; the Wayland test uses a fake KDE shortcut service on a private bus. Nothing
+// reaches the developer's desktop.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -385,17 +386,4 @@ test("KDE presses reach the workflow shortcut through linux-shortcuts.cjs", asyn
     if (Date.now() > end) throw new Error("the press didn't start a run");
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-});
-
-test("the Run sheet page shows text safely and Enter runs it", () => {
-  const html = read("workflow-run-sheet.html");
-  assert.match(html, /Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'"/);
-  const script = read("workflow-run-sheet.js");
-  assert.doesNotMatch(script, /innerHTML|insertAdjacentHTML|outerHTML/);
-  assert.match(script, /event\.key === "Enter" && !event\.shiftKey/);
-  const preload = read("workflow-run-sheet-preload.cjs");
-  assert.deepEqual([...preload.matchAll(/action: "(\w+)"/g)].map((match) => match[1]), ["run", "cancel"]);
-  const sheet = read("workflow-run-sheet.cjs");
-  assert.match(sheet, /event\.sender !== window\.webContents/);
-  assert.match(sheet, /sandbox: true/);
 });

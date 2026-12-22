@@ -19,6 +19,7 @@ import pytest
 
 from gofer.devices import remote_threads
 from gofer.devices.control import DeviceControl
+from gofer.devices.phone_guard import DESKTOP_LOCKED_DETAIL
 from gofer.devices.remote_threads import RemoteThreadError, RemoteThreads
 from tests.helpers.paired_desktops import desktops as desktops  # noqa: F401 - fixture
 from tests.helpers.paired_desktops import run_turn
@@ -300,6 +301,31 @@ def test_an_error_for_the_request_names_the_desktop(monkeypatch):
     events = asyncio.run(run())
     assert events == [{"type": "error", "error": "Desk B: Codex isn't signed in on this computer."}]
     assert len(other.sessions) == 1
+    assert other.cancels() == []
+
+
+def test_a_message_the_other_desktop_flags_says_it_locked_this_computer(monkeypatch):
+    def respond(event: dict[str, Any]) -> list[dict[str, Any]]:
+        if event["type"] == "chat.submit":
+            refusal = {"code": "unauthorized", "detail": DESKTOP_LOCKED_DETAIL}
+            return [answer(event, "error", refusal)]
+        if event["type"] == "thread.history.request":
+            return [answer(event, "thread.history.snapshot", {"messages": []})]
+        return []
+
+    other = OtherDesktop(respond)
+    threads = threads_with(other, monkeypatch)
+
+    async def run() -> list[dict[str, Any]]:
+        return await collect(start(threads))
+
+    [refused] = asyncio.run(run())
+    assert refused["type"] == "error"
+    assert refused["error"].startswith(
+        "Desk B locked the threads this computer runs there: it flagged a request from here "
+        "as suspicious and stopped it."
+    )
+    assert "Settings > Devices > Paired devices, and choose Unlock" in refused["error"]
     assert other.cancels() == []
 
 

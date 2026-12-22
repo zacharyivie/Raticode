@@ -21,6 +21,7 @@ from gofer.devices.registry import PairingError
 from gofer.devices.storage import StorageError
 from gofer.devices.tailnet import is_tailnet_address
 from gofer.devices.tls import DeviceTLSError
+from gofer.utils.duration_text import format_run_time
 
 # Fixed refusal codes that come with a plain explanation. Anything else is shown as
 # its code, which is a fixed identifier chosen by the desktop, never peer input.
@@ -110,16 +111,11 @@ def stage_label(stage: str | None) -> str:
 
 
 def duration(seconds: float) -> str:
-    seconds = max(0, int(round(seconds)))
-    if seconds < 60:
-        return f"{seconds} s"
-    minutes, seconds = divmod(seconds, 60)
-    if minutes < 60:
-        return f"{minutes} min {seconds} s" if seconds else f"{minutes} min"
-    hours, minutes = divmod(minutes, 60)
-    if hours < 48:
-        return f"{hours} h {minutes} min" if minutes else f"{hours} h"
-    return f"{hours // 24} days"
+    """``45 s``, ``7 h 12 min`` or, from 48 hours on, ``3 days``."""
+    whole = max(0, round(seconds))
+    if whole >= 48 * 3600:
+        return f"{whole // 86400} days"
+    return format_run_time(whole)
 
 
 def device_label(registry: Any, peer: str | None, role: str | None) -> str:

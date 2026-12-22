@@ -16,7 +16,9 @@ from tests.helpers.no_core_dump import NO_CORE_DUMP
 
 # Stands in for the macOS helper or the Windows script: same JSON lines, same pipes.
 # It crashes on purpose in some modes, so it first turns off core dumps.
-FAKE_HELPER = NO_CORE_DUMP + r"""
+FAKE_HELPER = (
+    NO_CORE_DUMP
+    + r"""
 import json, os, sys
 mode = sys.argv[1]
 def say(**event):
@@ -59,6 +61,7 @@ while True:
 say(type="final", text=f"all {heard} bytes")
 say(type="done")
 """
+)
 
 
 def fake_engine(
@@ -348,7 +351,9 @@ def test_check_reports_the_recognizers_state_and_caches_it() -> None:
 def test_dictation_uses_the_os_recognizer_when_it_works(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(system_speech, "system_engine", lambda: fake_engine("listen"))
     monkeypatch.setattr(
-        chat_media, "_new_offline_recognizer", lambda _dir: pytest.fail("offline not needed")
+        chat_media,
+        "_new_offline_recognizer",
+        lambda _dir, _words=(): pytest.fail("offline not needed"),
     )
     started = chat_media.start_chat_transcription(data_dir=tmp_path)
     assert started["engine"] == "macos"
@@ -371,7 +376,7 @@ def test_a_refused_os_recognizer_hands_over_to_the_offline_model_without_losing_
     offline = FakeOffline()
     monkeypatch.setattr(system_speech, "system_engine", lambda: fake_engine("fail"))
     monkeypatch.setattr(chat_media, "_offline_model_present", lambda _dir: True)
-    monkeypatch.setattr(chat_media, "_new_offline_recognizer", lambda _dir: offline)
+    monkeypatch.setattr(chat_media, "_new_offline_recognizer", lambda _dir, _words=(): offline)
     session_id = chat_media.start_chat_transcription(data_dir=tmp_path)["sessionId"]
     first, second = b"\x01\x00" * 2, b"\x02\x00" * 3
     assert chat_media.stream_chat_transcription(chunk(session_id, first)) == {"text": ""}
@@ -416,7 +421,9 @@ def start_scripted(monkeypatch, tmp_path, script: list[list[dict[str, str]]]) ->
     )
     monkeypatch.setattr(chat_media, "_offline_model_present", lambda _dir: False)
     monkeypatch.setattr(
-        chat_media, "_new_offline_recognizer", lambda _dir: pytest.fail("no offline model")
+        chat_media,
+        "_new_offline_recognizer",
+        lambda _dir, _words=(): pytest.fail("no offline model"),
     )
     return chat_media.start_chat_transcription(data_dir=tmp_path)["sessionId"]
 
@@ -474,7 +481,9 @@ def test_a_dictation_with_no_words_asks_to_check_the_microphone(monkeypatch, tmp
 
 
 def test_a_ninth_dictation_closes_the_oldest_and_leaves_eight_open(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(chat_media, "_new_offline_recognizer", lambda _dir: FakeOffline())
+    monkeypatch.setattr(
+        chat_media, "_new_offline_recognizer", lambda _dir, _words=(): FakeOffline()
+    )
     unloads: list[object] = []
     monkeypatch.setattr(chat_media, "_schedule_offline_unload", lambda: unloads.append(None))
     started = [
@@ -501,7 +510,9 @@ def test_finishing_an_unknown_or_expired_dictation_asks_to_record_again(
     with pytest.raises(ChatMediaError, match=expired):
         chat_media.finish_chat_transcription({"sessionId": "0" * 32})
 
-    monkeypatch.setattr(chat_media, "_new_offline_recognizer", lambda _dir: FakeOffline())
+    monkeypatch.setattr(
+        chat_media, "_new_offline_recognizer", lambda _dir, _words=(): FakeOffline()
+    )
     monkeypatch.setattr(chat_media, "_schedule_offline_unload", lambda: None)
     old = chat_media.start_chat_transcription(data_dir=tmp_path, engine="offline")["sessionId"]
     session = chat_media._transcription_sessions[old]
@@ -516,7 +527,7 @@ def test_finishing_an_unknown_or_expired_dictation_asks_to_record_again(
 
 def test_an_odd_length_audio_chunk_is_refused_as_not_16_bit_pcm(monkeypatch, tmp_path) -> None:
     offline = FakeOffline()
-    monkeypatch.setattr(chat_media, "_new_offline_recognizer", lambda _dir: offline)
+    monkeypatch.setattr(chat_media, "_new_offline_recognizer", lambda _dir, _words=(): offline)
     session_id = chat_media.start_chat_transcription(data_dir=tmp_path, engine="offline")[
         "sessionId"
     ]
@@ -534,7 +545,9 @@ def test_an_odd_length_audio_chunk_is_refused_as_not_16_bit_pcm(monkeypatch, tmp
 def test_an_os_without_a_usable_recognizer_starts_on_the_offline_model(
     monkeypatch, tmp_path
 ) -> None:
-    monkeypatch.setattr(chat_media, "_new_offline_recognizer", lambda _dir: FakeOffline())
+    monkeypatch.setattr(
+        chat_media, "_new_offline_recognizer", lambda _dir, _words=(): FakeOffline()
+    )
     real = system_speech.system_engine
     monkeypatch.setattr(system_speech, "system_engine", lambda: real("darwin", {}))
     started = chat_media.start_chat_transcription(data_dir=tmp_path)
@@ -550,7 +563,9 @@ def test_an_os_without_a_usable_recognizer_starts_on_the_offline_model(
 
 def test_choosing_the_offline_model_skips_the_os_recognizer(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(system_speech, "system_engine", lambda: pytest.fail("not consulted"))
-    monkeypatch.setattr(chat_media, "_new_offline_recognizer", lambda _dir: FakeOffline())
+    monkeypatch.setattr(
+        chat_media, "_new_offline_recognizer", lambda _dir, _words=(): FakeOffline()
+    )
     started = chat_media.start_chat_transcription(data_dir=tmp_path, engine="offline")
     assert started["engine"] == "offline"
 
@@ -583,7 +598,9 @@ def install_fake_model(data_dir: Path) -> None:
 def test_windows_prefers_the_downloaded_offline_model(monkeypatch, tmp_path) -> None:
     windows = fake_engine("listen", "windows")
     monkeypatch.setattr(system_speech, "system_engine", lambda: windows)
-    monkeypatch.setattr(chat_media, "_new_offline_recognizer", lambda _dir: FakeOffline())
+    monkeypatch.setattr(
+        chat_media, "_new_offline_recognizer", lambda _dir, _words=(): FakeOffline()
+    )
     # Without the download, Windows dictates with its own recognizer, as before.
     started = chat_media.start_chat_transcription(data_dir=tmp_path, engine_chosen=False)
     assert started["engine"] == "windows"
@@ -617,7 +634,9 @@ def test_macos_keeps_its_own_recognizer_when_the_offline_model_is_downloaded(
     install_fake_model(tmp_path)
     monkeypatch.setattr(system_speech, "system_engine", lambda: fake_engine("listen"))
     monkeypatch.setattr(
-        chat_media, "_new_offline_recognizer", lambda _dir: pytest.fail("offline not needed")
+        chat_media,
+        "_new_offline_recognizer",
+        lambda _dir, _words=(): pytest.fail("offline not needed"),
     )
     started = chat_media.start_chat_transcription(data_dir=tmp_path, engine_chosen=False)
     assert started["engine"] == "macos"
@@ -756,7 +775,7 @@ def test_dictation_logs_its_engine_and_how_much_audio_arrived(monkeypatch, tmp_p
 def test_a_missing_helper_and_a_failed_download_keep_both_reasons(
     monkeypatch, tmp_path, caplog
 ) -> None:
-    def no_model(_dir):
+    def no_model(_dir, _words=()):
         raise ChatMediaError("The local speech model couldn't be downloaded: the certificate.")
 
     monkeypatch.setattr(chat_media, "_new_offline_recognizer", no_model)

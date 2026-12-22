@@ -65,14 +65,16 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 from gofer.ui import rem_review_findings as review_findings
+from gofer.ui import rem_self_work_stop as stops
 from gofer.ui import rem_ticket_activity as activity
 from gofer.ui import ticket_patch
 from gofer.ui.rem_answer_entries import answer_block, label, read_entry
 from gofer.ui.rem_home_models import DEVELOP_ACCEPTANCE_CHECK
 from gofer.ui.rem_project_checks import FEEDBACK_START, FLAKES_SETTING
+from gofer.ui.rem_ticket_activity import clip
 from gofer.ui.rem_verified_work import BLOCK_CAUSES
 from gofer.ui.rem_verified_work import _cause as block_cause
 from gofer.ui.rem_verified_work import _Entry as Entry
@@ -182,11 +184,6 @@ _CAUGHT = re.compile(
     r"against|instead of|rather than)\b[^.;\n]{0,40}$",
     re.IGNORECASE,
 )
-
-
-def _clip(text: Any, limit: int) -> str:
-    value = str(text or "").strip()
-    return value if len(value) <= limit else value[: limit - 1].rstrip() + "…"
 
 
 def _tail(text: Any, limit: int) -> str:
@@ -628,7 +625,7 @@ def landed_fixes(db: sqlite3.Connection, numbers: dict[str, int] | None = None) 
             LandedFix(
                 identity,
                 f"REM-{number}" if number is not None else identity,
-                _clip(ticket.get("title"), 160),
+                clip(ticket.get("title"), 160),
                 cause,
                 str(ticket.get("project_dir") or ""),
                 when,
@@ -700,9 +697,9 @@ def earlier_tickets(
                 at,
                 {
                     "key": f"REM-{number}" if number is not None else identity,
-                    "title": _clip(ticket.get("title"), 160),
+                    "title": clip(ticket.get("title"), 160),
                     "status": status,
-                    "reason": _clip(" ".join(reason.split()), REASON_CHARS),
+                    "reason": clip(" ".join(reason.split()), REASON_CHARS),
                     "cause": cause,
                 },
             )
@@ -723,7 +720,10 @@ def refused_before(db: sqlite3.Connection, run_id: str) -> list[dict[str, str]]:
     except (TypeError, ValueError):
         return []
     return [
-        {"title": _clip(r.get("title"), 160), "reason": _clip(r.get("reason"), REASON_CHARS)}
+        {
+            "title": clip(r.get("title"), 160),
+            "reason": clip(r.get("reason"), REASON_CHARS),
+        }
         for r in (refused if isinstance(refused, list) else [])
         if isinstance(r, dict) and r.get("title")
     ][:REFUSED_SHOWN]
@@ -732,7 +732,7 @@ def refused_before(db: sqlite3.Connection, run_id: str) -> list[dict[str, str]]:
 def _example(failure: Failure) -> str:
     if failure.kind == "check":
         return _tail(_check_output(failure.text), EXAMPLE_CHARS)
-    return _clip((failure.detail or failure.text).strip(), EXAMPLE_CHARS)
+    return clip((failure.detail or failure.text).strip(), EXAMPLE_CHARS)
 
 
 def group(
@@ -1055,7 +1055,7 @@ def note_came_back(db: sqlite3.Connection, listed: list[dict[str, Any]]) -> int:
             kind="status",
             title=f"Came back in {len(runs)} runs after this landed",
             body=(
-                f"“{_clip(cause['cause'], 200)}” failed again after this Guardrail ticket was "
+                f"“{clip(cause['cause'], 200)}” failed again after this Guardrail ticket was "
                 "done. The next guardrail retro is asked to strengthen or replace this fix "
                 f"instead of proposing it again. Runs: {', '.join(runs)}"
             ),
@@ -1272,18 +1272,7 @@ class GuardrailProposal(BaseModel):
         default_factory=list
     )
     project: str = Field(default="", max_length=400)
-    done_when: Annotated[list[Annotated[str, Field(max_length=300)]], Field(max_length=3)] = Field(
-        default_factory=list
-    )
-
-    @field_validator("done_when", mode="before")
-    @classmethod
-    def statements(cls, value: Any) -> Any:
-        if isinstance(value, str):
-            value = [line for line in re.split(r"\n+", value) if line.strip()]
-        if isinstance(value, list):
-            value = [" ".join(str(v).split())[:300] for v in value if str(v).strip()][:3]
-        return value
+    done_when: stops.DoneWhen = Field(default_factory=list)
 
 
 # How long each text field of a left_out entry may be; longer text is cut, not refused.
@@ -1432,7 +1421,7 @@ def refusal(proposal: GuardrailProposal, listed: dict[str, list[str]]) -> str:
     """
     phrase = loosens(proposal)
     if phrase:
-        return f"it would remove or loosen a check (“{_clip(phrase, 60)}”)"
+        return f"it would remove or loosen a check (“{clip(phrase, 60)}”)"
     if len(cited(proposal, listed)) < MIN_RUNS:
         return "it cites fewer than two of the runs the retro listed"
     return ""
@@ -1454,7 +1443,7 @@ def evidence(proposal: GuardrailProposal, listed: dict[str, list[str]]) -> str:
     receipts the worker shows and the reviewer looks for.
     """
     runs = ", ".join(cited(proposal, listed))
-    cause = f"“{_clip(proposal.cause, 200)}”" if proposal.cause else "a repeated failure"
+    cause = f"“{clip(proposal.cause, 200)}”" if proposal.cause else "a repeated failure"
     text = (
         f"Guardrail ({FIX_LABELS[proposal.fix]}) for {cause}, seen in runs {runs}. "
         "Don't remove or loosen a check to close it."

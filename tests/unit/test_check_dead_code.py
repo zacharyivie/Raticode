@@ -1240,3 +1240,106 @@ def test_raticode_has_no_script_nothing_runs(check_dead_code: Any) -> None:
         for finding in check_dead_code.unrun_files(ROOT, dict(check_dead_code.corpus(ROOT)))
     ]
     assert found == []
+
+
+def _copy_tree(root: Path, second_body: str) -> Path:
+    """Two modules with a five-line function each, and a third module that calls both."""
+    first = (
+        "def sum_rows(rows, start=0):\n"
+        '    """Add up the rows."""\n'
+        "    total = start\n"
+        "    for row in rows:\n"
+        "        total += row\n"
+        "    return total\n"
+    )
+    return _tree(
+        root,
+        {
+            "src/gofer/first.py": first,
+            "src/gofer/second.py": second_body,
+            "src/gofer/uses.py": (
+                "from gofer.first import sum_rows\nfrom gofer.second import add_rows\n\n"
+                "print(sum_rows([1]), add_rows([2]))\n"
+            ),
+        },
+    )
+
+
+def test_two_functions_with_the_same_body_in_different_modules_fail_the_check(
+    check_dead_code: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Another name and docstring don't hide the copy.
+    copy = (
+        "def add_rows(rows, start=0):\n"
+        '    """Sum of the rows, from start.\n\n    Used by reports.\n    """\n'
+        "    total = start\n"
+        "    for row in rows:\n"
+        "        total += row\n"
+        "    return total\n"
+    )
+    code, out = _run(check_dead_code, _copy_tree(tmp_path, copy), capsys)
+    assert code == 1
+    assert out.splitlines()[:3] == [
+        "src/gofer/first.py:1 sum_rows (same body as src/gofer/second.py:1)",
+        "src/gofer/second.py:1 add_rows (same body as src/gofer/first.py:1)",
+        "",
+    ]
+
+
+def test_a_short_or_different_function_is_not_a_copy(
+    check_dead_code: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A different default is a different function.
+    other = (
+        "def add_rows(rows, start=1):\n"
+        "    total = start\n"
+        "    for row in rows:\n"
+        "        total += row\n"
+        "    return total\n"
+    )
+    root = _copy_tree(tmp_path, other)
+    assert _run(check_dead_code, root, capsys) == (0, "check-dead-code: nothing unused\n")
+    # Four lines once the docstring is left out are too short to count.
+    short = '"""Rows."""\n\n\ndef add_rows(rows, start=0):\n    """Sum."""\n    total = start\n'
+    short += "    total += sum(rows)\n    return total\n"
+    (root / "src/gofer/first.py").write_text(
+        short.replace("add_rows", "sum_rows"), encoding="utf-8"
+    )
+    (root / "src/gofer/second.py").write_text(short, encoding="utf-8")
+    assert _run(check_dead_code, root, capsys) == (0, "check-dead-code: nothing unused\n")
+
+
+def test_a_copy_kept_on_purpose_passes_and_a_stale_entry_fails(
+    check_dead_code: Any,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    copy = (
+        "def add_rows(rows, start=0):\n"
+        "    total = start\n"
+        "    for row in rows:\n"
+        "        total += row\n"
+        "    return total\n"
+    )
+    root = _copy_tree(tmp_path, copy)
+    kept = {
+        ("src/gofer/first.py", "sum_rows"): "kept on purpose",
+        ("src/gofer/second.py", "add_rows"): "kept on purpose",
+    }
+    monkeypatch.setattr(check_dead_code, "SAME_BODY_KEPT", kept)
+    assert _run(check_dead_code, root, capsys) == (0, "check-dead-code: nothing unused\n")
+    (root / "src/gofer/second.py").write_text(
+        copy.replace("total += row", "total -= row"), encoding="utf-8"
+    )
+    code, out = _run(check_dead_code, root, capsys)
+    assert code == 1
+    assert out.splitlines()[:3] == [
+        "src/gofer/first.py:1 sum_rows (same-body entry matches nothing)",
+        "src/gofer/second.py:1 add_rows (same-body entry matches nothing)",
+        "",
+    ]
+
+
+def test_raticode_has_no_copied_function(check_dead_code: Any) -> None:
+    assert [str(finding) for finding in check_dead_code.copied_functions(ROOT)] == []

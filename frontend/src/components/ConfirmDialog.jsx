@@ -3,17 +3,19 @@ import { Dialog } from "./Dialog.jsx";
 
 // Raticode's own confirm box. "Keep as is" is the default cancel label. The confirm
 // button names the action, and the cancel button starts focused so Enter changes nothing.
-export function ConfirmDialog({ label, confirmLabel, cancelLabel = "Keep as is", message, danger = false, onConfirm, onCancel }) {
+// `details` is shown under the message in a wider box, such as what an import runs.
+export function ConfirmDialog({ label, confirmLabel, cancelLabel = "Keep as is", message, details = null, danger = false, onConfirm, onCancel }) {
   const messageId = useId();
   return (
     <Dialog
       onClose={onCancel}
       overlayClassName="fixed inset-0 z-[100] grid place-items-center ui-scrim px-4"
-      panelClassName="ui-dialog w-full max-w-md p-4"
+      panelClassName={`ui-dialog w-full ${details ? "max-w-xl" : "max-w-md"} p-4`}
       panelProps={{ "aria-describedby": messageId, "data-testid": "confirm-dialog" }}
       title={`Confirm: ${label || confirmLabel}`}
     >
       <p id={messageId} className="whitespace-pre-line break-words text-sm text-strong">{message}</p>
+      {details}
       <div className="mt-4 flex justify-end gap-2">
         <button type="button" className="ui-button" data-dialog-initial-focus onClick={onCancel}>{cancelLabel}</button>
         <button type="button" className={`ui-button ${danger ? "ui-button--danger" : "ui-button--primary"}`} onClick={onConfirm}>{confirmLabel}</button>
@@ -61,6 +63,7 @@ export function useConfirm() {
       confirmLabel={request.confirmLabel}
       cancelLabel={request.cancelLabel}
       message={request.message}
+      details={request.details}
       danger={request.danger}
       onConfirm={() => settle(true)}
       onCancel={() => settle(false)}

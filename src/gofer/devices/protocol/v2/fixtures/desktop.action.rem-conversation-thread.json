@@ -9,7 +9,9 @@
     "op": "rem.conversation_thread",
     "params": {
       "root_id": "rem-msg-1",
-      "pinned": true
+      "pinned": true,
+      "read": true,
+      "read_seq": 42
     }
   }
 }

@@ -1,0 +1,43 @@
+{
+  "version": 2,
+  "thread_id": null,
+  "request_id": "00000000-0000-4000-8000-000000000101",
+  "id": "10000000-0000-4000-8000-000000000423",
+  "sequence": 423,
+  "type": "approval.snapshot",
+  "payload": {
+    "remote_allowed": true,
+    "approvals": [
+      {
+        "approval_id": "00000000-0000-4000-8000-000000000010",
+        "action_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "source": "workflow",
+        "title": "Workflow release-notes",
+        "summary": "Publish these release notes?",
+        "requested_at": "2026-12-14T12:00:00+00:00",
+        "instruction_required": false,
+        "next": [
+          {
+            "answer": "approve",
+            "runs": [
+              "publish"
+            ],
+            "may_run": [
+              "notify"
+            ]
+          },
+          {
+            "answer": "reject",
+            "runs": [],
+            "may_run": []
+          },
+          {
+            "answer": "timeout",
+            "runs": [],
+            "may_run": []
+          }
+        ]
+      }
+    ]
+  }
+}

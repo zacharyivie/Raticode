@@ -23,3 +23,4 @@ Shared words for Raticode. Use the term in the first column in anything users re
 | workflow | A Rattish program in `workflow.rattish` that Raticode runs node by node. | `workflow` | pipeline, flow, automation, recipe |
 | project | A folder the user opened in Raticode. Tasks and threads can be scoped to one. | `project`, `project_dir` | workspace, repo (unless it means the git repository itself) |
 | worktree | A git worktree under `.worktrees/<slug>` where one change is made before it lands on `dev`. | `worktree` | branch folder, checkout, sandbox |
+| emulator lane | Raticode running a named Android instrumented test itself, on a private headless emulator outside the worker's or reviewer's sandbox, and returning the result and screenshots. | `rem_device_test`, `run_device_test`, `Device test:` line | phone sandbox, device farm |

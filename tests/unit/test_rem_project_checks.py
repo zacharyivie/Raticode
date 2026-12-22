@@ -147,6 +147,42 @@ def test_the_check_after_the_review_can_be_stopped_with_its_run(
     assert after and all(isinstance(c, threading.Event) for c in after), seen
 
 
+def test_a_follow_up_sent_while_the_check_runs_starts_the_next_turn_instead_of_cancelling(
+    home: RemHome,  # noqa: F811
+    tmp_path: Path,
+):
+    """21 Dec, 18:46: the user's new instructions came while Raticode ran the check.
+
+    The follow-up stopped the check, and the run ended cancelled with the follow-up dropped,
+    until the user asked again why it stopped.
+    """
+    root = project(tmp_path)
+    (root / "fixed.txt").write_text("ok\n")
+    home.configure({"provider": "claude_code", "resources": RESOURCES})
+    decide(home, root)
+    source, calls = source_for(root, fix_on_repair=False)
+    home.source = source
+    original = home._project_check
+    stopped: list[bool] = []
+
+    def check(run: dict[str, Any], traces: Any, cancel: Any, **kwargs: Any) -> Any:
+        if not stopped and not kwargs.get("after_review"):
+            home.instruct(
+                run["thread_id"], {"request_id": "more", "body": "Also keep the goal across days."}
+            )
+            stopped.append(cancel.wait(10))
+            return None
+        return original(run, traces, cancel, **kwargs)
+
+    home._project_check = check  # type: ignore[method-assign]
+    task = home.create_task({"request_id": "check-follow-up", **recipe(root)})["task"]
+    run = wait_run(home, task["id"], {"succeeded", "blocked", "cancelled"}, timeout=30)
+    assert stopped == [True], "the follow-up stopped the check under way"
+    assert run["state"] == "succeeded", run
+    assert len(calls["work"]) == 2
+    assert "Also keep the goal across days." in json.dumps(calls["work"][1]["messages"])
+
+
 def test_a_check_that_keeps_failing_blocks_the_task_with_its_result(
     home: RemHome,  # noqa: F811
     tmp_path: Path,
@@ -244,6 +280,27 @@ def test_only_a_command_that_cannot_run_counts_toward_asking_again(tmp_path: Pat
     assert list((data / checks.SCRATCH).iterdir()) == []
 
 
+def test_project_check_starts_with_a_large_sandbox_argument_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The sandbox's many paths fit as separate arguments but exceed Linux's 128 KiB
+    # limit for one shell argument. Use positional parameters to count them at launch.
+    paths = ["a path with spaces", *(f"/folder/{i}/" + "x" * 128 for i in range(1024))]
+    monkeypatch.setattr(
+        checks,
+        "sandboxed_command",
+        lambda command, folder, **kwargs: ["/bin/sh", "-c", command, "check", *paths],
+    )
+    root = task_worktree(tmp_path, commit_helper=True)
+    command = FEATURE_CHECK + ' && printf "%s %s" "$#" "$1"'
+    result = checks.run_check(command, root, data_dir=tmp_path / "data")
+    assert result["ran_in"] == checks.FRESH_WORKTREE
+    assert result["head"] == git(root, "rev-parse", "HEAD")
+    assert result["passed"], result["detail"]
+    assert result["command"] == command
+    assert result["output"] == f"feature ok\n{len(paths)} {paths[0]}"
+
+
 def test_without_its_sandbox_a_check_never_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     root = tmp_path / "p"
     root.mkdir()
@@ -253,6 +310,28 @@ def test_without_its_sandbox_a_check_never_runs(tmp_path: Path, monkeypatch: pyt
     result = checks.run("touch ran", root, data_dir=tmp_path / "data")
     assert result["skipped"] == "bubblewrap (bwrap) isn't installed"
     assert not result["passed"] and not (root / "ran").exists()
+
+
+def test_a_sandbox_hiding_thousands_of_folders_still_starts_the_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The sandbox lists each folder it hides as arguments. On a computer with many
+    browser and app profiles they added up to 156 KB, and joined into one ``sh -c``
+    string the check never started ("Argument list too long", over Linux's 128 KiB limit
+    for one argument). Run as a list, every argument stays small."""
+    hidden = [f"/home/someone/.config/app-{index:05d}/Local Storage" for index in range(4000)]
+    monkeypatch.setattr(
+        checks,
+        "sandboxed_command",
+        lambda command, folder, **k: ["/bin/sh", "-c", command, "sh", *hidden],
+    )
+    root = project(tmp_path)
+    (root / "fixed.txt").write_text("ok\n")
+    assert len(" ".join(hidden)) > 128 * 1024
+    result = checks.run(CHECK, root, data_dir=tmp_path / "data")
+    assert "Couldn't start" not in result["detail"]
+    assert result["passed"], result
+    assert runs_of(root) == 1
 
 
 def test_the_sandbox_reasons_per_operating_system():
@@ -1074,6 +1153,29 @@ def test_the_check_runs_in_a_fresh_worktree_inside_its_sandbox(real_sandbox: Non
     assert result["passed"] and "WROTE-OK" in result["output"], result
     assert not (root / "written.txt").exists()
     assert check_worktrees(root, data) == [] and check_folders(data) == []
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux bubblewrap mounts")
+def test_project_check_starts_with_many_real_sandbox_mounts(real_sandbox: None, tmp_path: Path):
+    root = task_worktree(tmp_path, commit_helper=True)
+    parent = tmp_path / "storage"
+    data = parent / "data"
+    data.mkdir(parents=True)
+    (data / "hidden").write_text("private")
+    # Bubblewrap covers the data folder's parent and binds its other entries back.
+    # Each name occurs twice, enough to exceed 128 KiB even with short temp paths.
+    for i in range(384):
+        sibling = parent / (f"{i}-" + "x" * 180)
+        sibling.touch()
+
+    command = (
+        f"test -f {shlex.quote(str(sibling))} && "
+        f"test ! -e {shlex.quote(str(data / 'hidden'))} && {FEATURE_CHECK}"
+    )
+    result = checks.run_check(command, root, data_dir=data)
+    assert result["ran_in"] == checks.FRESH_WORKTREE and result["sandboxed"], result
+    assert result["passed"], result["detail"] or result["output"]
+    assert result["output"].strip() == "feature ok"
 
 
 # The commit that lands comes from Raticode's records, never the task's folder ------------

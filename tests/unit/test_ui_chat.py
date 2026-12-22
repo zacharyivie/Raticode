@@ -90,6 +90,39 @@ def test_the_prompt_promises_only_the_rem_library_commands_the_turn_can_run(
         assert f"/tmp/gofer/bin/gof {command}" not in prompt
 
 
+@pytest.mark.parametrize(
+    ("provider", "managed"),
+    [
+        ("claude_code", {"unattended": True, "claudeSandbox": True, "limitDataFolder": True}),
+        ("cursor", {"unattended": True, "writeLimit": True, "limitDataFolder": True}),
+        ("codex", {"unattended": True, "limitDataFolder": True}),
+    ],
+    ids=["claude-code-sandboxed", "write-limited", "codex-unattended"],
+)
+def test_a_turn_that_cant_reach_raticode_is_told_so_instead_of_rem_library_commands(
+    provider: str, managed: dict[str, Any]
+) -> None:
+    def prompt_for(task: dict[str, Any]) -> str:
+        return build_chat_prompt(
+            provider=provider,
+            model="cli-default",
+            messages=[{"role": "user", "body": "Add an MCP server for our docs"}],
+            workflow={"remManagedTask": task},
+            gofer_cli_path=Path("/tmp/gofer/bin/gof"),
+        )
+
+    limited = prompt_for(managed)
+    assert "This turn can't reach Raticode's backend" in limited
+    assert "rem, tickets, usage, api and selfwork commands don't work from it" in limited
+    assert "`Raticode rattish docs` and `Raticode rattish check` work offline" in limited
+    assert "rem skill new" not in limited
+    assert "rem mcp add" not in limited
+    # A watched turn keeps today's advice.
+    watched = prompt_for({"readOnly": False})
+    assert "can't reach Raticode's backend" not in watched
+    assert "/tmp/gofer/bin/gof rem skill new" in watched
+
+
 def test_chat_prompt_includes_all_workflow_context() -> None:
     prompt = build_chat_prompt(
         provider="codex",
@@ -1348,6 +1381,87 @@ async def test_stream_workflow_chat_surfaces_partial_claude_trace_without_duplic
     assert traces[3]["phase"] == "result"
     assert traces[3]["output"] == "[workflow]"
     assert events[-1]["message"]["body"] == "Workflow inspected"
+
+
+def test_claude_init_names_mcp_servers_that_failed_or_need_a_sign_in() -> None:
+    init = {
+        "type": "system",
+        "subtype": "init",
+        "mcp_servers": [
+            {"name": "docs", "status": "failed", "error": "spawn npx ENOENT"},
+            {"name": "gh", "status": "needs-auth"},
+            {"name": "kb", "status": "pending"},
+            {"name": "x", "status": "connected"},
+            {"name": "off", "status": "disabled"},
+        ],
+    }
+
+    entries = chat._provider_trace_entries("claude_code", init, chat._ClaudeTraceState())
+
+    assert entries == [
+        {
+            "kind": "summary",
+            "title": "MCP server didn't connect",
+            "body": "docs didn't connect, so this turn runs without its tools. spawn npx ENOENT",
+        },
+        {
+            "kind": "summary",
+            "title": "MCP server didn't connect",
+            "body": (
+                "gh needs a sign-in Claude Code doesn't have. Sign in from an interactive "
+                "Claude Code session, or give the server a token."
+            ),
+        },
+    ]
+    # A failed server without error text still gets the plain sentence.
+    bare = {"type": "system", "subtype": "init", "mcp_servers": [{"name": "d", "status": "failed"}]}
+    assert chat._provider_trace_entries("claude_code", bare)[0]["body"] == (
+        "d didn't connect, so this turn runs without its tools."
+    )
+    # An init record without servers, or with a malformed list, adds nothing.
+    assert chat._provider_trace_entries("claude_code", {"type": "system", "subtype": "init"}) == []
+    malformed = {"type": "system", "subtype": "init", "mcp_servers": ["docs", None]}
+    assert chat._provider_trace_entries("claude_code", malformed) == []
+
+
+@pytest.mark.asyncio
+async def test_stream_workflow_chat_traces_a_failed_claude_mcp_server_and_keeps_the_reply(
+    monkeypatch, tmp_path
+) -> None:
+    fixture = Path(__file__).parents[1] / "fixtures/claude_code/mcp_failed_init_stream.jsonl"
+    monkeypatch.setattr(chat.shutil, "which", lambda _binary: "/usr/bin/claude")
+
+    async def fake_stream_subprocess(*_args, **_kwargs):
+        for line in fixture.read_text(encoding="utf-8").splitlines(keepends=True):
+            yield {"type": "chunk", "stream": "stdout", "text": line, "returncode": None}
+        yield {"type": "exit", "stream": None, "text": "", "returncode": 0}
+
+    monkeypatch.setattr(chat, "stream_subprocess", fake_stream_subprocess)
+
+    events = [
+        event
+        async for event in stream_workflow_chat(
+            provider="claude_code",
+            model="sonnet",
+            messages=[{"role": "user", "body": "how many steps?"}],
+            workflow=None,
+            working_dir=tmp_path,
+            data_dir=tmp_path,
+        )
+    ]
+    traces = [event["trace"] for event in events if event["type"] == "thought"]
+    failed = [trace for trace in traces if trace["title"] == "MCP server didn't connect"]
+
+    assert failed == [
+        {
+            "kind": "summary",
+            "title": "MCP server didn't connect",
+            "body": "docs didn't connect, so this turn runs without its tools. spawn npx ENOENT",
+        }
+    ]
+    assert not any(event["type"] == "error" for event in events)
+    assert events[-1]["type"] == "final"
+    assert events[-1]["message"]["body"] == "The workflow has two steps."
 
 
 def test_claude_text_streams_as_deltas_when_the_thread_asks() -> None:

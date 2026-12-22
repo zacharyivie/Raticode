@@ -281,3 +281,57 @@ def test_runs_record_how_they_started(tmp_path) -> None:
         anyio.run(lambda: start(started_by="robot"))
     listed = all_workflow_runs_payload(base)
     assert sorted(run["startedBy"] for run in listed["runs"]) == ["manual", "phone", "trigger"]
+
+
+def test_reads_the_registry_once_per_request_for_five_workflows(tmp_path, monkeypatch) -> None:
+    from gofer.rattish import workspaces
+
+    base = tmp_path / "data"
+    project = tmp_path / "project"
+    project.mkdir()
+    for index in range(5):
+        workflow = create_registered_workflow(project, f"Flow {index}", registry_dir=base)
+        _write(
+            _rattish_run_directory(base, workflow.workflow_id),
+            f"Flow {index}",
+            ago=timedelta(hours=index + 1),
+        )
+    calls: list[Any] = []
+    listing = workspaces.list_registered_workflows
+
+    def counting(**options: Any) -> Any:
+        calls.append(options)
+        return listing(**options)
+
+    monkeypatch.setattr(workspaces, "list_registered_workflows", counting)
+
+    payload = all_workflow_runs_payload(base)
+
+    assert len(calls) == 1, f"read the registry {len(calls)} times"
+    assert payload["totals"]["runs"] == 5
+    assert len(payload["workflows"]) == 5
+
+
+def test_a_workflow_whose_folder_becomes_a_link_out_of_its_project_lists_no_runs(
+    data, tmp_path
+) -> None:
+    import shutil
+
+    alpha = data["alpha"]
+    assert all_workflow_runs_payload(data["base"])["totals"]["runs"] == 4
+    # After registration, the workflow's folder is swapped for a link to a copy of it,
+    # run records and all, in a folder outside the project.
+    outside = tmp_path / "outside"
+    shutil.copytree(alpha.workflow_root, outside)
+    shutil.rmtree(alpha.workflow_root)
+    alpha.workflow_root.symlink_to(outside, target_is_directory=True)
+    assert list((outside / data["alpha_runs"].name).glob("*.json"))
+
+    for _ in range(2):  # Refused on every request, not only the first.
+        payload = all_workflow_runs_payload(data["base"])
+        assert alpha.workflow_id not in {run["workflowId"] for run in payload["runs"]}
+        assert alpha.workflow_id not in {item["id"] for item in payload["workflows"]}
+        assert {run["id"] for run in payload["runs"]} == {
+            data["ids"]["failed"],
+            data["ids"]["legacy"],
+        }

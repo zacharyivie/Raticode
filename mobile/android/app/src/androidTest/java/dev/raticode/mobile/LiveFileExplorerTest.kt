@@ -215,7 +215,7 @@ class LiveFileExplorerTest {
 
             // Files is in More with the other desktop pages.
             compose.onNode(hasContentDescription("More") and hasAnyAncestor(hasTestTag("desktopNavigation"))).performClick()
-            compose.onNodeWithText("Browse and open files in your open projects").assertExists()
+            compose.onNodeWithText("Browse your open projects and folders on this phone").assertExists()
             compose.onNodeWithText("Files", substring = false).performScrollTo().performClick()
             waitFor("projects", client) { (client.desktopViews[FileExplorer.LIST] as? ExplorerProjects)?.projects?.isNotEmpty() == true }
             compose.onNodeWithText("Fixture project").assertIsDisplayed()

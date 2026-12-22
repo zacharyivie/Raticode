@@ -32,6 +32,8 @@ Node step:
 - `message` is required. `subject` names the thing under review, and `approvers` records who should review it.
 - Without `decision-timeout`, the gate waits with no deadline. With one, the deadline produces `timeout` or `reject`, whichever you set.
 - A rejection or timeout is still a successful gate run, with `approved: false`. Branch on `node.step.output.approved` before the guarded step. A route without a condition goes ahead after a rejection too.
+- The compiler warns with `RATTISH_APPROVAL_ROUTE_IGNORES_ANSWER` about a route from a gate that has no condition, or whose `when` doesn't read the gate's own output, and suggests the fix, such as `publish when node.step.output.approved`. An `otherwise` after a route that reads the answer is the rejection branch, so it gets no warning. Neither does `when failed`. *New in Raticode 0.8.0.*
+- On the graph, the first edge you draw from a gate with no routes is saved as `TARGET when node.step.output.approved`, and the second as `TARGET otherwise`. Change either with **Mode** in the route's inspector: **Always**, **When** or **Otherwise**. *New in Raticode 0.8.0.*
 - `notify` is off by default.
 - If the gate is stopped, or its run ends while the decision is pending, the request closes as cancelled. A cancelled request no longer times out and refuses late decisions.
 

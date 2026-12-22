@@ -6,9 +6,16 @@ check compares the account's percent used with the line:
 
 - ``used`` is the highest reading of the window over the last 30 minutes, so a percent that
   flaps by one point (88, 89, 88) doesn't flip starts on and off.
-- Each self-work task already running on the account keeps ``ROOM_PER_TASK`` points of room,
-  for the cost it hasn't reported yet.
-- ``starts = floor((line - used - room * running) / room)``, never below 0.
+- At or ahead of the line (``used >= line``), or at the aim, nothing new starts. The next
+  start is when the line reaches ``used``, the percent used now; at the aim, after the reset.
+  Nothing projects what running work or the user will use before then: an estimate that
+  added room for future use sent an 85% week to the reset (reported 9 December).
+- Behind the line, one task per ``ROOM_PER_TASK`` points under it may run at once, and always
+  one: ``starts = max(1, floor((line - used) / room)) - running``, never below 0. Self-work
+  checks every 2 seconds and readings lag the work, so without this cap every thread would
+  start at once the moment the line passed the reading (a simulated week with 16 threads
+  then ran out at 108-119%). When running work fills that room the plan is BUSY, which
+  clears as work finishes or the line rises, never at the reset.
 
 Only the provider's own percent and reset time are used. Nothing here estimates an allowance
 from token counts: a provider's limit isn't a token count Raticode can know.
@@ -90,7 +97,8 @@ AFTER = " Running work finishes normally."
 
 # Plan states.
 ROOM = "room"  # behind the line: up to ``starts`` tasks may start
-AHEAD = "ahead"  # at or ahead of the line: nothing new starts
+AHEAD = "ahead"  # at or ahead of the line, or at the aim: nothing new starts
+BUSY = "busy"  # behind the line, but running self-work already fills the room under it
 UNKNOWN = "unknown"  # no reading from the last 30 minutes: nothing new starts
 NOT_STARTED = "not_started"  # the window hasn't started: one start begins it
 NO_ALLOWANCE = "no_allowance"  # metered billing: pacing doesn't apply
@@ -127,6 +135,9 @@ class Plan:
     # window's share of the week rather than the week-long line.
     five: Window | None = None
     share: bool = False
+    # The aim the line ends at, and the self-work tasks running on the account (for BUSY).
+    aim: float | None = None
+    running: int = 0
 
     @property
     def held(self) -> bool:
@@ -291,8 +302,8 @@ def plan_window(
         # No reset time: no line to draw. One task at a time starts the window, until
         # it is used up to the aim.
         if used >= target:
-            return Plan(AHEAD, 0, window, used, float(target))
-        return Plan(NOT_STARTED, 0 if running else 1, window, used)
+            return Plan(AHEAD, 0, window, used, float(target), aim=float(target))
+        return Plan(NOT_STARTED, 0 if running else 1, window, used, aim=float(target))
     finish = max(began, window.resets_at - timedelta(hours=lead_hours))
     # (start, percent there) of each line: the window-long one, and with ``start`` the share.
     lines = [(began, 0.0)]
@@ -301,24 +312,30 @@ def plan_window(
     heights = [low + line_at(clock, begin, finish, target - low) for begin, low in lines]
     line = max(heights)
     share = start is not None and heights[-1] >= heights[0] - 1e-9
-    headroom = line - used - room * running
-    starts = max(0, math.floor(headroom / room + 1e-9))
-    if used >= 100:
-        starts = 0
-    if starts == 0 and used <= lines[-1][1] and used < target and not running:
+    aimed = float(target)
+    # Only the percent used now against the line and the aim decides whether pacing holds.
+    behind = line - used > 1e-9 and used < min(aimed, 100.0)
+    if not behind and used <= lines[-1][1] and used < aimed:
         # Nothing used since the line began: a window nobody has used yet (Codex's reset
-        # slides until the first request), or a 5-hour window that has just begun.
-        return Plan(NOT_STARTED, 1, window, used, line, share=share)
-    next_start = None
-    if starts == 0:
-        needed = used + room * (running + 1)
+        # slides until the first request), or a 5-hour window that has just begun. One task
+        # at a time starts it.
+        return Plan(NOT_STARTED, 0 if running else 1, window, used, line, share=share, aim=aimed)
+    if not behind:
+        # At or ahead of the line: work starts again once the line reaches the percent used
+        # now, or after the reset once the aim is reached. Nothing here guesses what running
+        # work or the user will use before then.
         times = [
-            max(clock, begin + (finish - begin) * ((needed - low) / (target - low)))
+            max(clock, begin + (finish - begin) * ((used - low) / (aimed - low)))
             for begin, low in lines
-            if needed <= target and finish > begin and target > low
+            if used < aimed and finish > begin and aimed > low
         ]
         next_start = min(times, default=None)
-    return Plan(ROOM if starts else AHEAD, starts, window, used, line, next_start, share=share)
+        return Plan(AHEAD, 0, window, used, line, next_start, share=share, aim=aimed)
+    # Behind the line: one task per ``room`` points under it may run, and always one.
+    fits = max(1, math.floor((line - used) / room + 1e-9))
+    starts = max(0, fits - running)
+    state = ROOM if starts else BUSY
+    return Plan(state, starts, window, used, line, share=share, aim=aimed, running=running)
 
 
 def paired(window: Window, fives: Sequence[Window]) -> Window | None:
@@ -383,6 +400,9 @@ def _release(found: Plan) -> datetime:
     """When a plan lets work start again, for naming the window that holds longest."""
     if found.starts:
         return datetime.min.replace(tzinfo=UTC)
+    if found.state == BUSY:
+        # Free again as running work finishes, which no reading can time.
+        return datetime.min.replace(tzinfo=UTC) + timedelta(seconds=1)
     if found.next_start_at is not None:
         return found.next_start_at
     if found.state != UNKNOWN and found.window is not None and found.window.resets_at:
@@ -448,7 +468,7 @@ def plan(
             base=base,
         )
         if share_of is not None:
-            found = _after_five_hour_reset(found, share_of, running, target, lead_hours, room)
+            found = _after_five_hour_reset(found, share_of, target)
         else:
             found = replace(found, share=False)
         plans.append(found)
@@ -469,9 +489,7 @@ def plan(
     return binding
 
 
-def _after_five_hour_reset(
-    found: Plan, five: Window, running: int, target: int, lead_hours: int, room: float
-) -> Plan:
+def _after_five_hour_reset(found: Plan, five: Window, target: int) -> Plan:
     """A weekly plan paced beside a 5-hour window, with its next start moved to the next
     5-hour window when that comes first: its share of the week starts from the percent then."""
     found = replace(found, five=five)
@@ -483,15 +501,9 @@ def _after_five_hour_reset(
         return found
     if found.next_start_at is not None and found.next_start_at <= reset:
         return found
-    # The next 5-hour window draws the week's line again from the percent used then: with
-    # nothing running, one task starts it at once.
-    if not running:
-        return replace(found, next_start_at=reset)
-    finish = window.resets_at - timedelta(hours=lead_hours)
-    if finish <= reset or used + room * (running + 1) > target:
-        return replace(found, next_start_at=None)
-    share = room * (running + 1) / (target - used)
-    return replace(found, next_start_at=reset + (finish - reset) * share)
+    # The next 5-hour window draws the week's line again from the percent used then, so
+    # one task starts it at once.
+    return replace(found, next_start_at=reset)
 
 
 # Sentences ---------------------------------------------------------------------------------
@@ -552,22 +564,43 @@ def limit(found: Plan, who: str, zone: tzinfo, clock: datetime) -> tuple[str, st
     line = found.line or 0.0
     window = found.window
     five = found.five
-    if found.next_start_at is not None:
-        then = f" Next start around {_clock_text(found.next_start_at, zone, clock)}"
-        if five is not None and five.resets_at is not None:
-            if same_reset(found.next_start_at, five.resets_at):
-                then += ", when the 5-hour limit resets"
-        then += "."
-    elif window is not None and window.resets_at is not None:
-        then = f" It starts again after the reset at {_clock_text(window.resets_at, zone, clock)}."
-    else:
-        then = ""
-    ahead = used - line
     pace_line = "its pace line for this 5-hour window" if found.share else "its pace line"
+    if found.state == BUSY:
+        count = found.running
+        running = f"the {count} self-work {'task' if count == 1 else 'tasks'} running on it"
+        return "pace_busy", (
+            f"Holding new work: {named} is {percent_text(used)} used, "
+            f"{percent_text(line - used)} under {pace_line} ({percent_text(line)}), and "
+            f"{running} already take that room. More start as running work finishes or the "
+            f"line rises.{AFTER}"
+        )
+    resets = (
+        f" It starts again after the reset at {_clock_text(window.resets_at, zone, clock)}."
+        if window is not None and window.resets_at is not None
+        else ""
+    )
+    if found.aim is not None and used >= found.aim:
+        return "pace", (
+            f"Holding new work: {named} is {percent_text(used)} used, which reaches the aim "
+            f"({percent_text(found.aim)}).{resets}{AFTER}"
+        )
+    if found.next_start_at is not None:
+        then = f" Next start around {_clock_text(found.next_start_at, zone, clock)}, when "
+        if (
+            five is not None
+            and five.resets_at is not None
+            and same_reset(found.next_start_at, five.resets_at)
+        ):
+            then += "the 5-hour limit resets."
+        else:
+            then += f"the line reaches {percent_text(used)}."
+    else:
+        then = resets
+    ahead = used - line
     where = (
         f"{percent_text(ahead)} ahead of {pace_line} ({percent_text(line)})"
         if ahead > 0.05
-        else f"at {pace_line} ({percent_text(line)}) with room kept for running tasks"
+        else f"at {pace_line} ({percent_text(line)})"
     )
     return "pace", f"Holding new work: {named} is {percent_text(used)} used, {where}.{then}{AFTER}"
 

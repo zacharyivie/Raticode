@@ -26,6 +26,27 @@ Fleet targets are desktops, not phones.
 - **Run threads from this desktop**, on a paired desktop's entry, lets that desktop start Rem threads that run on this computer. They pick this computer under **Run on**. Turning this off, revoking that desktop or unpairing it stops any of its tasks still running here.
 - What a paired desktop sends back stays a suggestion here. Proposals from a self-work pass that ran on a paired desktop (through **Run there**) always wait for your review, even with self-work's [auto-approval](../rem/board.md#let-rem-approve-its-own-tickets) on, and name the desktop they came from. New in 0.6.1.
 
+## Suspicious requests lock a desktop's work here
+
+Everything a paired desktop asks this computer to run gets the same check as a paired phone, under the same **Lock a phone that sends a suspicious request** switch (see [Suspicious requests lock the phone](../mobile/pairing.md#suspicious-requests-lock-the-phone)). Before any model sees it, this computer checks, with the same fixed rules:
+
+- Threads it runs here through **Run threads from this desktop**: each message, a new thread's title (its first message's first words), an edited message and an approval's instructions.
+- [Tasks it hands over](#tasks-another-desktop-hands-over): the task's title, its prompt and each check's description.
+- [Work it sends](#work-another-desktop-sends) with its fleet tools or to a project granted under **Desktop work**: each message and job.
+
+The history it compares new requests with is kept for each desktop on its own.
+
+When a request is stopped:
+
+- It never reaches a model, and that desktop is locked until you unlock it. Its threads here can't start or take new messages, and this computer refuses the tasks it hands over and the work it sends under **Desktop work**. Tasks and messages it sent earlier that haven't started yet wait, and start only after you unlock it. It can still read the progress of its work and stop it.
+- The desktop that sent it shows the reason, for example in its thread: *Studio locked the threads this computer runs there: it flagged a request from here as suspicious and stopped it.* A task it handed over says *Studio locked the work this computer sends there*, and one that was waiting there says it's waiting until that computer is unlocked. Each says where to unlock.
+- This computer shows a notice at the top of the window, and **Settings > Devices** shows that desktop as **Locked** with the reason. The desktop log gets an entry naming the desktop and the reason, without the request's text.
+- The request's text is kept for you to review under **Review flagged requests**, stored encrypted in the computer's device records. **Delete these records** removes it.
+
+To unlock, on the computer that stopped it, choose **Unlock…** on that desktop's entry in **Settings > Devices**, then **Unlock computer**. Only you can do this there: Rem, its workers and agent tokens can't unlock a desktop. If you didn't send the request, **Revoke** that desktop instead.
+
+*New in Raticode 0.8.0. Before, threads a paired desktop ran here weren't checked, and neither were the tasks it handed over or the work it sent under **Desktop work**.*
+
 ## Tasks another desktop hands over
 
 A Rem task pinned to this computer from a paired desktop runs here as one of Rem's own tasks, under this computer's worker limit. Only research and conversation tasks are handed over. The queue order, the limit, the check labels and the run limits below are new in 0.6.1.

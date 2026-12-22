@@ -1,5 +1,6 @@
 import { Check, ChevronDown, Copy, FolderOpen, History, Loader2, MoreVertical, Plus, PencilLine, RefreshCw, X } from "lucide-react";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { useCopied } from "../lib/useCopied.js";
 import { LegacyTomlNotice } from "./LegacyTomlWorkflows.jsx";
 import { menuTrigger, PopupMenu } from "./PopupMenu.jsx";
 import RaticodeMark from "./RaticodeMark.jsx";
@@ -8,6 +9,7 @@ import { workflowsForFile } from "../lib/fileInputs.js";
 import { loadProjectLabels, mergeRecentProjects, PROJECT_LABELS_STORAGE_KEY, projectNameFromPath } from "../lib/projects.js";
 import { exactWorkflowRunStopPath, workflowListStatus, workflowRunSummary } from "../lib/workflowRuns.js";
 import { pathKey, samePath, pathValue, withPathValue } from "../lib/workspacePaths.js";
+import { ViewSkeleton } from "./ViewSkeleton.jsx";
 
 const WorkflowListItem = lazy(() => import("./WorkflowListItem.jsx"));
 const CodeFileExplorer = lazy(() => import("./CodeFileExplorer.jsx"));
@@ -22,6 +24,7 @@ export function WorkflowSidebar({
   activeWorkflow,
   activeWorkflowId,
   loading,
+  checking = false,
   runRecords = [],
   runStatesById = {},
   settings,
@@ -65,7 +68,7 @@ export function WorkflowSidebar({
   const [collapsedGroups, setCollapsedGroups] = useState({});
   const [projectMenu, setProjectMenu] = useState(null);
   const projectMenuTriggerRef = useRef(null);
-  const [copiedProjectRoot, setCopiedProjectRoot] = useState("");
+  const { copied: copiedProjectRoot, copy: copyToClipboard } = useCopied({ resetMs: 1400 });
   const [projectLabels, setProjectLabels] = useState(loadProjectLabels);
   const [renamingProjectRoot, setRenamingProjectRoot] = useState("");
   const [projectLabelDraft, setProjectLabelDraft] = useState("");
@@ -93,15 +96,8 @@ export function WorkflowSidebar({
   }, [projectLabels]);
 
   async function copyProjectRoot(root) {
-    try {
-      await navigator.clipboard.writeText(root);
-      setCopiedProjectRoot(root);
-      window.setTimeout(() => setCopiedProjectRoot(""), 1400);
-    } catch {
-      // The menu retains the path as a title so it can still be copied manually.
-      return;
-    }
-    setProjectMenu(null);
+    // When the copy fails, the menu stays open with the path in its title to copy by hand.
+    if (await copyToClipboard(root, root)) setProjectMenu(null);
   }
 
   async function openProjectRoot(root) {
@@ -194,7 +190,7 @@ export function WorkflowSidebar({
             type="button"
             onClick={onRefresh}
           >
-            {loading ? <Loader2 size={18} className="animate-spin" /> : <RefreshCw size={18} />}
+            {loading || checking ? <Loader2 size={18} className="animate-spin" /> : <RefreshCw size={18} />}
           </button>
         </div>
 
@@ -219,7 +215,7 @@ export function WorkflowSidebar({
         </div>
       ) : null}
       <div aria-busy={Boolean(openingProjectRoot)} className="workflow-scrollbar relative min-h-0 flex-1 overflow-hidden pb-3 pt-1">
-        <Suspense fallback={<p role="status" className="p-4 text-sm text-muted">Loading explorer...</p>}>
+        <Suspense fallback={<ViewSkeleton label="Loading the explorer" shape="lines" />}>
         <CodeFileExplorer
             activeFilePath={activeCodePath}
             fileWorkflows={workflowsForFile(workflows, activeWorkflow?.projectRoot)}
@@ -269,6 +265,7 @@ export function WorkflowSidebar({
                   All workflow runs
                 </button>
                 <LegacyTomlNotice files={legacyTomlFiles} onConvert={onConvertLegacyToml} />
+                {checking && workflows.length ? <WorkflowsCheckingMarker /> : null}
               </div>
             }
             workflowsContent={workflowGroups.length ? (
@@ -503,4 +500,14 @@ export function groupWorkflowsByProject(workflows, projectLabels = {}) {
   }
   return [...groups.values()].sort((left, right) =>
     left.name.localeCompare(right.name) || left.root.localeCompare(right.root));
+}
+
+// The list on screen is the last one seen while the backend is asked for a new one.
+function WorkflowsCheckingMarker() {
+  return (
+    <p className="flex items-center gap-1.5 px-2 text-[11px] text-muted" role="status">
+      <Loader2 aria-hidden="true" className="shrink-0 animate-spin motion-reduce:animate-none" size={11} />
+      Checking for new workflows…
+    </p>
+  );
 }

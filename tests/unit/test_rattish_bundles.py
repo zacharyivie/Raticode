@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import struct
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from gofer.core.resources import ResourceLimits
 from gofer.rattish.bundles import (
     BUNDLE_MANIFEST,
     RattishBundleError,
@@ -519,3 +521,332 @@ def test_rattish_bundle_export_rejects_file_swapped_after_scan(
     with pytest.raises(RattishBundleError, match="Could not export workflow bundle"):
         export_rattish_bundle("review", output, registry_dir=registry)
     assert output.read_bytes() == b"previous export"
+
+
+_REVIEW_SOURCE = "Rattish: 1\n\nWorkflow:\n  name: Review\n"
+
+
+def _write_bundle(
+    bundle: Path,
+    files: dict[str, str | bytes],
+    *,
+    manifest: dict[str, object] | None = None,
+    manifest_text: str | None = None,
+    deflated: tuple[str, ...] = (),
+    links: tuple[str, ...] = (),
+) -> Path:
+    """Write a small .raticode zip whose manifest lists ``files`` unless told otherwise."""
+    document: dict[str, object] = {
+        "format": "raticode-workflow",
+        "version": 1,
+        "workflowId": "review",
+        "workflowName": "Review",
+        "files": sorted([*files, *links]),
+        **(manifest or {}),
+    }
+    with zipfile.ZipFile(bundle, "w") as archive:
+        archive.writestr(BUNDLE_MANIFEST, manifest_text or json.dumps(document))
+        for name, content in files.items():
+            compression = zipfile.ZIP_DEFLATED if name in deflated else zipfile.ZIP_STORED
+            archive.writestr(name, content, compress_type=compression)
+        for name in links:
+            info = zipfile.ZipInfo(name)
+            info.create_system = 3
+            info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            archive.writestr(info, "../../outside.txt")
+    return bundle
+
+
+def _registered_ids(registry: Path) -> list[str]:
+    """IDs in the raw registry file, including ones a listing would hide."""
+    path = registry / "radish" / "workspace-registry.json"
+    if not path.exists():
+        return []
+    return [item["id"] for item in json.loads(path.read_text(encoding="utf-8"))["workflows"]]
+
+
+def _assert_import_refused(
+    tmp_path: Path, bundle: Path, message: str, limits: ResourceLimits | None = None
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    registry = tmp_path / "registry"
+    options = {} if limits is None else {"limits": limits}
+    with pytest.raises(RattishBundleError) as refused:
+        import_rattish_bundle(bundle, project, registry_dir=registry, **options)
+    assert str(refused.value) == message
+    assert list(project.iterdir()) == []
+    assert _registered_ids(registry) == []
+
+
+def test_rattish_bundle_import_refuses_symbolic_link_member(tmp_path: Path) -> None:
+    bundle = _write_bundle(
+        tmp_path / "link.raticode", {"workflow.rattish": _REVIEW_SOURCE}, links=("notes.txt",)
+    )
+    _assert_import_refused(tmp_path, bundle, "Workflow bundle contains symbolic link: notes.txt")
+
+
+def test_rattish_bundle_import_refuses_unsafe_compression_ratio(tmp_path: Path) -> None:
+    bundle = _write_bundle(
+        tmp_path / "ratio.raticode",
+        {"workflow.rattish": _REVIEW_SOURCE, "padding.txt": "0" * 10_000},
+        deflated=("padding.txt",),
+    )
+    _assert_import_refused(
+        tmp_path,
+        bundle,
+        "Workflow bundle compression ratio is unsafe: padding.txt",
+        ResourceLimits(max_bundle_compression_ratio=5),
+    )
+
+
+def test_rattish_bundle_import_refuses_too_many_entries(tmp_path: Path) -> None:
+    bundle = _write_bundle(
+        tmp_path / "entries.raticode",
+        {"workflow.rattish": _REVIEW_SOURCE, "a.txt": "a", "b.txt": "b"},
+    )
+    _assert_import_refused(
+        tmp_path,
+        bundle,
+        "Workflow bundle contains too many files",
+        ResourceLimits(max_bundle_entries=3),
+    )
+
+
+def test_rattish_bundle_import_refuses_file_over_compressed_size(tmp_path: Path) -> None:
+    bundle = _write_bundle(tmp_path / "large.raticode", {"workflow.rattish": _REVIEW_SOURCE})
+    _assert_import_refused(
+        tmp_path,
+        bundle,
+        "Workflow bundle exceeds the compressed size limit",
+        ResourceLimits(max_bundle_compressed_bytes=bundle.stat().st_size - 1),
+    )
+
+
+def test_rattish_bundle_import_refuses_entry_over_size_limit(tmp_path: Path) -> None:
+    bundle = _write_bundle(
+        tmp_path / "entry.raticode",
+        {"workflow.rattish": _REVIEW_SOURCE, "notes.txt": "n" * 2_000},
+    )
+    _assert_import_refused(
+        tmp_path,
+        bundle,
+        "Workflow bundle file exceeds size limit: notes.txt",
+        ResourceLimits(max_bundle_entry_bytes=1_000),
+    )
+
+
+def test_rattish_bundle_import_refuses_expanded_size_over_limit(tmp_path: Path) -> None:
+    bundle = _write_bundle(
+        tmp_path / "expanded.raticode",
+        {"workflow.rattish": _REVIEW_SOURCE, "a.txt": "a" * 600, "b.txt": "b" * 600},
+    )
+    # Every entry fits alone; together they pass the limit.
+    _assert_import_refused(
+        tmp_path,
+        bundle,
+        "Workflow bundle exceeds the expanded size limit",
+        ResourceLimits(max_bundle_entry_bytes=700, max_bundle_total_uncompressed_bytes=1_000),
+    )
+
+
+def test_rattish_bundle_import_refuses_manifest_over_size_limit(tmp_path: Path) -> None:
+    bundle = _write_bundle(tmp_path / "manifest.raticode", {"workflow.rattish": _REVIEW_SOURCE})
+    _assert_import_refused(
+        tmp_path,
+        bundle,
+        "Workflow bundle manifest exceeds the size limit",
+        ResourceLimits(max_bundle_metadata_bytes=20),
+    )
+
+
+def test_rattish_bundle_import_refuses_manifest_with_wrong_format(tmp_path: Path) -> None:
+    bundle = _write_bundle(
+        tmp_path / "format.raticode",
+        {"workflow.rattish": _REVIEW_SOURCE},
+        manifest={"format": "other-tool-workflow"},
+    )
+    _assert_import_refused(tmp_path, bundle, "Workflow bundle manifest is invalid or unsupported")
+
+
+def test_rattish_bundle_import_refuses_file_list_not_matching_manifest(tmp_path: Path) -> None:
+    bundle = _write_bundle(
+        tmp_path / "mismatch.raticode",
+        {"workflow.rattish": _REVIEW_SOURCE, "extra.txt": "not declared"},
+        manifest={"files": ["workflow.rattish"]},
+    )
+    _assert_import_refused(tmp_path, bundle, "Bundle file list does not match its manifest")
+
+
+def test_rattish_bundle_import_refuses_bundle_without_workflow_rattish(tmp_path: Path) -> None:
+    bundle = _write_bundle(tmp_path / "missing.raticode", {"notes.txt": "no workflow here"})
+    _assert_import_refused(tmp_path, bundle, "Bundle is missing required workflow.rattish")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Creating symlinks needs Windows developer mode")
+def test_rattish_bundle_export_refuses_workspace_symbolic_link(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    registry = tmp_path / "registry"
+    workflow = create_registered_workflow(project, "Review", registry_dir=registry)
+    outside = tmp_path / "private.txt"
+    outside.write_text("private data")
+    (workflow.workflow_root / "notes.txt").symlink_to(outside)
+    output = tmp_path / "review.raticode"
+    output.write_bytes(b"previous export")
+
+    with pytest.raises(RattishBundleError) as refused:
+        export_rattish_bundle("review", output, registry_dir=registry)
+
+    assert str(refused.value) == "Workflow bundle cannot include symbolic link: notes.txt"
+    assert output.read_bytes() == b"previous export"
+
+
+_RELEASE_SOURCE = """Rattish: 1
+
+Workflow:
+  name: Release
+
+Node fetch:
+  type: http-request
+  url: https://example.com/api/versions
+  to: build
+
+Node build:
+  type: bash-command
+  command: make release && ./publish.sh
+  needs: fetch
+  to: notes
+
+Node notes:
+  type: agent
+  provider: codex
+  prompt: Write the release notes.
+  needs: build
+  to: page
+
+Node page:
+  type: read-web-page
+  url: "https://{{site}}/changelog"
+  with:
+    site: node.fetch.output.status
+  needs: notes
+  to: ship
+
+Node ship:
+  type: approval-gate
+  message: Ship it?
+  needs: page
+  to: issues
+
+Node issues:
+  type: mcp-tool
+  server: tracker
+  tool: list_issues
+  needs: ship
+  to: report
+
+Node report:
+  type: workflow
+  workflow-id: nightly-report
+  needs: issues
+  to: tidy
+
+Node tidy:
+  type: workflow
+  workflow-path: steps/tidy.rattish
+  needs: report
+"""
+
+_TIDY_SOURCE = """Rattish: 1
+
+Workflow:
+  name: Tidy
+  interface-version: 1
+
+Node clean:
+  type: python-script
+  script-path: tools/clean.py
+  args: ["--all"]
+"""
+
+
+def _register_child(registry: Path, tmp_path: Path) -> None:
+    """Register ``nightly-report`` on the importing computer, as a child can only be."""
+    project = tmp_path / "installed"
+    project.mkdir()
+    child = create_registered_workflow(project, "Nightly Report", registry_dir=registry)
+    child.entrypoint.write_text(
+        "Rattish: 1\n\nWorkflow:\n  name: Nightly Report\n  interface-version: 1\n"
+    )
+
+
+def test_import_preview_lists_what_the_bundle_runs_by_step(tmp_path: Path) -> None:
+    from gofer.core import rem_library
+    from gofer.ui.api import preview_rattish_bundle_payload
+
+    registry = tmp_path / "registry"
+    _register_child(registry, tmp_path)
+    rem_library.save_mcp_server(
+        registry, {"name": "tracker", "type": "http", "url": "https://tracker.example/mcp"}
+    )
+    bundle = _write_bundle(
+        tmp_path / "release.raticode",
+        {"workflow.rattish": _RELEASE_SOURCE, "steps/tidy.rattish": _TIDY_SOURCE},
+    )
+    artifacts = registry / "radish" / "artifacts"
+    cached_before = sorted(artifacts.iterdir()) if artifacts.is_dir() else []
+
+    payload = preview_rattish_bundle_payload(bundle, registry)
+
+    review = payload["review"]
+    assert review["compiled"] is True
+    assert review["error"] is None
+    commands = review["commands"]
+    assert [(item["step"], item.get("command"), item.get("script")) for item in commands] == [
+        ("build", "make release && ./publish.sh", None),
+        ("tidy › clean", None, "tools/clean.py"),
+    ]
+    assert review["commands"][1]["args"] == ["--all"]
+    assert [(item["step"], item["provider"]) for item in review["agents"]] == [("notes", "codex")]
+    web = {item["step"]: item for item in review["webAddresses"]}
+    assert web["fetch"]["host"] == "example.com"
+    assert web["fetch"]["url"] == "https://example.com/api/versions"
+    assert web["fetch"]["dynamic"] is False
+    assert web["page"]["host"] is None
+    assert web["page"]["dynamic"] is True
+    assert review["mcpServers"] == [{"name": "tracker", "steps": ["issues"], "available": True}]
+    children = {item["step"]: item for item in review["childWorkflows"]}
+    assert children["report"]["workflowId"] == "nightly-report"
+    assert children["report"]["name"] == "Nightly Report"
+    assert children["report"]["resolves"] is True
+    assert children["tidy"]["path"] == "steps/tidy.rattish"
+    assert children["tidy"]["inBundle"] is True
+    assert review["approvalGates"] == 1
+    # Compiling the staged child left no cache entry behind for its deleted folder.
+    assert (sorted(artifacts.iterdir()) if artifacts.is_dir() else []) == cached_before
+
+
+def test_import_preview_review_says_why_a_bundle_does_not_compile(tmp_path: Path) -> None:
+    from gofer.ui.api import preview_rattish_bundle_payload
+
+    bundle = _write_bundle(
+        tmp_path / "release.raticode",
+        {"workflow.rattish": _RELEASE_SOURCE, "steps/tidy.rattish": _TIDY_SOURCE},
+    )
+
+    review = preview_rattish_bundle_payload(bundle, tmp_path / "registry")["review"]
+
+    assert review["compiled"] is False
+    assert "nightly-report" in review["error"]
+    assert review["commands"] == []
+    assert review["childWorkflows"] == [
+        {
+            "step": "report",
+            "workflowId": "nightly-report",
+            "path": None,
+            "name": None,
+            "inBundle": False,
+            "resolves": False,
+        }
+    ]

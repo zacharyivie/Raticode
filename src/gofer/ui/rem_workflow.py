@@ -20,14 +20,16 @@ from uuid import uuid4
 
 import anyio
 
-from gofer.ui.rem_home import MAX_FOLLOW_UPS, follow_up_prompt, queue_user_message
+from gofer.core.sqlite_busy import read_only_store
+from gofer.ui.rem_home import queue_user_message
 from gofer.ui.rem_home_models import ACTIVE, RemConflict, now
-from gofer.ui.rem_home_store import NEWEST_RUN, RemHomeStore
+from gofer.ui.rem_home_store import NEWEST_RUN, RemHomeStore, with_internals
+from gofer.ui.rem_home_tasks import MAX_FOLLOW_UPS, follow_up_prompt
 
 # How often a waiting node checks Rem's store.
 POLL_SECONDS = 0.5
 # How long a node waits for Rem to come back before it gives up. A backend
-# restarting takes a few seconds; Rem's lease lasts 15 seconds after its last check.
+# restarting takes a few seconds; Rem's lease lasts 15 seconds after its last renewal.
 ABSENT_GRACE_SECONDS = 60.0
 # The most of a worker's final answer a task node passes on.
 RESULT_LIMIT = 20000
@@ -87,12 +89,11 @@ def task_worker_provider(data_dir: Path, task_id: str | None = None) -> str | No
     Reads Rem's store without opening it for writing, so the Triggers section can ask
     while it polls. None when Rem has never been used in ``data_dir`` or can't be read.
     """
-    path = data_dir / STORE_FILE
-    if not path.is_file():
-        return None
     try:
-        db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
+        db = read_only_store(data_dir / STORE_FILE, timeout=2)
     except sqlite3.Error:
+        return None
+    if db is None:
         return None
     try:
         row = db.execute("SELECT body FROM settings WHERE key='config'").fetchone()
@@ -370,7 +371,7 @@ def start_task(
             (task_id, *sorted(ACTIVE)),
         ).fetchone()
         if active:
-            run = json.loads(active[0])
+            run = with_internals(db, json.loads(active[0]))
             started_by = run.get("workflow_origin") or {}
             if (
                 run["state"] != "cancelling"
@@ -385,7 +386,8 @@ def start_task(
         previous = db.execute(
             "SELECT body FROM runs WHERE task=? ORDER BY " + NEWEST_RUN + " LIMIT 1", (task_id,)
         ).fetchone()
-        old_run = json.loads(previous[0]) if previous else {}
+        # Whole: a retried review refreshes the run's saved config (begin_cycle).
+        old_run = with_internals(db, json.loads(previous[0])) if previous else {}
         if (
             not extra
             and store.interrupted_review(old_run)

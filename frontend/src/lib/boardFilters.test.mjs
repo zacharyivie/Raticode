@@ -22,6 +22,13 @@ test("each board keeps its own filters across a reload", () => {
   assert.deepEqual(loadBoardFilters(other("new"), OTHER, storage), OTHER, "a board never filtered starts with everything");
 });
 
+test("the Proposed view is kept like the Board and People views", () => {
+  const storage = memory();
+  saveBoardFilters(GLOBAL_BOARD, { ...GLOBAL_BOARD_FILTERS, view: "proposed" }, GLOBAL_BOARD_FILTERS, storage);
+  assert.equal(loadBoardFilters(GLOBAL_BOARD, GLOBAL_BOARD_FILTERS, storage).view, "proposed");
+  assert.deepEqual(resetFilters({ ...GLOBAL_BOARD_FILTERS, view: "proposed", owner: "rem" }, GLOBAL_BOARD_FILTERS, GLOBAL_FILTER_KEYS), { ...GLOBAL_BOARD_FILTERS, view: "proposed" }, "Clear filters keeps the view");
+});
+
 test("a board back at its defaults is removed from storage", () => {
   const storage = memory();
   saveBoardFilters(GLOBAL_BOARD, { ...GLOBAL_BOARD_FILTERS, closed: true }, GLOBAL_BOARD_FILTERS, storage);

@@ -2,6 +2,7 @@
 // replies under it) listed like Rem threads are, newest activity first. The desktop works out
 // the list (rem_chat_replies.conversation_threads); this groups it and finds a thread's
 // messages among those the chat has loaded.
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { replyGroups } from "./remHome.js";
 import { remById } from "./rems.js";
 
@@ -104,9 +105,46 @@ export function toggleConversationGroup(collapsed, name, storage = globalThis.wi
 // isn't loaded yet.
 export function conversationThreadMessages(rootId, messages = [], extras = []) {
   if (!rootId) return [];
-  const { byId, members } = replyGroups(messages, extras);
+  return groupMessages(rootId, replyGroups(messages, extras));
+}
+
+function groupMessages(rootId, { byId, members }) {
   const root = byId.get(rootId);
   return root ? [root, ...(members.get(rootId) || [])] : [];
+}
+
+// Older desktops give only a count. The root comes first, then the listed replies.
+// Local drafts and failed sends don't count toward the selected sequence.
+export function conversationReadTarget(thread, messages) {
+  const sent = messages.filter(message => !message.pending && !message.failed);
+  return thread.latest_id ? sent.find(message => message.id === thread.latest_id) : sent[thread.replies || 0];
+}
+
+// A listed thread's first message as the list already knows it, shown while the thread's
+// messages are read: who started it and its first line (the title, unless renamed). It is
+// `pending`, so it offers no Reply until the real message arrives.
+export function threadPreviewMessage(thread) {
+  const started = String(thread?.started_by || "");
+  return {
+    id: String(thread?.id || ""),
+    role: started === "user" ? "user" : "assistant",
+    ...(started && started !== "user" ? { rem_id: started } : {}),
+    body: thread?.renamed ? "" : String(thread?.title || ""),
+    pending: true,
+    preview: true,
+  };
+}
+
+// The line above a self-work thread's first message, such as "Self-work · Improve UX quality",
+// or "" for any other message. Self-work puts each objective's tasks in one thread and marks
+// its first message with self_work_thread (rem_chat_replies.self_work_root). The name is the
+// thread's in the Conversations list, so a rename shows, else the one the message carries.
+const SELF_WORK_LINE = "Self-work";
+export function selfWorkLine(message, threads = []) {
+  if (!message?.self_work_thread || (message.reply_root && message.reply_root !== message.id)) return "";
+  const listed = (threads || []).find(thread => thread?.id === message.id)?.title;
+  const name = String(listed || message.thread_title || "").trim();
+  return name ? `${SELF_WORK_LINE} · ${name}` : SELF_WORK_LINE;
 }
 
 // The IDs (their first messages) of the unread conversation threads, so the chat can mark
@@ -114,26 +152,78 @@ export function conversationThreadMessages(rootId, messages = [], extras = []) {
 export const unreadThreadIds = (threads = []) => new Set((threads || []).filter(thread => thread?.id && thread.unread).map(thread => thread.id));
 
 // The unread conversation threads that reading their replies in the chat marks read: those in
-// [shown] (replies open and on screen) while [looking] (the window visible and focused). [seen]
+// [shown] (root ID to visible reply ID) while [looking] (the window visible and focused). [seen]
 // maps a thread to the newest message (seq) this chat already counted for it, and is updated
 // here: a thread seen read at a seq counts as seen, so one request goes per new message and
 // "Mark as unread" from the pane sticks until the next one.
-export function threadsReadInChat(threads = [], shown = new Set(), seen = new Map(), looking = false) {
+export function threadsReadInChat(threads = [], shown = new Map(), seen = new Map(), looking = false, groups) {
   const marks = [];
   for (const thread of threads) {
     if (!thread?.id) continue;
     const seq = Number(thread.seq) || 0;
     if (!thread.unread) { seen.set(thread.id, seq); continue; }
     if (!looking || !shown.has(thread.id) || seen.get(thread.id) === seq) continue;
+    const target = thread.latest_id || (groups && conversationReadTarget(thread, groupMessages(thread.id, groups))?.id);
+    if (!target || shown.get(thread.id) !== target) continue;
     seen.set(thread.id, seq);
-    marks.push(thread.id);
+    marks.push(thread);
   }
   return marks;
+}
+
+// Both the chat and the pane can reuse rendered Markdown until a ticket source changes.
+export function useConversationTickets({ olderTickets, taskTickets, chatTickets }) {
+  return useMemo(() => ({ ...olderTickets, ...taskTickets, ...chatTickets }), [olderTickets, taskTickets, chatTickets]);
+}
+
+// The app passes a new function on every render. Keep the callback stable for Markdown
+// while opening links with the latest handler.
+export function useConversationLink(onOpenLink) {
+  const openLinkRef = useRef(onOpenLink);
+  useLayoutEffect(() => { openLinkRef.current = onOpenLink; }, [onOpenLink]);
+  return useCallback(href => openLinkRef.current?.(href), []);
 }
 
 // Whether the person can be reading the chat: its window is visible and has the focus.
 export function windowAttentive(doc = globalThis.document) {
   return Boolean(doc) && doc.visibilityState !== "hidden" && doc.hasFocus?.() !== false;
+}
+
+// Changes each time the window is shown, hidden, focused or left, so what depends on whether
+// the person can see the chat (windowAttentive) is worked out again.
+export function useWindowAttention() {
+  const [count, setCount] = useState(0);
+  useEffect(() => {
+    const update = () => setCount(current => current + 1);
+    window.addEventListener("focus", update);
+    window.addEventListener("blur", update);
+    document.addEventListener("visibilitychange", update);
+    return () => {
+      window.removeEventListener("focus", update);
+      window.removeEventListener("blur", update);
+      document.removeEventListener("visibilitychange", update);
+    };
+  }, []);
+  return count;
+}
+
+// A visible group or its first line alone doesn't mean the reply at the read sequence is visible.
+export function useConversationVisibility(container, root, messageId, onSeen) {
+  useEffect(() => {
+    if (!onSeen || !messageId || !container.current) return;
+    if (typeof IntersectionObserver === "undefined") {
+      onSeen(root, messageId);
+      return () => onSeen(root, undefined);
+    }
+    const row = [...container.current.querySelectorAll("[data-message-id]")].find(node => node.dataset.messageId === messageId);
+    if (!row) return;
+    let active = true;
+    const observer = new IntersectionObserver(entries => {
+      if (active) onSeen(root, entries.at(-1).isIntersecting ? messageId : undefined);
+    });
+    observer.observe(row);
+    return () => { active = false; observer.disconnect(); onSeen(root, undefined); };
+  }, [container, root, messageId, onSeen]);
 }
 
 // Whether the thread's root needs loading before its messages can show.

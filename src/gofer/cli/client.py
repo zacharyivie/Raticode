@@ -1,7 +1,7 @@
 """Shared client core for CLI commands that talk to a local Raticode backend.
 
-Resource commands (``Raticode rem …``, ``Raticode kanban …``, ``Raticode org …`` and
-so on) build on this module instead of opening the backend's stores directly, so the
+Resource commands (``Raticode rem …``, ``Raticode tickets …``, ``Raticode rattish …``
+and so on) build on this module instead of opening the backend's stores directly, so the
 backend stays the only writer. The interface below is stable; add to it rather than
 changing existing names or signatures.
 
@@ -141,6 +141,14 @@ ENDPOINT_FILE_NAME = "endpoint.json"
 TOKEN_FILE_NAME = "owner-token"
 DEFAULT_URL = "http://127.0.0.1:8765"
 CLI_BACKEND_DOCS_URL = "https://raticode.dev/docs/reference/cli#talk-to-a-running-backend"
+# Why a command found no backend from inside a Rem turn, and what works there instead.
+AGENT_TURN_UNREACHABLE = (
+    "This Rem turn can't reach Raticode's backend: worker turns get no backend address "
+    "or token, and a sandboxed shell has no network. The rem, tickets, usage, api and "
+    "selfwork commands don't work from this turn; use what the task's prompt and its MCP "
+    "tools give you instead. `Raticode rattish docs` and `Raticode rattish check` work "
+    "offline."
+)
 
 MAX_TOKEN_BYTES = 4096
 MAX_ENDPOINT_FILE_BYTES = 65536
@@ -558,10 +566,6 @@ def discover_endpoint(
     )
 
 
-def _write_private(path: Path, content: str) -> None:
-    replace_file(path, content.encode("utf-8"))
-
-
 def write_api_files(
     data_dir: Path | str,
     *,
@@ -580,7 +584,7 @@ def write_api_files(
     files.directory.mkdir(parents=True, exist_ok=True)
     if sys.platform != "win32":
         os.chmod(files.directory, 0o700)
-    _write_private(files.token_file, token + "\n")
+    replace_file(files.token_file, (token + "\n").encode("utf-8"))
     base = _normalize_url(url, "write_api_files")
     parts = urlsplit(base)
     payload: dict[str, Any] = {
@@ -595,7 +599,7 @@ def write_api_files(
         payload["proof"] = 1
     if socket_path:
         payload["socket"] = socket_path
-    _write_private(files.endpoint_file, json.dumps(payload, indent=2) + "\n")
+    replace_file(files.endpoint_file, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
     return files
 
 
@@ -688,6 +692,7 @@ def _with_query(path: str, query: Mapping[str, Any] | None) -> str:
 _DEDUPING_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("POST", re.compile(r"/api/rem/messages")),
     ("POST", re.compile(r"/api/rem/tasks")),
+    ("POST", re.compile(r"/api/rem/tasks/archive")),
     ("PATCH", re.compile(r"/api/rem/tasks/[^/]+")),
     ("DELETE", re.compile(r"/api/rem/tasks/[^/]+")),
     ("POST", re.compile(r"/api/rem/tasks/[^/]+/(run|pause)")),
@@ -701,7 +706,7 @@ _TASK_WORKFLOW = re.compile(r"/api/rem/tasks/[^/]+/workflow")
 def dedupes_request_id(method: str, path: str, body: Any = None) -> bool:
     """Whether the backend deduplicates this request on its ``request_id``.
 
-    True for Rem's messages, tasks (create, edit, run, pause, delete), run controls
+    True for Rem's messages, tasks (create, edit, run, pause, delete, archive), run controls
     and thread messages, and for the Kanban's ticket ``create`` and ``comment``. Other
     endpoints ignore ``request_id``, so resending them could repeat the work.
     """
@@ -1049,7 +1054,11 @@ class ApiClient:
             "Raticode docs), or point RATICODE_URL at a running backend."
         )
         desktop = self._desktop_hint()
-        if desktop:
+        if self.endpoint.source == "default" and in_agent_session():
+            # A worker turn gets no backend address or token, and a sandboxed shell has
+            # no network: starting a second backend from inside the turn won't help.
+            hint = AGENT_TURN_UNREACHABLE
+        elif desktop:
             hint = desktop
         elif self.endpoint.pid is not None and not _pid_alive(self.endpoint.pid):
             hint = (

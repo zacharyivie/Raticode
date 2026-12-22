@@ -25,6 +25,7 @@ from gofer.rattish.run_service import RattishRunResult, run_rattish_file
 from gofer.rattish.trigger_service import TriggerEngine, TriggerRun
 from gofer.ui import ticket_patch, worktree_setup
 from tests.helpers.git import git
+from tests.helpers.sandbox_probes import bubblewrap_starts
 from tests.unit.test_rattish_triggers import START, Clock, _settled
 
 ENV = {
@@ -79,13 +80,6 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     git(root, "add", "-A")
     git(root, "commit", "-qm", "base")
     return root
-
-
-@pytest.fixture
-def data_dir(tmp_path: Path) -> Path:
-    path = tmp_path / "data"
-    path.mkdir()
-    return path
 
 
 _FAKE_CLAUDE = """#!{python}
@@ -907,18 +901,7 @@ def test_the_step_git_folders_are_enough_to_commit_and_nothing_more(
     _finish_step(env, repo, planned)
 
 
-def _bubblewrap_starts() -> bool:
-    if not sys.platform.startswith("linux") or shutil.which("bwrap") is None:
-        return False
-    probe = subprocess.run(
-        ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true"],
-        capture_output=True,
-        check=False,
-    )
-    return probe.returncode == 0
-
-
-@pytest.mark.skipif(not _bubblewrap_starts(), reason="needs bubblewrap that can start here")
+@pytest.mark.skipif(not bubblewrap_starts(), reason="needs bubblewrap that can start here")
 def test_a_sandboxed_step_commits_on_its_run_branch_but_cannot_move_main(
     repo: Path, data_dir: Path
 ) -> None:

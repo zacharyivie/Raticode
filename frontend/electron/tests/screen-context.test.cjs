@@ -73,7 +73,7 @@ test("each desktop is described honestly: a list, the Wayland portal, X11 inside
   assert.deepEqual(captureSupport({ platform: "darwin", env: {} }), { kind: "list" });
   assert.deepEqual(captureSupport({ platform: "linux", env: { DISPLAY: ":0" } }), { kind: "list" });
   assert.deepEqual(captureSupport({ platform: "linux", env: { WAYLAND_DISPLAY: "wayland-0" } }), { kind: "portal" });
-  assert.deepEqual(captureSupport({ platform: "linux", env: { XDG_SESSION_TYPE: "wayland" }, ozonePlatform: "x11" }), { kind: "xwayland" });
+  assert.deepEqual(captureSupport({ platform: "linux", env: { XDG_SESSION_TYPE: "wayland" }, ozone: "x11" }), { kind: "xwayland" });
   assert.deepEqual(captureSupport({ platform: "freebsd", env: {} }), { kind: "unsupported" });
 });
 

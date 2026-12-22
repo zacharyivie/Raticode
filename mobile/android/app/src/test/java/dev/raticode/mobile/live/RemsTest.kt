@@ -7,6 +7,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.random.Random
 
 class RemsTest {
     private val rems = listOf(Rems.DEFAULT, RemPerson("hamtaro-1a2b", "Hamtaro", "amber"), RemPerson("pax-9f00", "Pax", "teal"))
@@ -43,6 +44,124 @@ class RemsTest {
     fun onlyAnAutomaticRouteShowsTheNote() {
         assertEquals("Auto-routed to Hamtaro", Rems.routedNote(listOf("hamtaro-1a2b"), true, rems))
         assertEquals("", Rems.routedNote(listOf("hamtaro-1a2b"), false, rems))
+        assertEquals("Auto-routed to Hamtaro, the first Rem with this project; Rem couldn't decide",
+            Rems.routedNote(listOf("hamtaro-1a2b"), true, rems, routeGuess = true))
+        assertEquals("Sent to Pax by you", Rems.routedNote(listOf("pax-9f00"), false, rems, sentByYou = true))
+        assertEquals("Sent to Rem by you", Rems.routedNote(listOf("rem"), false, rems, sentByYou = true))
+    }
+
+    @Test
+    fun sendToListsTheOtherRemsAndSendsTheSameActionAsTheProtocolFixture() {
+        // As the desktop sends the chat: a guessed route to Hamtaro, one you sent to Pax, and one you named the Rem in.
+        val home = DesktopViews.parse("rem.home", JSONObject().put("send_to", true)
+            .put("rems", JSONArray().put(JSONObject().put("id", "hamtaro-1a2b").put("name", "Hamtaro").put("picture", "amber"))
+                .put(JSONObject().put("id", "pax-9f00").put("name", "Pax").put("picture", "teal")))
+            .put("messages", JSONArray()
+                .put(JSONObject().put("id", "guessed").put("role", "user").put("body", "Fix the build").put("read", true)
+                    .put("routed_to", JSONArray().put("hamtaro-1a2b")).put("auto_routed", true).put("route_guess", true))
+                .put(JSONObject().put("id", "sent").put("role", "user").put("body", "Check the login").put("read", true)
+                    .put("routed_to", JSONArray().put("pax-9f00")).put("sent_by_you", true))
+                .put(JSONObject().put("id", "named").put("role", "user").put("body", "@Pax hi").put("read", true)
+                    .put("routed_to", JSONArray().put("pax-9f00"))))) as RemHome
+        assertTrue(home.sendTo)
+        val (guessed, sent, named) = home.messages
+        assertTrue(guessed.routeGuess && !guessed.sentByYou && sent.sentByYou)
+        assertEquals(listOf("Rem", "Pax"), Rems.sendToChoices(guessed, home).map { it.name })
+        assertEquals(listOf("Rem", "Hamtaro"), Rems.sendToChoices(sent, home).map { it.name })
+        // No note, no Send to…; and an older desktop can't take it.
+        assertTrue(Rems.sendToChoices(named, home).isEmpty())
+        assertTrue(Rems.sendToChoices(guessed, home.copy(sendTo = false)).isEmpty())
+        // src/gofer/devices/protocol/v2/fixtures/desktop.action.rem-send-to.json
+        assertEquals("rem.send_to", RemHome.SEND_TO)
+        assertEquals("""{"message_id":"guessed","rem_id":"pax-9f00"}""", Rems.sendToParams(guessed, "pax-9f00").toString())
+        assertTrue(RemHome.SEND_TO in DesktopViews.ACTIONS && RemHome.SEND_TO !in DesktopViews.READS)
+        assertEquals("rem.home", DesktopViews.key(RemHome.SEND_TO, JSONObject()))
+    }
+
+    @Test
+    fun initialPictureUsesAnAvailableColourForBothFurAndBackground() {
+        val row = JSONObject().put("id", "pax").put("name", "Pax")
+        val listing = JSONObject().put("rems", JSONArray().put(row)).put("picture_parts_version", 1)
+            .put("pictures", JSONArray(listOf("mint", "rem", "rose", "sky")))
+        for (colour in listOf(null, "rem", "mint", "sky")) {
+            row.put("picture", colour)
+            val view = Rems.parseSettings(listing)
+            assertEquals(listOf("rose", "sky"), view.pictures)
+            val expected = if (colour == "sky") "sky" else "rose"
+            assertEquals(RemPictureParts("cheerful", "round", expected, expected),
+                view.initialPicture(view.rems.single().person.picture))
+        }
+        val unknown = Rems.parseSettings(listing.put("pictures", JSONArray().put("mint")))
+        assertEquals(Rems.pictureColours, unknown.pictures)
+        assertEquals("teal", unknown.initialPicture("mint").background)
+    }
+
+    @Test
+    fun onlyALiveVersionOneListingAllowsTheFirstCustomPicture() {
+        val body = """{"rems":[{"id":"rem","name":"Rem","picture":"rem"}],"picture_parts_version":1}"""
+        val listing = JSONObject(body)
+        val supported = Rems.parseSettings(listing)
+        assertTrue(supported.rems.single().person.isDefault)
+        assertTrue(supported.supportsPictureParts)
+        val draft = RemPictureParts("curious", "folded", "amber", "sky")
+        val add = supported.pictureChange("rose", draft, Rems.newRemName("Pax", ""))!!
+        assertEquals("Pax", add.getString("name"))
+        assertEquals("amber", add.getString("picture"))
+        assertEquals(draft, RemPictureParts.parse(add))
+
+        val cached = SavedViews.parse(mapOf(Rems.READ to SavedViews.Entry(123, body)))[Rems.READ] as RemsSettings
+        assertFalse(cached.supportsPictureParts)
+        assertNull(cached.pictureChange("teal", draft))
+
+        // Even an existing custom picture tells us nothing about the current desktop's write support.
+        listing.getJSONArray("rems").put(add.put("id", "pax"))
+        for (version in listOf(null, JSONObject.NULL, 0, 2, "1", true, 1.5)) {
+            val view = Rems.parseSettings(listing.put("picture_parts_version", version))
+            assertFalse(view.supportsPictureParts)
+            assertEquals(8, view.pictures.size)
+            assertEquals(draft, view.rems.last().person.pictureParts)
+            assertEquals("""{"picture":"rose"}""", view.pictureChange("rose").toString())
+            assertNull(view.pictureChange("rose", draft))
+        }
+        assertEquals(draft, RemPictureParts.parse(supported.pictureChange("rose", draft)!!))
+    }
+
+    @Test
+    fun eachRemsRetryBlockedTasksSwitchIsReadOnlyFromDesktopsThatSendIt() {
+        val view = Rems.parseSettings(JSONObject("""{"rems":[
+            {"id":"rem","name":"Rem","self_work":{"enabled":true,"retry_blocked":true}},
+            {"id":"pax","name":"Pax","self_work":{"enabled":false,"retry_blocked":false}},
+            {"id":"kit","name":"Kit","self_work":{"enabled":false}}]}"""))
+        assertEquals(listOf(true, false, null), view.rems.map { it.retryBlocked })
+    }
+
+    @Test
+    fun picturePartsRoundTripThroughSettingsChatAndBoardAndColourChangesKeepOtherChoices() {
+        val file = java.io.File("../../../src/gofer/devices/protocol/v2/fixtures/desktop.action.rem-rems-change.json")
+        val row = JSONObject(file.readText()).getJSONObject("payload").getJSONObject("params").put("id", "ham")
+        val listing = JSONObject().put("rems", JSONArray().put(row)).put("picture_parts_version", 1)
+        val view = Rems.parseSettings(listing)
+        val person = view.rems.single().person
+        val parts = RemPictureParts("curious", "folded", "amber", "sky")
+        assertEquals(parts, person.pictureParts)
+        val change = view.pictureChange(person.picture, parts.copy(fur = "lime"))!!
+        assertEquals("lime", change.getString("picture"))
+        assertEquals(parts.copy(fur = "lime"), RemPictureParts.parse(change))
+        assertEquals(parts, person.pictureParts)
+
+        listing.put("rems_former", JSONObject().put("old", row))
+        val home = DesktopViews.parse("rem.home", listing) as RemHome
+        assertEquals(person, home.rems.last())
+        assertEquals(parts, home.remsFormer.getValue("old").pictureParts)
+        val board = Kanban.parseBoard(JSONObject().put("participants", JSONArray().put(row.put("participant_id", "ham"))))
+        assertEquals(person, board.participants.single().person)
+
+        row.getJSONObject("picture_parts").put("version", 2)
+        assertNull(Rems.parseSettings(listing).rems.single().person.pictureParts)
+        row.remove("picture_parts")
+        val old = Rems.parseSettings(listing).rems.single().person
+        assertNull(old.pictureParts)
+        assertEquals("""{"picture":"rose"}""", view.pictureChange("rose").toString())
     }
 
     @Test
@@ -166,9 +285,9 @@ class RemsTest {
     @Test
     fun thePickerListsRemFirstOnlyWithAddedRemsOnADesktopThatHasThem() {
         val listed = listOf(RemPerson("pax-9f00", "Pax", "teal"), Rems.DEFAULT, RemPerson("gone-1", "Juno", "slate", removed = true))
-        assertEquals(listOf("rem", "pax-9f00"), Rems.objectiveChoices(listed, desktopRems = true).map { it.id })
-        assertEquals(emptyList<RemPerson>(), Rems.objectiveChoices(listed, desktopRems = false))
-        assertEquals(emptyList<RemPerson>(), Rems.objectiveChoices(listOf(Rems.DEFAULT), desktopRems = true))
+        assertEquals(listOf("rem", "pax-9f00"), Rems.choices(listed, desktopRems = true).map { it.id })
+        assertEquals(emptyList<RemPerson>(), Rems.choices(listed, desktopRems = false))
+        assertEquals(emptyList<RemPerson>(), Rems.choices(listOf(Rems.DEFAULT), desktopRems = true))
         assertEquals("Objectives", Rems.objectivesTitle(Rems.DEFAULT))
         assertEquals("Pax's objectives", Rems.objectivesTitle(listed[0]))
     }
@@ -182,6 +301,37 @@ class RemsTest {
         assertFalse(off.has("confirm_auto_approve"))
         assertEquals("Let Pax approve tickets it proposes?", Rems.approveOwnQuestion("Pax"))
         assertTrue(Rems.approveOwnWarning("Pax").endsWith("With backlog pulls on, Pax then works on them."))
+    }
+
+    @Test
+    fun twelveNewRemsUseEveryPictureOnceOrTwice() {
+        val random = Random(42)
+        val items = JSONArray()
+        val listing = JSONObject().put("rems", items)
+        val pictures = Rems.parseSettings(listing).pictures
+        assertEquals(8, pictures.size)
+        val chosen = List(12) { index ->
+            val picture = Rems.suggestPicture(Rems.parseSettings(listing), random)
+            items.put(JSONObject().put("id", "rat-$index").put("picture", picture))
+            picture
+        }
+        assertEquals(pictures.toSet(), chosen.take(8).toSet())
+        assertTrue(pictures.all { color -> chosen.count { it == color } in 1..2 })
+    }
+
+    @Test
+    fun eitherLeastUsedPictureCanBeSuggested() {
+        val view = Rems.parseSettings(JSONObject("""{
+            "pictures": ["teal", "amber", "rose"],
+            "rems": [{"id":"rem","picture":"amber"}, {"id":"a","picture":"teal"}, {"id":"b","picture":"teal"},
+                     {"id":"c","picture":"amber"}, {"id":"d","picture":"rose"}]
+        }"""))
+        for (index in 0..1) {
+            val random = object : Random() {
+                override fun nextBits(bitCount: Int): Int = index
+            }
+            assertEquals(listOf("amber", "rose")[index], Rems.suggestPicture(view, random))
+        }
     }
 
     @Test
@@ -259,5 +409,67 @@ class RemsTest {
             .put(JSONObject().put("task_id", "a").put("rem_id", "cody-f70f"))
             .put(JSONObject().put("task_id", "b")))) as RemHome
         assertEquals(listOf("cody-f70f", "rem"), home.tasks.map { it.remId })
+    }
+
+    @Test
+    fun removeNamesTheTicketsTasksAndObjectivesThatGoToRemAndWhatIsDeleted() {
+        // As the desktop's rem.rems sends it: Hamtaro has 3 open tickets, 2 tasks, 5 objectives, 2 projects (one this phone
+        // can't see) and self-work on; Pax has one open ticket, no tasks or objectives and self-work off.
+        val settings = Rems.parseSettings(JSONObject().put("revision", 2).put("rems", JSONArray()
+            .put(JSONObject().put("id", "rem").put("name", "Rem"))
+            .put(JSONObject().put("id", "hamtaro-1a2b").put("name", "Hamtaro").put("projects", JSONArray().put("p1")).put("hidden_projects", 1)
+                .put("self_work", JSONObject().put("enabled", true)).put("open_tickets", 3).put("tasks", 2).put("open_objectives", 5))
+            .put(JSONObject().put("id", "pax-9f00").put("name", "Pax").put("projects", JSONArray().put("p1")).put("open_tickets", 1)
+                .put("open_objectives", 0))))
+        val hamtaro = settings.rems[1]
+        assertEquals(Triple(3, 2, 5), Triple(hamtaro.openTickets, hamtaro.tasks, hamtaro.openObjectives))
+        assertEquals("Remove Hamtaro? Its 3 open tickets, 2 tasks and 5 objectives go to Rem. Its list of 2 projects and its " +
+            "self-work settings are deleted and won't come back if you add a Rem with this name again. Running work finishes, " +
+            "and old messages keep its name.", Rems.removeQuestion(hamtaro))
+        val pax = Rems.removeQuestion(settings.rems[2])
+        assertEquals("Remove Pax? Its 1 open ticket goes to Rem. Its list of 1 project is deleted and won't come back if you " +
+            "add a Rem with this name again. Running work finishes, and old messages keep its name.", pax)
+        assertFalse("objective" in pax || "self-work" in pax || "task" in pax)
+        // An older desktop sends no counts: nothing about tickets, tasks or objectives, never a 0.
+        val older = Rems.removeQuestion(Rems.parseSettings(JSONObject().put("rems", JSONArray()
+            .put(JSONObject().put("id", "cody-f70f").put("name", "Cody")))).rems[0])
+        assertEquals("Remove Cody? Running work finishes, and old messages keep its name.", older)
+    }
+
+    @Test
+    fun whatItIsForSaysWhichRemGetsTheTicketsItFilesAsTheDesktopReadsIt() {
+        // As the desktop's rem.rems sends it: Cody's instructions hand its tickets to Rem, Pax's name nobody, and Juno's
+        // desktop is too old to say. RemsSettingsPage shows this line under the What it's for field.
+        val settings = Rems.parseSettings(JSONObject().put("revision", 3).put("rems", JSONArray()
+            .put(JSONObject().put("id", "rem").put("name", "Rem").put("tickets_go_to", JSONObject.NULL))
+            .put(JSONObject().put("id", "cody-f70f").put("name", "Cody")
+                .put("instructions", "Security reviews that create tickets for Rem to handle.").put("tickets_go_to", "rem"))
+            .put(JSONObject().put("id", "pax-9f00").put("name", "Pax")
+                .put("instructions", "Security review. File findings on the board; Rem fixes them.").put("tickets_go_to", JSONObject.NULL))
+            .put(JSONObject().put("id", "juno-1").put("name", "Juno").put("tickets_go_to", "pax-9f00"))
+            .put(JSONObject().put("id", "ham-2").put("name", "Ham"))))
+        val (_, cody, pax, juno, ham) = settings.rems
+        assertEquals("rem", cody.ticketsGoTo)
+        assertEquals("Tickets it files go to Rem.", Rems.ticketsGoToLine(cody, settings.rems))
+        assertEquals("", pax.ticketsGoTo)
+        assertEquals("No Rem named: tickets it files stay with it, or go to a Rem that has their project.",
+            Rems.ticketsGoToLine(pax, settings.rems))
+        // By the Rem's name, not its id.
+        assertEquals("Tickets it files go to Pax.", Rems.ticketsGoToLine(juno, settings.rems))
+        // An older desktop sends nothing: no line rather than a wrong one.
+        assertNull(ham.ticketsGoTo)
+        assertNull(Rems.ticketsGoToLine(ham, settings.rems))
+    }
+
+    @Test fun taskEditKeepsARemovedOwnerByTheNameItHad() {
+        val pax = RemPerson("pax-9f00", "Pax", "brown")
+        val listed = listOf(Rems.DEFAULT, pax)
+        assertEquals(listOf("rem", "pax-9f00"), Rems.taskChoices(listed, emptyMap(), "pax-9f00", desktopRems = true).map { it.id })
+        val former = mapOf("ivy-1a2b" to RemPerson("ivy-1a2b", "Ivy", "grey"))
+        val kept = Rems.taskChoices(listed, former, "ivy-1a2b", desktopRems = true).last()
+        assertEquals("ivy-1a2b" to "Ivy", kept.id to kept.name)
+        assertEquals("Removed Rem", Rems.taskChoices(listed, emptyMap(), "gone-0000", desktopRems = true).last().name)
+        // With only Rem there is no menu, whoever owned the task.
+        assertEquals(emptyList<RemPerson>(), Rems.taskChoices(listOf(Rems.DEFAULT), former, "ivy-1a2b", desktopRems = true))
     }
 }

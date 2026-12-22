@@ -11,15 +11,9 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from gofer.core.provider_groups import provider_label
+
 ROLE_NAMES = {"execute": "worker", "verify": "reviewer"}
-
-
-def provider_display_name(provider_id: str) -> str:
-    """A provider as people know it: Claude Code for ``claude_code`` or ``claude-code``."""
-    from gofer.core.provider_usage import PROVIDER_LABELS
-
-    key = str(provider_id).strip().lower().replace("-", "_")
-    return PROVIDER_LABELS.get(key, str(provider_id))
 
 
 def provider_key(provider_id: str) -> str:
@@ -29,13 +23,13 @@ def provider_key(provider_id: str) -> str:
 
 def app_line(provider_id: str, version: str) -> str:
     """``Claude Code 2.3.1``."""
-    return f"{provider_display_name(provider_id)} {version}"
+    return f"{provider_label(provider_id)} {version}"
 
 
 def change_line(provider_id: str, before: str, after: str) -> str:
     """The sentence a failure adds when the provider changed since the last passing run."""
     return (
-        f"{provider_display_name(provider_id)} changed from {before} to {after} "
+        f"{provider_label(provider_id)} changed from {before} to {after} "
         "since the last passing run."
     )
 

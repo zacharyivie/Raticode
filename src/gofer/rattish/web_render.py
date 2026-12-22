@@ -28,7 +28,7 @@ from typing import IO, Any
 from urllib.parse import urlsplit
 
 from gofer.core.command_slots import scoped_command, slice_environment
-from gofer.ui.link_previews import PreviewError, PrivateAddressError, public_address
+from gofer.core.public_fetch import PRIVATE_ADDRESS, PublicFetchError, public_address
 from gofer.utils.process import stop_process_tree
 
 Resolver = Callable[..., Any]
@@ -286,12 +286,13 @@ class GuardProxy:
     def _check(self, host: str, port: int) -> str | None:
         try:
             return public_address(host, port, self.state.resolver, allowlist=self.state.allowlist)
-        except PrivateAddressError:
-            with self.state.lock:
-                if host not in self.state.refused:
-                    self.state.refused.append(host)
+        except PublicFetchError as exc:
+            if exc.code == PRIVATE_ADDRESS:
+                with self.state.lock:
+                    if host not in self.state.refused:
+                        self.state.refused.append(host)
             return None
-        except (PreviewError, OSError, ValueError):
+        except (OSError, ValueError):
             return None
 
     def _pipe(self, client: socket.socket, upstream: socket.socket) -> None:

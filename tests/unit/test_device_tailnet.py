@@ -23,9 +23,9 @@ from gofer.devices.registry import DeviceRegistry, PairingError
 from gofer.devices.service import DeviceListener
 from gofer.devices.storage import StorageError
 from gofer.devices.tailnet import Detection, detect, is_tailnet_address, tailnet_endpoint
+from tests.helpers.stand_ins import MemorySecrets
 from tests.unit.test_device_application import application as application
 from tests.unit.test_device_application import event
-from tests.unit.test_device_pairing import TestSecrets
 
 CONTRACT = Path(__file__).parents[2] / "src/gofer/devices/protocol/v2"
 
@@ -170,8 +170,8 @@ def test_detection_handles_a_stopped_daemon_and_manual_address(monkeypatch) -> N
 
 @pytest.mark.asyncio
 async def test_extra_address_shares_authentication_and_closes_its_sessions(tmp_path):
-    a = DeviceRegistry(tmp_path / "a", TestSecrets(), initialize=True)
-    b = DeviceRegistry(tmp_path / "b", TestSecrets(), initialize=True)
+    a = DeviceRegistry(tmp_path / "a", MemorySecrets(), initialize=True)
+    b = DeviceRegistry(tmp_path / "b", MemorySecrets(), initialize=True)
     invites = Invitations(a)
     listener = DeviceListener(a, invites)
     port = await listener.start("127.0.0.1")
@@ -215,7 +215,7 @@ async def test_a_connection_arriving_as_an_address_closes_ends_cleanly(tmp_path,
     # Server._wakeup, printed as an ignored exception whenever it was collected.
     ignored: list[BaseException | None] = []
     monkeypatch.setattr(sys, "unraisablehook", lambda raised: ignored.append(raised.exc_value))
-    registry = DeviceRegistry(tmp_path / "a", TestSecrets(), initialize=True)
+    registry = DeviceRegistry(tmp_path / "a", MemorySecrets(), initialize=True)
     try:
         for turns in range(4):
             listener = DeviceListener(registry, Invitations(registry))
@@ -289,7 +289,7 @@ def networked(monkeypatch):
 
 def test_tailscale_is_off_until_the_user_opts_in(tmp_path, monkeypatch, networked):
     fake = FakeTailnet(monkeypatch, RUNNING)
-    control = DeviceControl(tmp_path, store=TestSecrets())
+    control = DeviceControl(tmp_path, store=MemorySecrets())
     try:
         with pytest.raises(StorageError):
             control.action({"action": "tailnet", "enabled": True})
@@ -308,7 +308,7 @@ def test_tailscale_requires_the_network_preview(tmp_path, monkeypatch):
     monkeypatch.delenv("RATICODE_DEVICE_EXPERIMENTAL_NETWORK", raising=False)
     monkeypatch.delenv("RATICODE_DEVICE_HOST", raising=False)
     fake = FakeTailnet(monkeypatch, RUNNING)
-    control = DeviceControl(tmp_path, store=TestSecrets())
+    control = DeviceControl(tmp_path, store=MemorySecrets())
     try:
         control.action({"action": "enable"})
         with pytest.raises(PairingError, match="experimental_network_opt_in_required"):
@@ -322,7 +322,7 @@ def test_opt_in_listens_on_the_tailnet_address_and_survives_restart(
     tmp_path, monkeypatch, networked
 ):
     fake = FakeTailnet(monkeypatch, RUNNING)
-    store = TestSecrets()
+    store = MemorySecrets()
     control = DeviceControl(tmp_path, store=store)
     try:
         control.action({"action": "enable"})
@@ -370,7 +370,7 @@ def test_opt_in_listens_on_the_tailnet_address_and_survives_restart(
 @pytest.mark.parametrize("state", ["not_installed", "needs_login", "stopped", "needs_approval"])
 def test_missing_tailscale_reports_why_and_binds_nothing(tmp_path, monkeypatch, networked, state):
     fake = FakeTailnet(monkeypatch, Detection(state, source="cli"))
-    control = DeviceControl(tmp_path, store=TestSecrets())
+    control = DeviceControl(tmp_path, store=MemorySecrets())
     try:
         control.action({"action": "enable"})
         status = control.action({"action": "tailnet", "enabled": True})["tailnet"]
@@ -395,7 +395,7 @@ def test_bind_failure_is_reported_without_touching_the_lan_listener(
         raise OSError("address not available")
 
     monkeypatch.setattr(DeviceListener, "add_host", refuse)
-    control = DeviceControl(tmp_path, store=TestSecrets())
+    control = DeviceControl(tmp_path, store=MemorySecrets())
     try:
         control.action({"action": "enable"})
         status = control.action({"action": "tailnet", "enabled": True})
@@ -420,7 +420,7 @@ def test_status_polling_answers_while_tailscale_is_checked(tmp_path, monkeypatch
 
     FakeTailnet(monkeypatch, RUNNING)
     monkeypatch.setattr(control_module, "detect", slow)
-    control = DeviceControl(tmp_path, store=TestSecrets())
+    control = DeviceControl(tmp_path, store=MemorySecrets())
     try:
         control.action({"action": "enable"})
         worker = threading.Thread(
@@ -490,7 +490,7 @@ def test_a_tailscale_blip_keeps_the_listener_and_phone_sessions(
 ):
     """Waking from sleep or a slow `tailscale status` must not cut phones off."""
     fake = FakeTailnet(monkeypatch, RUNNING)
-    control = DeviceControl(tmp_path, store=TestSecrets())
+    control = DeviceControl(tmp_path, store=MemorySecrets())
     try:
         control.action({"action": "enable"})
         control.action({"action": "tailnet", "enabled": True})
@@ -532,7 +532,7 @@ def test_a_new_tailscale_address_is_bound_before_the_old_one_closes(
 
     monkeypatch.setattr(DeviceListener, "add_host", add_host)
     monkeypatch.setattr(DeviceListener, "remove_host", remove_host)
-    control = DeviceControl(tmp_path, store=TestSecrets())
+    control = DeviceControl(tmp_path, store=MemorySecrets())
     try:
         control.action({"action": "enable"})
         control.action({"action": "tailnet", "enabled": True})
@@ -577,7 +577,7 @@ def test_restart_leaves_the_phone_address_alone_until_the_first_check(
 ):
     import threading
 
-    store = TestSecrets()
+    store = MemorySecrets()
     FakeTailnet(monkeypatch, RUNNING)
     first = DeviceControl(tmp_path, store=store)
     first.action({"action": "enable"})
@@ -643,7 +643,7 @@ async def test_a_phone_that_signs_in_again_replaces_its_dead_sessions(registry_l
 
 @pytest.fixture
 async def registry_listener(tmp_path):
-    registry = DeviceRegistry(tmp_path, TestSecrets(), initialize=True)
+    registry = DeviceRegistry(tmp_path, MemorySecrets(), initialize=True)
     listener = DeviceListener(registry, Invitations(registry))
     yield listener
     registry.close()
@@ -662,8 +662,8 @@ async def test_supersede_runs_only_after_the_phone_proves_its_identity(tmp_path,
         real(listener, writer, session)
 
     monkeypatch.setattr(service.DeviceListener, "_supersede", spy)
-    a = DeviceRegistry(tmp_path / "a", TestSecrets(), initialize=True)
-    b = DeviceRegistry(tmp_path / "b", TestSecrets(), initialize=True)
+    a = DeviceRegistry(tmp_path / "a", MemorySecrets(), initialize=True)
+    b = DeviceRegistry(tmp_path / "b", MemorySecrets(), initialize=True)
     invites = Invitations(a)
     listener = DeviceListener(a, invites)
     port = await listener.start("127.0.0.1")

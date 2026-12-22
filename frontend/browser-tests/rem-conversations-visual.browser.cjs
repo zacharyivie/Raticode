@@ -68,8 +68,21 @@ const messages = [
   { id: "t0-b", role: "rem", rem_id: "cody", body: "I'll take the phone side.", created_at: minutes(60), reply_root: "t0" },
   { id: "t0-c", role: "user", body: "Thanks, both of you.", created_at: minutes(1), reply_root: "t0" },
 ];
-window.fetch = async input => {
+window.fetch = async (input, options) => {
   const url = String(input);
+  const params = new URL(url, location.href).searchParams;
+  if (params.get("scope") === "conversations" && params.get("q") === "lighthouse" && params.get("rem_id") === "cody" && params.get("mine") === "1") {
+    const next = params.get("before") === "8";
+    const match = { ...threads[6], id: next ? "old" : "plan", title: next ? "North Lighthouse" : "Lighthouse restoration plan",
+      seq: next ? 5 : 8, replies: 1, updated_at: minutes(next ? 50000 : 43000), renamed: true, rems: ["cody"] };
+    return Response.json({ conversation_threads: [match], next: next ? null : 8 });
+  }
+  if (url.endsWith("/conversation-threads/old") && options?.method === "GET") {
+    return Response.json({ messages: [
+      { id: "old", role: "user", body: "When is the tour?", created_at: minutes(50001) },
+      { id: "answer", role: "rem", rem_id: "cody", body: "On Friday.", reply_root: "old", created_at: minutes(50000) },
+    ] });
+  }
   const payload = url.endsWith("/conversation") ? { conversation: { id: "rem", turn_state: "idle" }, messages, conversation_threads: threads, rems }
     : url.endsWith("/tasks") ? { tasks: [] } : {};
   return new Response(JSON.stringify(payload), { headers: { "Content-Type": "application/json" } });
@@ -167,7 +180,10 @@ async function main() {
   }] });
   await vite.listen();
   const base = `http://127.0.0.1:${vite.httpServer.address().port}/rem-conversations-test`;
-  win = new BrowserWindow({ width: 1440, height: 900, show: true, webPreferences: { nodeIntegration: false, contextIsolation: true } });
+  win = new BrowserWindow({ width: 1440, height: 900, show: false, webPreferences: { offscreen: true, nodeIntegration: false, contextIsolation: true } });
+  win.webContents.setFrameRate(30);
+  // The headless platform can start at 1x1 even with the window size set above.
+  win.setContentSize(1440, 900);
   const errors = [];
   win.webContents.on("console-message", details => { if (details.level === "error") { errors.push(details.message); console.error(`[page] ${details.message}`); } });
   const evaluate = code => win.webContents.executeJavaScript(code, true);
@@ -179,6 +195,7 @@ async function main() {
       await win.loadURL(`${base}?pane=${width}`);
       await evaluate(`document.documentElement.classList.toggle('dark', ${theme === "dark"})`);
       await evaluate("localStorage.removeItem('raticode.remConversations.collapsed'); localStorage.removeItem('raticode.remConversations.mine'); __rem.setRemFilter(null); __rem.refreshRemHome()"); await sleep(700);
+      win.focus(); win.webContents.focus();
       await evaluate(helpers);
       const found = await evaluate(measure);
       // (1) The pane is the Rem workspace's panel, so it matches the rest of the plugin; in
@@ -228,6 +245,29 @@ async function main() {
       assert.deepEqual(await evaluate(sections), [["for-you", "true", "t0"], ["read", "true", "t6 t7"]], `${tag}: Mine with Cody picked`);
       assert.deepEqual(await evaluate(overflow), { scrollers: [], outside: [] }, `${tag}: Showing Cody doesn't spill sideways`);
       if (width === 380) await shot(`conversations-${tag}-mine-cody`);
+      // Both filters must reach the server on every page. The second match isn't in the recent list or chat.
+      const names = "document.querySelector('.rem-conversations input[type=search]')";
+      await evaluate(`${names}.focus()`);
+      await win.webContents.insertText("lighthouse");
+      await sleep(500);
+      await evaluate("document.querySelector('.rem-conversation-more').click()");
+      await sleep(200);
+      assert.deepEqual(await evaluate("[...document.querySelectorAll('.rem-conversation-title')].map(el => el.textContent)"),
+        ["Lighthouse restoration plan", "North Lighthouse"]);
+      assert.deepEqual(await evaluate(overflow), { scrollers: [], outside: [] });
+      if (width === 380) await shot(`conversation-names-${theme}`);
+      await evaluate("document.querySelector('[data-thread-id=old] .rem-conversation-open').click()");
+      await sleep(350);
+      assert.equal(await evaluate("document.querySelector('.rem-conversations h2').textContent"), "North Lighthouse");
+      assert.deepEqual(await evaluate("[...document.querySelectorAll('.rem-conversation-message')].map(el => el.dataset.messageId)"), ["old", "answer"]);
+      assert.equal(await evaluate("__rem.getState().messageRequest"), null);
+      if (width === 380) await shot(`conversation-match-${theme}`);
+      await evaluate(`document.querySelector('[aria-label="Back to conversations"]').click()`);
+      await sleep(200);
+      assert.equal(await evaluate("document.activeElement.closest('[data-thread-id]')?.dataset.threadId"), "old");
+      await evaluate("document.querySelector('.rem-conversations .rem-search-clear').click()");
+      await sleep(150);
+      assert.deepEqual(await evaluate(sections), [["for-you", "true", "t0"], ["read", "true", "t6 t7"]], "Clear restores Mine and Cody");
       await evaluate(`${mine}.click()`); await sleep(200);
       assert.deepEqual(await evaluate(sections), [["pinned", "true", "t2"], ["for-you", "true", "t0"], ["read", "true", "t6 t7"]], `${tag}: Cody's threads, Mine off`);
       await evaluate("document.querySelector('.rem-conversations-showing button').click(); document.activeElement?.blur(); true"); await sleep(200);
@@ -251,6 +291,7 @@ async function main() {
       await win.loadURL(`${base}?pane=${width}`);
       await evaluate(`document.documentElement.classList.toggle('dark', ${theme === "dark"})`);
       await evaluate("__rem.refreshRemHome()"); await sleep(700);
+      win.focus(); win.webContents.focus();
       await evaluate(helpers);
       assert.deepEqual((await evaluate(sections)).map(([name, open]) => [name, open]), [["pinned", "false"], ["for-you", "false"], ["unread", "false"], ["read", "false"]], `${tag}: closed sections stay closed`);
       await evaluate(`${header("for-you")}.click(); ${header("read")}.click(); true`); await sleep(200);
@@ -268,7 +309,9 @@ async function main() {
       // The keyboard reaches the first thread with a visible focus ring, Enter opens it, and
       // Back returns the focus to it, marked as the thread opened last.
       await evaluate("document.querySelector('[aria-label=\"Show Rem threads\"]').focus()");
-      // The Pinned header comes first, a button with its own focus ring.
+      await key("Tab");
+      assert.equal(await evaluate(`document.activeElement === ${names}`), true, "Tab reaches name search");
+      // The Pinned header comes next, a button with its own focus ring.
       await key("Tab");
       assert.deepEqual(await evaluate("(() => { const el = document.activeElement; const style = getComputedStyle(el); return [el.closest('[data-thread-group]')?.dataset.threadGroup, el.getAttribute('aria-expanded'), el.matches(':focus-visible') && style.outlineStyle === 'solid']; })()"),
         ["pinned", "true", true], `${tag}: Tab reaches the Pinned header first`);

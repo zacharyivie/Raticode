@@ -3,6 +3,1077 @@
 This file records the major user-facing changes in Raticode. Releases through
 version 0.1.3 used an earlier product name.
 
+## 0.8.0 - 2026-12-22
+
+Changes since the `v0.7.2` tag. Raticode Mobile 0.42.0 ships alongside it from
+its own `mobile-v0.42.0` tag; its changes are marked (phone) and listed in full
+in `mobile/android/README.md`.
+
+### Added
+
+- RT Computer Use (Feature Preview, off by default): Rem can see your screen
+  and use your mouse and keyboard in a thread you watch, with any provider:
+  Claude Code, Codex, GitHub Copilot, Cursor, OpenCode, Antigravity and
+  Grok. It needs Linux with X11 or XWayland; on KDE Plasma, Rem can also use
+  a native Wayland window with your desktop's permission. macOS and Windows
+  aren't supported yet. Turn on **RT Computer Use** under **Settings >
+  Developer > Feature Preview**, then turn on **Computer** in a thread's
+  **Thread tools, skills & MCP**. The first time, you choose **Auto mode**
+  (the default, where Rem opens apps, sends messages and makes purchases
+  without asking each time) or **Manual mode** (you allow each request);
+  both stop for a warning. A bar on screen shows what Rem is doing, with
+  **Stop**, **Pause**, **Resume**, **Allow** and **Deny**, and Esc twice
+  stops Rem too. Only one thread uses the computer at a time. Rem's own
+  tasks, self-work, reviews and work sent from another desktop never get
+  **Computer**. Raticode saves no screenshots; its local action log records
+  actions and decisions without typed text or control labels.
+- RT Computer Use: Rem reads the controls of the focused window as text, such
+  as a checked **Double sided** box and the **Print** button in a print
+  dialog, so a model that can't see images can still work. Rem gets a
+  screenshot only for graphics or when the text isn't enough, and an
+  unchanged screen sends no new image. Password controls and field values
+  are left out.
+- RT Computer Use: Rem can take a full-resolution close-up of a small part of
+  the screen or of the focused window, and click, right-click, double-click,
+  middle-click, hover, scroll, point and drag inside it. It can wait for a
+  close-up to change, for a window title, or for a dialog to take focus, and
+  can check window titles after actions without a screenshot.
+- RT Computer Use: Rem can triple-click, press a key up to 50 times or hold
+  it for up to 5 seconds, drag with the right or middle button, draw a
+  continuous stroke through up to 32 points, and press F13 to F24. Keys and
+  mouse buttons always come up on **Stop**, **Pause**, a focus change, a
+  failure or the end of the turn.
+- RT Computer Use in games: Rem can turn a game's camera and look around while
+  holding keys, on X11, XWayland and KDE Plasma. Between Rem's decisions,
+  held controls keep walking and turning, stop at walls and keep a target
+  centred on their own, and Rem gets small frames of what happened while it
+  was thinking. After a failed or refused action, Rem tries another way
+  before giving up.
+- RT Computer Use: each window gets its own handle, so Rem can tell apart
+  several windows of the same app and knows which one just opened. On KDE,
+  Rem can put a window on half of its monitor or maximize it, such as two
+  pages side by side, and sees an app's own menus and panels, such as
+  Firefox's downloads panel.
+- RT Computer Use opens installed apps, using a window that is already open
+  when there is one. It waits for a slow app, such as a Steam update, for up
+  to 10 minutes, with the time waited and any progress on the bar, and stops
+  waiting once the app's window stops changing.
+- RT Computer Use: Rem can point at a control without clicking, point at two
+  controls together, and point at a control while it asks you a question.
+  The mark stays until you answer.
+- RT Computer Use live voice: talk to Rem while it works, from a thread or
+  from Rem's chat, with the sound wave beside **Attach files** or
+  **Ctrl+Alt+U** (change it under **Settings > Keybindings**). Raticode's
+  offline speech model turns your words into text on this computer. Words
+  such as "wait" or "actually" hold Rem's input as soon as they're heard.
+  Your first words are kept, even right after you click, and a TV or people
+  talking nearby don't keep a phrase open. The speech model stays loaded
+  while RT Computer Use is on, so the microphone starts at once; this uses
+  about 1 GB of memory.
+- RT Computer Use: mute live voice without ending it, with the microphone
+  button on the bar, **M** in Raticode's window or by saying "mute". Saying
+  "unmute" turns it back on, and one phrase such as "unmute and play some
+  music, then mute" works in the order you said it. A muted session doesn't
+  time out.
+- RT Computer Use: a microphone that disconnects or stops sending sound no
+  longer ends live voice or Rem's turn. Raticode looks for it every 2
+  seconds and opens it again once it's back, and the bar says *Mic ·
+  Disconnected* or *Mic · No sound* until it is. After a KVM switch or an
+  unplug, the wake word's microphone comes back by itself and stays chosen
+  in **Settings > Devices**.
+- RT Computer Use: a **Wake word** under **Settings > Developer > Feature
+  Preview > RT Computer Use** (off by default) starts live voice when you
+  say it, *computer* or a word you choose, with your request in the same
+  breath. Raticode keeps the last 10 seconds of sound in memory only and
+  checks them with the offline speech model on this computer; nothing is
+  written to disk or sent to a provider. The toolbar shows when it's
+  listening, or why it's paused.
+- RT Computer Use from your phone: a card at the top of the phone's pages
+  shows what Rem is doing, with **Allow**, **Deny**, **Resume** and
+  **Stop**. With Raticode Mobile 0.42.0, **Talk to Rem** makes the phone's
+  microphone the live voice microphone, the card shows the instruction
+  queue with **Clear queue** and Rem's reply, it can listen for the wake
+  word, and **Show screen** shows a still picture of the computer's screen
+  with restricted apps blacked out. Each phrase heard from the phone passes
+  the phone guard before Rem sees it, and a locked phone gets nothing more.
+- RT Computer Use: the **RT Computer Use** row in **Settings > Rem > Models
+  and accounts** sets the provider, model and effort of new live voice
+  threads, or **Same as tasks and threads**.
+- RT Computer Use: **Remember KDE access** under **Settings > Developer >
+  Feature Preview > RT Computer Use** (off by default) lets KDE Plasma
+  remember your approval of screen, keyboard and mouse access, so later
+  turns and restarts don't ask again. Each turn still needs **Computer**,
+  and turning the setting off forgets the approval.
+- RT Computer Use: the bar shows Rem's reply formatted as in chat, with
+  headings, lists, code and tables. Links open in Raticode's Browser, an
+  image loads only after you click **Show image**, and YouTube links get a
+  video card.
+- RT Computer Use: only your own message, typed or on your phone, can hand
+  work to RT Computer Use; workflows and queued work can't. Rem says it sent
+  work to RT Computer Use only once its thread has started, and otherwise
+  says why it couldn't.
+- RT Computer Use: Rem keeps the newest instruction it hands over as RT
+  Computer Use's goal, in its own database, and sends it back to work until
+  the goal is done, across restarts and days, typed or said aloud. Running
+  out of usage, a failed turn or an unanswered question waits and tries
+  again. Only your Stop or Pause, your action limit, a step only you can
+  take, or the goal being done ends it, and Rem's chat says how it went.
+- Rem tasks: new instructions you send while Raticode runs a task's project
+  check start the task's next turn instead of cancelling it.
+- RT Computer Use: a **Pause** button on the bar, and saying "pause" in live
+  voice, pause Rem. Say "continue" or choose **Resume** to give control back.
+- RT Computer Use: live voice started from Rem's chat, the wake word or your
+  phone talks to Rem. Each phrase goes to Rem's chat, which answers quick
+  questions, puts anything to do on your computer in RT Computer Use's queue
+  (at the end, first or in place of the rest) and starts a task for other
+  work, so Rem remembers what you asked. Rem's reply shows on the bar.
+  Stop, hold words and spoken answers to the bar still act at once.
+- RT Computer Use: Rem's chat shows what Rem understood you said aloud, not
+  the raw transcription. Misheard words are corrected when the conversation
+  makes your meaning plain, so "sky rims" in a game request shows as Skyrim.
+  Words Rem can't be sure of stay as heard, and hovering **Said aloud** shows
+  what speech recognition heard.
+- RT Computer Use: when you talk to Rem, or ask Rem's chat to use RT Computer
+  Use with live voice off, Rem answers RT Computer Use's questions from what
+  you said, so it stops for you only when nothing you said settles them. A
+  note under the question on the bar and phone says Rem is checking, or why
+  the question is yours. Rem never answers permission requests or warnings.
+  A question, choice or answer about sending, paying, buying, deleting,
+  sharing, signing in, a password or submitting a form always waits for you:
+  Raticode checks the words itself, not only Rem's instructions.
+- RT Computer Use: Rem's chat doesn't see the words RT Computer Use wrote
+  about your screen (its replies, the bar's status line and a question's
+  text), only its queue and whether something waits on you, so a web page
+  can't steer what Rem hands to your screen or starts. The one exception is
+  RT Computer Use's last reply while its goal waits on you, which Rem reads
+  to tell you what's needed; those words never start, change or send
+  anything on their own.
+- RT Computer Use's held controls check each key combination they could have
+  down on its own, so one extra key no longer hides Ctrl+V, Ctrl+M, a
+  browser's developer-tools keys or Ctrl+H in a Save dialog, and they check
+  focus and the pointer right before each key or button goes down, so a
+  click can't land on Raticode's own bar or a key in a window that just
+  took focus.
+- RT Computer Use: Rem can draw on your screen to show you things without
+  clicking: arrows, highlight boxes, circles, a spotlight, numbered steps and
+  callouts, over any app. You can click through them, **Stop** stays on top,
+  and they fade after 20 seconds by default, when Rem sends input, or shortly
+  after its turn ends.
+- RT Computer Use: **Stop listening after silence** under **Settings >
+  Developer > Feature Preview > RT Computer Use** sets how long live voice
+  keeps the microphone on while you're quiet: 1, 3, 5 or 15 minutes, or never.
+  The default is 15 minutes; before, it was always 45 seconds.
+- RT Computer Use: Rem finishes a save in a KDE Save dialog that belongs to
+  the app it uses, such as Firefox's **Save Image As…**, instead of leaving
+  the save to you. Only Save and Open dialogs: a screen sharing, remote
+  control or app chooser dialog stays yours to answer.
+- File explorer: **Open in terminal** on a folder, the project root or a file
+  starts a new terminal in that folder, or in the file's folder, in the bottom
+  panel or the **Terminal** editor tab, wherever **Settings > Layout > Terminal
+  location** puts terminals.
+- Terminal: tabs come back with their names, groups and last folder after
+  you restart Raticode, reload the window or change **Settings > Layout >
+  Terminal location**. Each gets a new shell under a *Restored · new shell
+  in …* line; output isn't kept.
+- Terminal: when a shell exits or fails to start, the tab shows the exit code
+  or the reason. Press Enter or choose **Restart terminal** to start a new
+  shell in the same tab, with its old output kept above a line.
+- Terminal: closing a terminal, its group or the **Terminal** tab, quitting
+  Raticode, changing the terminal location or **Reset layout** first asks
+  you when a program is still running in a terminal, and names that program.
+- Code editor: Mod+Shift+T, or **Reopen closed tab** in the tab menu,
+  reopens the file or workflow tab you closed last, at its cursor and scroll
+  position, up to 25 tabs back. Tabs closed with **Close all** and the other
+  close commands come back too, and a file deleted since is skipped with a
+  notice. With Browser showing, Mod+Shift+T still reopens web tabs.
+- Search: each match in Search results has **Replace this match** and
+  **Dismiss**, and each file has **Dismiss file**; **Replace all** and
+  **Replace in file** skip what you dismissed. Up and Down in the search box
+  bring back your last 20 searches with their options, F4 and Shift+F4 open
+  the next and previous result, and the results list is one Tab stop that the
+  arrow keys move through.
+- Board: select several tickets with Ctrl or Cmd-click, Shift-click, X or
+  Mod+A, then move, cancel, approve, decline, reprioritize or reassign them
+  from the bar under the board. Dragging a selected ticket moves them all,
+  and Escape clears the selection. Tickets an action can't change are
+  skipped and named in one notice, and one **Undo** reverses the moves.
+- Board: **Proposed (n)**, between **Board** and **People**, lists Rem's
+  open proposals, newest first, with why Rem suggests each one and its
+  **Done when**. Each row has **Approve**, **Decline** (with an optional
+  reason) and **Open**. **Might duplicate REM-n** names a ticket the
+  proposal may repeat.
+- Board: arrow keys move between tickets. Home and End go to a column's
+  first and last ticket, and Ctrl+Home and Ctrl+End to the board's. The
+  board is one Tab stop, so Tab leaves it from the ticket you focused last.
+- Tickets: comments and status notes in a ticket's history show formatted as
+  Markdown, on the desktop and the phone.
+- Rem's chat shows a conversation's newest 5 replies, with **View N older
+  replies** above them. Clicking a conversation's first message or **Open
+  conversation** opens the whole conversation in the chat's place, with its
+  own message box and a back arrow.
+- Rem's chat: search finds older conversations by name, on the desktop and
+  the phone, within the **Mine** and Rem filters.
+- Rems: **Send to…** beside an auto-routed message hands it to another Rem,
+  on the desktop, the phone and with `Raticode rem send-to`. When Rem
+  couldn't decide who should answer, the note says so and names the first
+  Rem with the project, which got the message.
+- Rems: removing a Rem says how many of its open tickets and objectives go
+  back to Rem and what is deleted for good, and its tasks and objectives move
+  to Rem too. Under a Rem's **What it's for**, a line says which Rem gets the
+  tickets it files, as Raticode reads the text.
+- Rems: an added Rem's picture is built from a face (Cheerful, Sleepy or
+  Curious), ears (Round, Pointed or Folded), a fur colour and a background
+  colour, on the desktop and the phone. The editor shows a large and a
+  chat-size preview, offers three starting pictures (Sunny, Scout and Dusk)
+  or another Rem's picture, and names a Rem that already uses the same one.
+  **Shuffle** changes one choice or every choice you haven't locked, picks a
+  picture no Rem uses yet, and can be undone, and an added Rem can go back to
+  its previous picture. A new Rem starts with a random, little-used colour.
+  A phone paired with an older computer keeps the eight colours, and a
+  picture edited while the phone is disconnected waits until the computer
+  can take it.
+- Fallback providers: each Rem can list up to 5 fallback providers in its
+  settings, each showing whether it is ready and with a model picked from the
+  provider's list; signed-out providers, the Rem's own work model and
+  duplicates aren't offered. When the Rem's own provider's sign-in runs out,
+  the provider is down or it isn't installed, the Rem runs the failed task
+  again on the first usable fallback for 4 hours. A banner above the chat
+  shows this, with **Stop using fallback model**. With no fallback left, only
+  that Rem's self-work stops; the banner says when it tries again and offers
+  **Try again now** and **Set fallback providers**. The phone shows the
+  banners and edits the list, and `rem rems edit --fallbacks` sets it too.
+- Models: choose **Fast** or **Ultrafast** under **Speed** for a model whose
+  provider offers it, in **Settings > Rem > Models and accounts**, a
+  thread's model menu, a Rem's own choices, fallback providers and other
+  model menus, on the desktop and the phone. Codex, Claude Code, Cursor and
+  the OpenAI and Anthropic API profiles support it, and a workflow names it
+  as `model@fast` or `model@ultrafast`. **Provider default** removes the
+  speed request. Faster speeds can use more of your allowance or cost
+  extra.
+- Rem tasks wait for a provider sign-in instead of failing. A task whose
+  sign-in ran out shows "Waiting for you to sign in to <provider> again", Rem
+  posts one chat message pointing to **Settings > Providers**, and self-work
+  holds new work until the sign-in works. A ticket blocked only by a sign-in
+  starts again once it works, without using up Auto mode's tries. When the
+  sign-in check says signed in but the provider keeps refusing, the task
+  stops after 3 tries.
+- Rem tasks: a task's editor has a Rem menu that gives its next runs to
+  another Rem (also `rem tasks edit --rem`), and Source Control's History
+  names the Rem that made each of a task's commits, on the desktop and the
+  phone.
+- Rem tasks: **Repeat** takes minutes or hours, on the desktop and the phone.
+- Rem tasks: **Done** lists tasks finished in the last 7 days, 50 at a
+  time. Older tasks, and ones you archive with **Archive all** on **Done** or
+  **Archive** in a task's menu, move to a new **Archived tasks** section
+  that loads only when opened. **Move back to Done** and **Undo** reverse
+  it, and nothing is deleted. The phone leaves archived tasks out. The CLI
+  has `Raticode rem tasks archive`, `unarchive` and `list --archived`.
+- Self-work: before each research round, self-work follows up on its Rem's
+  own tasks blocked in the last 24 hours, in each task's thread, asking the
+  worker to fix the blocker and land the work. It skips tasks you stopped,
+  paused or deleted, questions waiting for you and blocks only you can
+  clear, such as a sign-in or a provider outage, and tries each task at most
+  twice, 6 hours apart. The chat and the self-work report say what was
+  retried and why. **Retry blocked tasks** in each Rem's self-work settings,
+  on by default, turns this and self-work's other unblocking on or off. It
+  can also be set from the phone and with `Raticode selfwork set
+  --retry-blocked` or `Raticode rem rems edit --retry-blocked`.
+- Self-work report: each row names its outcome in words, such as Done,
+  Researched or Needs you, next to its icon, and opens its ticket. **While
+  you were away** names up to five tickets that need you. Rem's settings open
+  the last self-work report in the chat, on the desktop and the phone.
+- Worktree setup: **Review setup** shows what changed since the version you
+  approved, as a diff above **Approve this setup**.
+- Getting started: when no coding app is ready, Rem's welcome says so and
+  opens **Settings > Providers** at **Not installed**. Each row there names
+  the command Raticode looks for, such as `claude`, and links to that app's
+  setup guide. When Rem's app isn't installed or is turned off, the welcome
+  offers a one-click **Use** button for the first app that is ready and
+  signed in.
+- Posts: the Posts button in the sidebar shows how many posts need you
+  (waiting for approval, due now or in Problems). A desktop notice and a
+  phone alert say when a LinkedIn post is due or a post runs into a problem,
+  without the post's text, and clicking either opens Posts.
+- Workflow runs: under **Pause all triggers**, a list names each trigger that
+  is on but not starting (a changed or unapproved workflow, the daily limit
+  or a **Can't start** entry), with **Open** to go to it. The header says
+  whether triggers run in Raticode, the background scheduler or not at all,
+  and a **Start at login** switch sits next to **Pause all triggers**.
+- Triggers: a desktop notice, and a line in Rem's **While you were away**
+  card, say when a trigger stops starting because it waits for approval or
+  reached its daily limit. Clicking the notice opens the workflow's triggers,
+  with **Review changes** open when approval is needed.
+- Workflow tests: **Add to tests** in a finished run's menu opens the
+  **Tests** panel with a new test case made from that run's inputs, trigger
+  events and outcome. Password inputs are left out and named so you can fill
+  them in. Nothing is saved until **Save case**.
+- Workflow tests: the test case form shows one field per input the workflow
+  declares, like the **Run** dialog, instead of a JSON box. Inputs the
+  workflow doesn't declare stay in an **Other inputs (JSON)** box. **Looks
+  at** suggests the workflow's status, error, outputs and steps, and a judge
+  check picks its provider and model from lists.
+- The **Import workflow** dialog lists what a bundle runs before you import
+  it: commands, apps it starts, web addresses it fetches or opens, agent and
+  Rem steps, MCP servers, child workflows and notifications that leave the
+  computer, with the host or recipients. A bundle that doesn't compile shows
+  why.
+- Approvals: a waiting approval shows a "Then:" line under each answer, and
+  one for the timeout, naming the steps that answer starts, on the computer
+  and the phone.
+- Workflows: the checker warns when a route from an approval gate would also
+  run after a rejection. The first edge you draw from a gate is saved as
+  "when approved" and the second as "otherwise".
+- (phone) Before pairing, the phone app keeps its bottom bar. The browser,
+  voice commands, a board kept only on the phone (encrypted, and copied to
+  the computer's board once paired) and **This phone** folders in Files all
+  work. Pages that need the computer say why.
+- (phone) Screens show what the computer last sent as soon as the app
+  starts, with a line saying when it came. Rem's chat sends while the phone
+  reconnects: messages wait as "Queued on phone" and go out on reconnect.
+- (phone) An opened conversation thread has its own message box that writes
+  in the thread.
+- (phone) A Rem task's page has **Edit**, and the **New task** form has a
+  **Done when** list. Self-work settings get **End now** and **Cancel** on
+  timed windows, and rows for tokens per session, tokens per day and rate
+  limit use.
+- Sign-in end warnings: when Claude Code's default sign-in or a Claude Code
+  account's sign-in ends within 3 days, its row in **Settings > Providers**
+  shows "Sign-in ends" with the date next to a **Sign in** button, and Rem
+  posts one chat message per sign-in, so you can renew it before overnight
+  self-work fails on it.
+- Emulator lane: a develop or maintain worker or reviewer whose sandbox can't
+  start an Android emulator names the phone test, and Raticode runs it on a
+  private headless emulator with only `/dev/kvm` and no network, then returns
+  pass or fail and the test's screenshots to the turn and the reviewer.
+- Thread tools: **Show tools** (the wrench) on an MCP server from Raticode's
+  list starts the server and lists its tools with their arguments, or shows why
+  it didn't start, with **Try again**.
+- Thread tools: removing a shared MCP server or an added skill asks first and
+  says what it changes for every thread. A Claude Code turn's trace says when
+  an MCP server it was given didn't connect or needs a sign-in.
+- Thread tools: an MCP server can take a header or variable value from a
+  saved workflow secret, under **Keys from workflow secrets** or with
+  `Raticode rem mcp add --secret-header` and `--secret-env`. The value is
+  read only when a turn starts, never shows on a command line, is deleted
+  with the provider's files when the turn ends and shows as `[REDACTED]` in
+  the thread. A server on another computer needs an `https://` address to
+  get a key. When a turn leaves a server out, its trace says why in an **MCP
+  server left out** entry.
+- Thread tools and `Raticode rem mcp add` warn when an MCP server's address
+  or arguments hold a key, such as a password in the URL or a value after a
+  key-named flag, and point to **Keys from workflow secrets**.
+- Thread tools: each row of an MCP server's **Keys from workflow secrets**
+  shows whether its secret is **Saved**, in the **Secrets folder**, **From
+  environment** or **Missing**, and a missing one has **Save value** to save it
+  right there. A server whose secret is missing says so on its row, because Rem
+  threads leave it out.
+- Settings: a **Secrets** category lists every saved workflow secret with
+  **Replace**, **Remove** and **Add secret**, so managing one no longer needs a
+  workflow open. Search finds it under secret, key, API key, token and
+  keychain. The workflow inspector keeps its own **Secrets** section.
+
+### Changed
+
+- RT Computer Use doesn't pause when the mouse moves, whether you move it
+  or a game or the desktop does. Pause it with **Pause** or by saying "pause".
+  Rem still won't click where you moved the pointer: that click is skipped
+  and Rem is told why, without pausing.
+- RT Computer Use live voice keeps an instruction queue that a quick call to the
+  thread's provider rewrites after each phrase: it can merge, reword, reorder or
+  remove instructions, so *"Actually, go to YouTube Music first"* goes ahead of
+  the rest. Rem works through the queue one instruction at a time in one turn,
+  is woken by new instructions, and stops and changes course when you change
+  the one it's working on. Click **Queue** on the bar to see the list.
+- RT Computer Use: with **Computer** on, a web request opens in your own
+  browser window on screen, usually your open Firefox, even when you don't
+  name a browser. Rem uses **Browser** only when you ask for Rem's Browser,
+  an isolated, private or background tab or a separate profile, or rule out
+  your desktop.
+- RT Computer Use: a reply or error on the desktop bar stays until a newer
+  one replaces it, with a small **×** to dismiss it, instead of disappearing
+  after 10 seconds.
+- RT Computer Use sessions have no fixed action count. To cap a
+  session, turn on **Action limit** under **Settings > Developer > Feature
+  Preview > RT Computer Use** and choose how many actions it allows.
+- Rem's review: after the first round, a review sends the work back only for a
+  finding left unfixed, a regression, a problem the repair introduced (including
+  a security problem in the task's code), a failed criterion or a failed check. A
+  new edge case it finds then is kept as a follow-up note instead of using up
+  the task's repairs.
+- Rem's review never asks the worker for evidence its sandbox can't produce,
+  such as a screenshot the sandbox blocks or one that needs Browser while it's
+  off. The reviewer's own capture limits no longer go back as problems, and a
+  worker that can't take screenshots says `No screenshots:` with the reason.
+- Self-work no longer fills **Conversations** with one thread per task. Every
+  task self-work starts toward an objective goes in that objective's one
+  conversation thread, named after it, and self-work toward no objective goes in
+  one **Other self-work** thread per Rem, on the desktop and the phone. Threads
+  self-work started before stay as they are.
+- In Rem's chat, the first message of each self-work thread has a line above it
+  naming what the thread serves, such as *Self-work · Improve UX quality across
+  Raticode*, using the thread's name in **Conversations**. Clicking or tapping it
+  opens the conversation, on the desktop and the phone.
+- In Rem's chat, **Show previews**, **4 more files**, **3 replies** and **Open
+  conversation** under a conversation's first message now sit together in one
+  short row lined up with its files, in place of three spread-out lines.
+- Rem's chat: a conversation's first message lists its 3 most recently
+  active tasks as one-line cards and its files as small chips. **N more**
+  opens the conversation, and **Show previews** shows full tiles.
+  Conversations open at the newest message, on the desktop and the phone.
+- Settings, Source Control, workflows, Usage, ticket history, Kanban, the chat
+  model picker and Rem's chat open on what they showed last time while they
+  check for changes, instead of a blank or loading screen. Commit frees its
+  buttons at once, and a backend restart keeps the window open and shows each
+  step.
+- **Settings > Usage** opens in a fraction of a second, and each part loads
+  on its own. Changing the period no longer asks every provider again.
+- Rem prepares chat replies in seconds instead of minutes when it has a long
+  history of runs. A Claude Code reply that goes silent for 30 seconds is
+  asked again.
+- Search in a git project asks git which files hold the text before reading
+  any, so plain-text searches finish sooner, and a new search stops the one
+  before it.
+- If the backend stops by itself, Raticode starts it again behind the open
+  window, up to 3 times in 10 minutes, and says why. If the backend doesn't
+  start at launch, the open window shows the error with **Try again** and
+  **Open logs**. A separate error window opens only when no Raticode window
+  is on screen.
+- **Forget** on a memory in **What Rem remembers** (desktop and phone),
+  **Remove key** for Jev and **Remove** on a local model server now ask first
+  and say what stops working. **Keep as is** leaves them as they were.
+- Settings: Escape first cancels the edit in the focused field, and a second
+  Escape closes Settings. A number field left blank keeps the saved limit
+  instead of saving 0.
+- Keyboard shortcuts that start with the same key, such as two that begin
+  with Ctrl+K, both work: Raticode waits for the second key, in the desktop
+  app and in Browser tabs.
+- Rem: changing Rem's provider resets its default model and effort to
+  **Automatic**.
+- Settings > Providers names Grok "Grok" instead of "xAI Grok". Searching
+  Settings for "xAI" still finds it.
+- Chat attachments: attached HTML is read the way Read web page reads a page,
+  keeping table header rows, image alt text, links and formatting as
+  Markdown.
+- Self-work's next start follows only the share of usage used now, so a
+  reading of 85% no longer waits for the weekly reset. Only reaching the aim
+  waits for it.
+- Self-work's unblocking of tickets leaves alone a ticket whose run was
+  blocked more than 24 hours ago.
+- Workflows: a route on a step's own failed status, such as `== "failure"`,
+  now needs `allow-fail: true`, as **when failed** already did.
+- Workflow editor: the path picker's **Gofer data** button is now **Data
+  folder**, and the node inspector's **Execution** section is **How it
+  runs**.
+- The OpenAI API provider's default model moves from gpt-5-mini, which OpenAI
+  retired on 11 December, to gpt-6.1-terra.
+- (phone) Web pictures in Rem's replies load on the phone only where they
+  load on the desktop: at once after web tools, behind a **Show image** tap
+  elsewhere, and never in ticket text.
+
+### Fixed
+
+- RT Computer Use can open a local document you ask for, such as a report Rem
+  saved, in your own browser: it may type a `file:` address that names one web
+  page, PDF, text or picture file by its full path. Folders, hidden files and
+  folders such as `.ssh`, and other browser-internal addresses stay refused.
+- RT Computer Use: when it stops on a step only you can take, ask Rem what it
+  needs. Rem now reads RT Computer Use's last reply on its goal and tells you,
+  instead of saying it can't see the thread. Those words never start, change
+  or send anything on their own.
+- RT Computer Use: everything you say to Rem in one live voice session goes in
+  one conversation in Rem's chat and the Rem plugin, instead of a new
+  conversation for every phrase.
+- RT Computer Use: on XWayland, Rem doesn't pause with "You have control"
+  when you haven't touched the mouse. A new session trusts the input devices
+  from its start once Rem's input has shown up as its own, and a game holding
+  the pointer away from a close-up click stops that click instead of pausing
+  Rem. **Pause**, **Stop** and Esc twice still take over at once.
+- RT Computer Use doesn't ask permission for what you already asked, such as
+  *"May I continue selecting a city on the map?"* after *"go to any city"*.
+  When you pause Rem, its next action waits for you to give control back
+  instead of asking, then Rem looks again and carries on. A turn that ends while you have control keeps its
+  instruction queued.
+- RT Computer Use live voice understands spoken answers while Rem waits on
+  you: *"Continue"*, *"Resume"*, *"Go ahead"* or *"Yes"* gives control back or
+  answers Continue or Allow, *"No"* answers Stop or Deny, and a choice's name
+  picks it. Before, only *"Stop"* worked by voice and the rest was dropped.
+  Allowing a warning still needs a click.
+- RT Computer Use live voice has no time limit. It runs until you stop it or
+  the quiet timeout ends it, instead of ending after 30 minutes with "Live
+  voice reached its time limit."
+- RT Computer Use: when background live voice stops with a message, its notice
+  offers **Continue** instead of **Try again**, in the same thread, with the
+  instructions Rem hadn't finished back in the queue.
+- RT Computer Use: saying *"Stop it"*, *"Stop now"*, *"Stop, please"* or *"Stop,
+  Rem"* ends live voice, Rem's turn and the queue, like **Stop** on the bar.
+  Before, only *"Stop"* or *"Cancel"* on its own did, and the other words went
+  to the queue, so Rem often kept working or went on to the next instruction.
+  Words with *"stop"* whose queue update fails now stop too, instead of
+  joining the queue as an instruction.
+- RT Computer Use on KDE can move a native window by its title bar or
+  resize it from an edge, larger or smaller, with a drag that may end anywhere
+  on the shared monitor: the window moving under Rem's own drag no longer
+  stops Rem with "KDE could no longer verify the selected window".
+- RT Computer Use can click in a native KDE Wayland app window that KWin placed
+  at a part-pixel position, such as an unmaximized Discord window. Before, the
+  pointer reached the button but every click was refused with "KDE could no
+  longer verify the selected window", so Rem couldn't close a Discord pop-up.
+- The website builds again: the workflow sharing page's `{{...}}` placeholder broke the
+  whole VitePress build from 14 December, and five workflow placeholders such as
+  `{{name}}` on the agent, prompt file, Rem prompt, MCP tool and inputs pages showed as
+  empty code. The landing check now fails on a placeholder Vue would read.
+- Unattended turns read files in your other projects and your Documents,
+  Downloads and Desktop folders that only look like keys: certificate-only
+  `.pem` and `.csr` files, `.env.tpl` and `.env.tmpl` templates and Keynote
+  decks (`.key`). A `.pem` with a private key in it stays hidden. Rem's file
+  guard and the phone's Files no longer lock `.env.example` and other `.env`
+  templates, public SSH keys (`.pub`) or certificate-only `.pem` files, and a
+  phone asking for a public certificate isn't locked.
+- The first unattended turn after the backend starts no longer pays for a fresh
+  search for browser profiles: the backend runs it once at start.
+- Moving a folder to another drive keeps the original when a file inside it
+  changes while the copy is put in place. Before, that edit was deleted with the
+  original and the copy held the older file.
+- Rem: a task whose review still found problems after the worker's two repairs
+  now stays blocked with those findings. It no longer counts as an interrupted
+  review, so **Retry review** and self-work don't check the same work again
+  with two fresh repairs (auto mode did that up to three times). Retrying a
+  review that really was cut short keeps the repairs the run already used.
+- (phone) A phone no longer reconnects every few seconds after a dropped
+  connection while the computer is awake. It resent a sync request queued before
+  the drop, the computer replayed everything after that request's old cursor, and
+  the phone ended the connection on the first old answer it could no longer place.
+  The computer now answers such a request instead of replaying from it, which
+  frees a phone already stuck this way without reinstalling. An updated phone
+  sends a fresh sync request on every connection and passes over an event it
+  can't apply, with a line in the Developer log, instead of reconnecting for it.
+- (phone) *Can't reach your desktop. It may be asleep.* and **Wake computer** now
+  appear only when nothing answered at the computer's address. When the computer
+  answered and the connection failed afterwards, the status says so.
+- A follow-up sent while a task works no longer blocks the task with *Work
+  stopped* now and then. Raticode's check of which workers to stop could read the
+  run just before the worker took the follow-up, and then stop the turn that
+  follow-up had just started.
+- Usage no longer counts a Codex thread's earlier turns again with each later
+  turn. Codex reports a resumed turn's usage as the whole thread's total so far,
+  and Raticode now records only what that turn added, so Codex tokens, the API
+  cost estimate and task and ticket totals read true. Codex reasoning tokens are
+  recorded too, and **Settings > Usage** shows them under each provider's
+  output.
+- Codex calls recorded before that fix are corrected too, once, the first time
+  Raticode opens its usage records after updating: each resumed Codex turn
+  keeps only what it added, so the daily tokens chart, task and ticket totals
+  and the cost estimate for earlier days read true. On one day of a Codex
+  Rem's task work this took the Codex bar from 2.6 billion tokens to 0.93
+  billion.
+- Rem: with **Remove Co-authored-by lines** on, a `Co-Authored-By: Claude`
+  line no longer gets through. Claude Code turns start with Claude Code's own
+  attribution setting off, so it stops telling its model to add the line.
+  Rem removes the line from every commit of a worker's branch before landing
+  it, including commits made with `commit-tree`, `cherry-pick` or
+  `--no-verify`, which skip the commit check. A push from Rem, a worker or a
+  workflow step stops when it would send a commit that still has the line.
+- Codex runs start again on Codex 0.177, which refused every run over a
+  renamed image setting. Raticode now leaves out settings the installed Codex
+  doesn't know, in commit messages too. Follow-ups and retries work again on
+  a task whose first turn failed before its provider started.
+- Codex task workers can commit their work for review while the shared git
+  folder stays read-only. A commit that can't be saved stops the run and
+  names the commit instead of being lost, and split-index worktrees work.
+- A project's malformed or unusual `.codex/config.toml` no longer stops a
+  Codex turn from setting up its tool servers.
+- A Claude Code turn that has answered ends within a minute, even when a
+  background command it started is still running.
+- Unattended Claude Code turns can read the long command outputs Claude Code
+  saves for them.
+- Claude Code's sign-in status no longer fails on a sign-in end date with no
+  time zone, and Raticode finds a Claude Code CLI installed outside `PATH`.
+- Rem's reply keeps growing in the chat while it's written, instead of
+  stalling half finished until the whole answer arrives.
+- Cancelling a second reply before it starts stops only that reply, not the
+  first.
+- Saving a report again at the same path replaces the earlier save instead of
+  blocking the task.
+- A worker's or reviewer's screenshots are no longer deleted when its turn
+  also got a background file, which sent passing work back again and again.
+  The screenshot review counts a look only when a tool really showed the
+  reviewer an image.
+- Rem's review: a screenshot that a worker you watch saved in Raticode's data
+  folder and linked now counts. Raticode copies it into the run's evidence
+  folder before the review. Before, the work went back saying nothing was
+  linked until the task stopped. Every worker is told to save evidence in
+  that folder, and twice per run such a send-back doesn't use up a repair.
+- Rem no longer drops an open project that sits inside another folder
+  Raticode was given earlier, with "Bundle path is outside the approved
+  Raticode desktop roots".
+- Rem's change summary shows again for turns in a project with a large
+  git-ignored folder, such as build output. Folders git ignores as a whole
+  are no longer copied for the summary and its undo. Ignored files
+  elsewhere, such as a `.env` at the project root, still are.
+- Rem tasks: editing a task on the desktop saves only the fields you changed,
+  so it no longer overwrites newer instructions or changes the task's Rem. A
+  field changed elsewhere asks which version to keep. Unfinished edits and a
+  **Start after** prerequisite survive refreshes and schedule switches, and a
+  **Done when** check still in the box is saved with the task.
+- (phone) A task with a **Done when** check of 600 characters or more keeps
+  its checks unchanged when you edit it on the phone. Daily and weekly tasks
+  show which time zone they run in.
+- Self-work files its proposals when research succeeds on a retry, and
+  research retried after its Rem was removed files them for the default Rem
+  instead of losing them.
+- Self-work: the away summary counts only work that still needs you, by each
+  ticket's latest outcome. A report of more than 30 tasks lists failed and
+  blocked tasks first and says how many it left out.
+- Self-work reports: the per-Rem numbers count first-time review passes
+  separately for each Rem. Asking Rem for a report again, or for an older
+  one, shows the figures and tasks the report had when it was made.
+- Self-work settings: an edit of **When to stop** from an older view no
+  longer overwrites a newer saved value. A self-work limit or **Limit
+  alerts** value outside the allowed range is refused with the range, and the
+  saved values stay. On the phone, a refused **Clear** stays on screen with
+  its reason.
+- Rem's memories: an edit or **Forget** sent from an older view no longer
+  overwrites a newer change. Undo restores a memory that one reply changed
+  several times. Two projects can remember the same instruction. End dates
+  follow the computer's calendar and time zone when the phone travels, and
+  the phone shows and copies every saved memory, not only the first 500.
+- Rem's chat: **Mark all read** and opening a conversation mark only the
+  replies you have seen. A reply that arrives during the request, or one
+  that hasn't loaded yet, stays unread, on the desktop and the phone. If
+  messages fail to load, the chat offers **Retry**.
+- Rem's chat: search opens a match that the Rem filter hides, showing
+  everyone with a way back to the selected Rem. A jump to an older match is
+  no longer lost while earlier messages load, on the desktop and the phone.
+- Rem's chat: renaming a conversation on the desktop and the phone at the
+  same time keeps your draft and shows the saved name instead of one
+  silently replacing the other. The name field keeps focus while the list
+  updates, and on the phone a rename made while disconnected waits with
+  **Save** off until it reconnects.
+- Rem's chat: **Conversations** shows files and attachments under their
+  messages, even with no text. A picture made again at the same path shows a
+  preview in a new reply. Search leaves out replaced requests.
+- Rem's chat: when editing a message fails, the original message stays
+  selected with its notice and your revised text is kept. An edit or **Take
+  back** that arrives after another device already changed or took back the
+  same message is refused with an explanation, on the desktop and the phone,
+  and your unsent edit stays.
+- (phone) Earlier replies load in the open conversation, the newest reply
+  stays last, and the search and the selected name come back after you open
+  a task. Each message Rem's chat refuses stays in the order you sent it,
+  with its own reason, **Try again** and **Edit**.
+- Rems: when the desktop and the phone edit an added Rem's name or
+  instructions at the same time, you see both versions and choose which to
+  keep. A draft stays until its save succeeds, and a refused save says why.
+  Saving a name typed as `@Finn` shows Finn.
+- Settings search shows the matching controls themselves, including custom
+  sections such as Memory, paired devices, Tailscale setup and provider
+  sign-in and usage rows. Searching for fallback providers or the allowance
+  points to each Rem's settings, and a search with no match says so.
+- Settings shows a warning with **Retry** when a change couldn't be saved,
+  instead of looking saved.
+- Settings > Providers: a slow account check no longer reverses a sign-in
+  that just finished, and two thread accounts signing in at once both show
+  their result. Account lists load up to three accounts at a time and offer
+  **Retry** when a read fails. A rejected executable path puts the saved one
+  back. Ready providers and models stay selectable while Rem checks other
+  apps. Usage tokens update again after a provider sign-in or change.
+- Settings: **Tidy voice messages** keeps the provider you chose while its
+  models load, with **Retry** if they fail. Commit settings show **Retry**
+  instead of editable controls when they fail to load. The saved order and
+  placement of computers no longer jump back when an older refresh finishes.
+- Secrets: **Add secret** no longer replaces a secret already saved under
+  that name; it points to **Replace**. Adding a local model server whose key
+  name is already saved asks whether to reuse or replace the key, and the
+  server is checked with the key actually in the keychain.
+- Pairing: an invitation link that has expired, or comes from a computer
+  whose clock runs over 5 minutes ahead, says so and suggests making a new
+  link and turning on automatic date and time, instead of a general refusal.
+  Each invitation shows only for the kind of device it was made for.
+- Dictation: **Hold to talk** works with a two-key shortcut, and the
+  microphone closes as soon as you let go or the window loses focus, even
+  while dictation is still starting.
+- Browser tabs no longer catch the workflow graph's and code editor's
+  shortcuts, so keys typed in a page reach the page.
+- Browser: the address field searches typed text that has a colon, such as
+  `error: cannot find module react`, instead of refusing it. A link the
+  Browser doesn't open, such as `mailto:` or `chrome://settings`, shows why
+  under the address bar.
+- Browser: Rem's three site lists check every entry before saving any of
+  them, mark the entries to fix and keep your draft, instead of losing the
+  saved list. A malformed address, or a wildcard in front of a web address,
+  is refused, and bracketed IPv6 sites stay after a reload.
+- Terminal: when a Git command such as `git commit` opens its editor in
+  Raticode and the request drops its connection or sends too much, the
+  desktop app no longer crashes with an error dialog.
+- Application log: rows you selected in a paused log stay there for **Copy**
+  and **Ask Rem** while new entries arrive. The source filter resets when
+  its source leaves the log.
+- Source Control's history no longer fails the whole graph when a branch is
+  deleted while it reads.
+- Emulator lane: a project check that starts while a device test is building
+  no longer deletes the test's worktree and app mid-build, and a reviewer's
+  worktree stays available for the whole review.
+- Project checks, emulator lane tests and worktree setup start again on a
+  computer where the sandbox hides thousands of folders. Before, they failed
+  with "Argument list too long".
+- A folder copy or move that Raticode refuses leaves nothing behind at the
+  destination.
+- A data folder whose path contains `#` or `?` opens the right files.
+  Before, Second Brain receipts read nothing or made a stray file.
+- The backend no longer hangs on a pipe a worker leaves where project
+  instructions or a workflow's cached result should be, and a very long
+  worker command no longer stalls the landing check.
+- Workflows: the type check reads `true` and `false` schemas properly, so an
+  "any value" output no longer passes as an integer. A step name with a
+  look-alike letter such as İ or the Kelvin sign, or a template list index
+  with a superscript digit, shows a problem instead of crashing the check.
+- Start at login on Windows refuses a data folder path that contains `%` and
+  names the folder, instead of writing a login script that fails.
+- Posts and its need-you count list every open post, however many newer
+  posts were published, declined or cancelled. Rem's post list says when
+  more posts match. An X account whose sign-in reply has no username is
+  named **X** instead of *@None*.
+- (phone) Alerts for workflow messages, questions and Posts more than two
+  weeks old now show; Android 16 dropped them.
+- An HTTPS request whose certificate check fails says so, with the reason,
+  instead of blaming the request's headers.
+
+### Security
+
+- RT Computer Use checks each piece of text and each key it sends to a KDE
+  Save or Open dialog, in Auto or Manual mode. It refuses text that names a
+  hidden file or folder (such as `.ssh`, `.bashrc` or `.config/autostart`) or
+  ends in a lone dot, a `$VARIABLE` path, a `file:` address, text with a line
+  break in it (pressed as Enter), the period key with any modifier, Shift
+  included, and the keys that show hidden files. Before, Rem could save a page
+  into your autostart folder or pick your SSH key for a web page's upload
+  without a question in Auto mode. The check covers what Rem sends, not the
+  finished name: editing keys can still rearrange text already in the field.
+- RT Computer Use never holds **Esc** down, alone or in a combination such
+  as Esc+Shift, so a held Esc can't switch off the two-press Esc Stop.
+- An answer typed on your paired phone to RT Computer Use's question passes
+  the phone guard over the phone's fast lane, as it already did over messages.
+  Before, a suspicious answer reached Rem and the phone stayed unlocked. A phone
+  locked while its **Talk to Rem** tap is in flight no longer becomes the live
+  voice microphone, and a phone can have at most four taps waiting at once.
+- A worker's screenshot that the review copies from Raticode's data folder is
+  now checked again after it is opened, so a folder swapped for a link after
+  the checks can't make Raticode copy an image from somewhere else, such as a
+  credential folder.
+- RT Computer Use never types browser-internal or script addresses
+  (`file:`, `about:`, `chrome:`, `view-source:`, `javascript:`, `data:` and the
+  like) into a browser, and never presses keys that open a browser's
+  developer tools, console or page source, in Auto or Manual mode, so Rem
+  can't open `about:logins` or a local SSH key in Firefox, or reach the browser
+  console.
+- RT Computer Use never opens Python shells, IDEs with a built-in terminal,
+  PuTTY, menu editors, dconf Editor or Startup Applications, or any installed
+  app whose desktop entry starts a shell or a script interpreter.
+- A folder in a project that the sandbox can't read, and an unreadable shared
+  `.git/worktrees` folder, are now read-only to the next turn as a whole. Before,
+  a turn could take a folder's read permission away so the next turn didn't find
+  the nested repository in it, or any linked worktree's admin files, then put the
+  permission back and change their git config.
+- The desktop app moves to Electron 45.8.2. 45.8.0 backports upstream fixes to
+  ANGLE, Chromium, Dawn, PDFium, Skia and V8 and moves to Chromium
+  156.0.8078.149 and Node.js 24.24.0; 45.8.1 moves to Chromium 156.0.8078.157;
+  45.8.2 moves to Chromium 156.0.8078.159, which fixes 17 security bugs (1
+  critical, 13 high).
+- `npm audit` in the desktop app's folder is clean again. The build tools move
+  to tar 8.1.12, node-gyp 13.2.0 and plist 5.2.2, which fix 22 node-tar
+  advisories and plist's binary-parser advisory. node-gyp 13.2 is the first
+  release that builds the terminal with tar 8, so the reviewed tar and plist
+  exceptions are gone. None of these tools ship inside the app.
+- A `.key` file counts as a Keynote deck, readable by sandboxed turns, only when no
+  private key appears anywhere in its bytes or in any entry once unpacked. Before,
+  only the first 64 KB were searched, so a ZIP holding a compressed key, or a key
+  stored further in, counted as a deck.
+- RT Computer Use asks before Ctrl+M, Ctrl+J or Linefeed the first time in each app,
+  as it does for Enter. Terminals, including ones in a web page, read them as Enter.
+- The **Import workflow** dialog lists every path a bundle's steps read,
+  write, append to, move, delete, open or run a program in, including prompt
+  templates, search and vector index folders, loop sources, agent files and
+  working folders, marking a path outside the project, such as `~/.bashrc`, as
+  **Outside the project**. Files a command or script opens itself aren't
+  listed. It also names the environment variables each command sets and warns
+  about ones that change what runs, such as `BASH_ENV` or `PATH`. Before, a bundle that only changed files outside the
+  project showed "No commands, web addresses, …".
+- A Codex turn leaves out a local MCP server whose key from a workflow secret
+  is named like a variable Codex or its commands rely on, such as
+  `OPENAI_BASE_URL`, `HTTPS_PROXY`, `SSL_CERT_FILE`, `BASH_ENV` or a `GIT_`
+  name. Codex passes those variables in its own environment, so the value would
+  have redirected Codex's requests or run with every command it starts. Other
+  providers give each server its own variables and keep such a server.
+- Sandboxed turns can't read the browser profiles tools keep in your cache and
+  data folders, such as chrome-devtools-mcp's and Playwright's MCP server's
+  Chromium profiles in `~/.cache`, or the sign-ins of a single Firefox profile
+  that `firefox -profile`, geckodriver or Selenium made: as in a Chromium
+  profile, its saved passwords and their key (`key4.db`, `logins.json`),
+  cookies (`cookies.sqlite*`), session restore (`sessionstore.jsonlz4`,
+  `sessionstore-backups/`), site storage (`storage/`, `webappsstore.sqlite*`),
+  form history (`formhistory.sqlite*`) and Firefox Account sign-in
+  (`signedInUser.json`) are hidden. Raticode finds them by their contents in
+  `~/.cache`, `~/.local/share`, `$XDG_CACHE_HOME` and `$XDG_DATA_HOME` on Linux,
+  `~/Library/Caches` on macOS and `~/.cache` on Windows; downloaded browsers such
+  as `~/.cache/ms-playwright/chromium-*` stay readable. Rem's file guard holds
+  them back too.
+- Sandboxed turns can't read Steam's, the Minecraft launchers' and KDE
+  Connect's sign-ins: Steam's `local.vdf`, `config/loginusers.vdf`,
+  `config/config.vdf`, `ssfn*` sentry files and `config/htmlcache` cookies,
+  Prism Launcher's `accounts.json`, the Minecraft launcher's
+  `launcher_accounts*.json` and `launcher_msa_credentials*` files, and KDE
+  Connect's and GSConnect's private keys, natively, in their Flatpak copies,
+  on macOS and Windows, and where `XDG_DATA_HOME` or `XDG_CONFIG_HOME` moves
+  them. Rem's file guard holds them back too.
+- A hidden key or sign-in file, such as `~/.npmrc`, `~/.netrc` or a browser's
+  `Local State`, stays hidden for the whole turn in write-limited unattended
+  turns on Cursor, Copilot, OpenCode, Antigravity and Grok, in unattended Codex
+  turns and in the MCP server sandbox when a program outside replaces it during
+  the turn (an editor's save, a CLI refreshing its token) or creates it after
+  the turn started. Before, the new file was readable for the rest of the turn.
+- On Linux, unattended Claude Code turns (self-work, reviews, tasks handed to a
+  worker) start Claude Code inside Raticode's bubblewrap, where the folder
+  holding each file and folder Claude Code's sandbox hides, such as your home
+  folder for `~/.netrc`, is covered for the whole turn. A hidden file replaced
+  or created during the turn now stays hidden from a command that was already
+  running, such as a long test run. Before, Claude Code's sandbox hid each file
+  only as each command started, so a running command could read the new copy
+  until it ended. Claude Code's `~/.claude.json`, `~/.claude` and account
+  folder stay writable, its own sandbox and rules run inside unchanged, and
+  where bubblewrap can't start the box the turn runs as before and Raticode logs
+  it once.
+- A hidden folder such as `~/.config/gh`, or the folder holding a hidden file
+  such as `~/.docker`, stays hidden in unattended turns, unattended Codex runs
+  and the MCP server sandbox when a program outside renames it away, deletes it
+  or makes it again during the turn (signing out and in again, a tool saving
+  its config folder under a temporary name). Before, the new folder and the
+  sign-in in it were readable for the rest of the turn.
+- A repair for a failed check, a missing report or an unreadable answer no
+  longer makes the first review a later round, so that review's blockers send
+  the work back instead of becoming follow-up notes.
+- Sandboxed turns can't read `.env.production.local` and other `.env` files
+  with two parts after `.env`, nor `.envrc`, `.dev.vars`, `secrets.toml`,
+  `.npmrc`, `.pypirc`, Terraform `.tfvars` and `.tfstate`, or Google
+  `client_secret*.json` and `service-account*.json` files in other projects;
+  Rem's file guard and browser uploads hold them back too.
+- Sandboxed turns can't read an AWS access key CSV or a Google
+  service-account key JSON downloaded into Documents, Downloads or Desktop,
+  whatever it is called: Raticode reads the first 4 KB of each `.csv` and
+  `.json` file up to 64 KB there and remembers the answer until the file
+  changes. They also can't read an AWS `rootkey.csv` or an OpenVPN `.ovpn`
+  profile in other projects or those folders. A paired phone that asks Rem
+  for any of these is locked, and Rem's browser uploads hold back the two names.
+- Sandboxed turns can't read key files, such as a `devid.key` or a `.env`, in
+  your Documents, Downloads and Desktop folders (and, on Linux, the folders
+  `user-dirs.dirs` names for them inside your home folder), as they already
+  couldn't in your other projects. A turn whose project is inside Documents
+  keeps its own key files. Projects are searched first, so a large Downloads
+  folder can't use up the 20,000-folder limit before them.
+- Rem's **Sites Rem may not open** list also blocks an address written with a
+  final dot (`evil.com.`).
+- A Codex turn whose project `.codex/config.toml` is over 2 MiB doesn't start:
+  Raticode can't read it to turn off the tool servers it may define.
+
+- Unattended Copilot, OpenCode, Grok and Cursor turns can no longer write the
+  global instruction files every later session of that CLI loads: Copilot's
+  `copilot-instructions.md` and `instructions` folder in `~/.copilot` (or
+  `COPILOT_HOME`), OpenCode's `AGENTS.md` in `~/.config/opencode` (or
+  `XDG_CONFIG_HOME`), Grok's `AGENTS.md`, `CLAUDE.md` and their other spellings
+  in `~/.grok`, and Cursor's user rules in `~/.cursor/rules`. A missing one
+  reads as empty during the turn. Copilot's folder now follows `COPILOT_HOME`
+  for these turns.
+- Sandboxed turns (self-work, reviews, tasks handed to a worker and sandboxed
+  workflow steps) can no longer read browser sign-ins: your Firefox, Chrome,
+  Chromium, Brave, Edge and Vivaldi profiles, and the desktop app's own: the
+  cookies and site storage of Raticode (chromium) tabs and the profiles the
+  Browser's Raticode (gecko), Firefox, Chrome and Edge use. The app's logs stay
+  readable. Before, such a turn could copy a site's sign-in cookie. A backend
+  the app didn't start, such as the trigger scheduler Start at login runs, hides
+  the app's sign-ins in its default profile folders too.
+- Sandboxed turns can no longer read code editors' sign-ins, KDE Wallet or
+  Ollama's key. In the profiles of Cursor, VS Code, VS Code Insiders, VSCodium,
+  Windsurf and the Antigravity editor they lose the state database
+  (`User/globalStorage/state.vscdb`, where Cursor keeps its sign-in token) and
+  the editor's cookies and site storage; settings, keybindings and extensions
+  stay readable. `~/.local/share/kwalletd` and `~/.ollama/id_ed25519` are hidden
+  too. Unattended Cursor turns still sign in, since cursor-agent keeps its own
+  sign-in elsewhere. Rem won't send a file from any place sandboxed turns can't
+  read unless your message names it.
+- Sandboxed turns can no longer read credential stores and browser profiles you
+  moved with `XDG_CONFIG_HOME` or `XDG_DATA_HOME`, or with a tool's own variable:
+  `GH_CONFIG_DIR`, `GNUPGHOME`, `CLOUDSDK_CONFIG`, `PASSWORD_STORE_DIR`,
+  `DOCKER_CONFIG`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE`, every file
+  in `KUBECONFIG` and `ANDROID_USER_HOME`'s adb key. Before, only the home
+  folder's own copies were hidden. Rem's file guard and the phone lock follow
+  them too.
+- Unattended Antigravity turns can no longer create or change `agy`'s shared
+  hooks, plugins, sidecars, skills, workflows and global rules in
+  `~/.gemini/config` (`hooks.json`, `config.json`, `plugins`, `sidecars`,
+  `skills`, `workflows`, `workflows.json`, `global_workflows`, `rules`), or
+  `GEMINI.md` and `AGENTS.md` in `~/.gemini` and `~/.gemini/config`. A missing
+  one reads as empty during the turn. Before, a turn could plant a hook or
+  plugin that the `agy` you run yourself would start. Checked with `agy`
+  1.5.30, which still starts with them read-only.
+- Unattended turns (self-work, reviews and tasks handed to a worker) start
+  each local MCP server from Thread tools in an empty folder no turn can write,
+  instead of the worktree, so `python -m NAME`, `npx` and relative paths no
+  longer load code a turn planted there. A server whose program or an argument
+  is a path in the turn's worktree, project, scratch or temp folder is left out
+  with an **MCP server left out** entry in the trace. Threads you watch are
+  unchanged.
+
+- A task on a Claude Code account whose sign-in ran out no longer retries
+  forever while Rem's chat or another account keeps answering on the same
+  provider, posting a new "sign-in ran out" message each time. Only an answer
+  on the same sign-in ends the wait; any other answer counts toward the 3 waits
+  that stop the task. The default sign-in check also runs from your home folder
+  instead of the backend's working folder.
+- A website tab can no longer make one right-click send megabytes of element
+  text to the app: the element's id, classes, attributes and links are cut to
+  the sizes the app keeps before they leave the page.
+- Emulator lane: a worker's build can no longer change the git settings or hooks
+  of the folder it builds, or of a repository nested in it; a reviewer's run reads
+  the work from the repository Raticode recorded, never from the task folder's
+  `.git` file; and links planted on either side never decide which screenshots are
+  copied or where they land.
+- Rem's browser refuses to upload any file named like a sign-in, token or secret,
+  anything in a credential or `.git` folder, and a file with a second hard link,
+  not only key files.
+- A decision's command evidence counts only when the command's own exit is proven:
+  `pytest; true`, a `PATH` change before it, a function of the same name or another
+  tool's input no longer count.
+- The label on page text Rem reads never carries words from an `about:` address,
+  and the app log no longer slows to seconds on long runs of token-like text.
+- Source Control's automatic reads on the desktop and the phone, and the git
+  commands Raticode runs on its own, no longer run a signature-checking program a
+  folder's own Git config names. With `log.showSignature` and `gpg.program` set
+  there, any `git log` or `git show` of a commit carrying a signature ran that
+  program outside every sandbox. Reads that never fetch now also allow no
+  transport, so git older than 2.44 can't fetch through a folder's remote either.
+- History's per-Rem commit lookup resolves the folder it's given before checking
+  that it's inside an open project, so `<project>/../elsewhere` and links out of
+  the project are refused.
+- The desktop app moves to Electron 45.7.0, which backports 84 upstream fixes to
+  Chromium, V8, ANGLE, Dawn, Skia and WebRTC.
+- The dependency audit's engine check now counts an Electron release whose notes
+  say *Backported fixes from upstream* or *Updated Chromium to* as a security
+  release. Electron lists Chromium's security fixes that way and never by CVE, so
+  the check had passed every recent Electron security release.
+- The desktop app's `semver` copies move to 6.3.2 and 7.8.6, which fix a slow
+  parse of crafted version ranges (GHSA-rfgr-cjwv-66j6). The updater ships one
+  of those copies.
+- (phone) The built-in browser moves to GeckoView 162.0.1, the Firefox 162.0.1
+  engine. Firefox 162 (MFSA 2026-136), 161.0.1 (MFSA 2026-139) and 162.0.1
+  (MFSA 2026-142) fix 63 high-rated engine bugs between them, including several
+  sandbox escapes.
+- Source Control: the desktop app's automatic reads (history, change markers, diffs) no longer fetch
+  a missing object. A folder whose own Git config named a promisor remote and a
+  `core.sshCommand` got that command run as soon as Source Control read a commit
+  whose object had been deleted.
+- Source Control on the phone and Rem's own project reads (project scans, objective
+  ideas, matching a project between paired computers) no longer fetch a missing
+  object either. Creating a task's worktree, landing and review diffs still
+  download what they need, so a real partial clone still checks out.
+- Decisions: a committed decision record that opens with `---` and never closes it
+  no longer holds the backend: one of 64 KB with blank lines took 17 seconds to
+  read, while the records lock was held.
+- Source Control: **Stage this change** and **Unstage this change** turn off Git
+  hooks for that command: the hooks folder and every hook named in config,
+  including one whose name contains `=`. A repository an agent built to look
+  like a linked worktree of the project, an agent's repository in a project
+  folder that isn't itself a repository, or an opened project that is the
+  agent's own repository could still get its `post-index-change` hook run. The
+  whole-file **Stage** and **Commit** keep your repository's hooks.
+- Source Control: the desktop app's automatic status and diff reads turn off a
+  folder's own filters, text converters, external diffs and hooks even when
+  their names contain `=`. Before, `filter.x=y.clean` was read as the setting
+  `filter.x`, so a planted filter still ran, and a hook named with a space and
+  `=` made every read, and **Stage this change**, fail.
+- Rem and the Second Brain read PDFs with pypdf 7.2.0, which caps memory for a
+  PDF's embedded-file list and indexed color tables and checks font map sizes
+  before splitting them.
+- Rem: with **Check UI changes from screenshots** on, a changed Python file of
+  blank lines no longer holds up the whole backend for minutes while the review
+  looks for screen code.
+- Rem: a FIFO or link a write-limited Cursor turn leaves as Cursor's
+  `auth.json` no longer makes the next Cursor turn wait forever before it starts.
+- Trigger webhooks handle at most 8 calls at once, and a call that takes more
+  than 15 seconds in total is closed without starting a run (with `408` once
+  its headers arrived). Before, a caller with no token could hold a thread
+  forever by sending a byte every few seconds.
+- RT Computer Use never opens, clicks or types in a terminal, a code editor
+  (including JetBrains IDEs and Neovim apps), a file manager, system
+  settings, an app launcher or run dialog, a password manager, an
+  authenticator app, a password prompt, a clipboard manager, a crypto
+  wallet, a VM or remote-desktop viewer, or Raticode itself. On X11 it finds
+  a window's program from the X server's record, not only from the window's
+  name, and these windows are blacked out of its screenshots. Desktop-wide
+  shortcuts such as Super, Alt+F2 and Ctrl+Alt combinations are refused in
+  both modes.
+- RT Computer Use in Manual mode asks before Rem's first action in each app
+  (a drag asks for the app it drops into too), before sending, posting,
+  deleting, paying, buying or changing a password, before the first Enter in
+  each app, and before every paste of what you copied. Both modes stop with
+  a warning before Rem shares a password, key or card number with someone,
+  even one from a sign-in screen or a message you sent earlier. Rem checks
+  which window has focus before each key and stops typing if it moves.
+  Answering **Stop** to Rem's question ends its access.
+- RT Computer Use's and Rem's Browser's access lasts for one turn and ends
+  when the turn ends, when you choose **Stop**, or when the backend stops or
+  restarts, crash included; a request still arriving then is refused, and
+  live voice stops too. Other turns, tasks, reviews and workflow steps can't
+  read the file that grants it. A late answer from the phone or after a
+  restart can't settle a newer request.
+- Unattended turns can't read `.env` and key files in Rem's other projects
+  and the folders next to them; each turn keeps only its own project's,
+  worktree's and scratch folder's.
+- Sandboxed turns hide the sign-ins of every Electron or Chromium-based app
+  and the state database of every VS Code-family editor, found by their
+  contents, not only those of the apps named before. Local State, saved
+  passwords and saved form data are hidden too; settings, logs and
+  extensions stay readable.
+- Files that give providers MCP tokens and secret keys are written to a
+  folder in the data folder that every sandbox hides, instead of `/tmp`, and
+  leftovers are removed when the backend starts.
+- A submodule folder under `.git/modules` that the sandbox can't read is
+  read-only to the next turn as a whole again, so a turn can't hide a
+  submodule's git settings from the next one. A 0.7 sandbox change had
+  dropped this.
+- Unattended Cursor, Copilot, OpenCode, Antigravity and Grok turns that may
+  not push can still commit but no longer push.
+- Only the commit the review accepted lands. A commit made after the review
+  started sends the work back to a fresh review.
+- A paired desktop's messages, new threads, edits, approvals, handed-over
+  tasks and Desktop work to this computer pass the same check as phone
+  messages. A flagged request is refused and locks that desktop until
+  **Unlock** in **Settings > Devices**, which shows why; reads and Stop still
+  work. A locked desktop can't hand over tasks or send Desktop work, and its
+  queued tasks wait until you unlock it.
+- Workflows: a secret or password a parent workflow passes to a child stays
+  redacted inside the child. Redaction also catches a secret's URL-encoded,
+  JSON-escaped and HTML-escaped forms, a number equal to a secret and
+  overlapping secrets, so an HTTP request's recorded address never holds
+  one. The HTTP request step's `secret-fields` redacts the request fields it
+  names, and checking the workflow refuses an entry it doesn't know.
+- The HTTP request step looks each host up once and connects to the address
+  it checked. It and page fetches also refuse multicast, reserved and
+  unspecified addresses.
+- The app log hides Google, xAI, Stripe, GitLab, npm and Hugging Face keys,
+  web tokens, cookies, private keys and signed web address values.
+- Rem's browser profile is emptied of cookies, site storage and cache when
+  Raticode starts and whenever no task holds the browser, keeping only the
+  sign-ins you shared.
+- The final screenshot kept as a run's evidence, and worktree setup's
+  package checks, never follow a link a worker left.
+- Emulator lane: a device test won't run from a shared lane folder in
+  `/var/tmp` that is a link, belongs to another account or is open to other
+  accounts. The reason says how to fix it.
+- Pillow 13.0.0, which Raticode uses, has an advisory with no fixed release
+  yet (GHSA-rr9w-vmjp-9cg9: dividing the smallest 32-bit integer by -1 in
+  `ImageMath` crashes the process). Raticode never calls `ImageMath`, so the
+  release's dependency audit allows this one advisory for this exact version
+  until 31 January 2027, and Raticode moves to the fixed Pillow once it ships.
+
 ## 0.7.2 - 2026-12-07
 
 Changes since the `v0.7.1` tag. Raticode Mobile 0.41.0 ships alongside it from

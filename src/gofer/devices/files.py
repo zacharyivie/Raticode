@@ -21,6 +21,7 @@ from typing import Any
 from uuid import uuid4
 
 from gofer.devices.registry import DeviceRegistry, PairingError
+from gofer.utils.atomic_output import open_folder_below
 
 # Peers that have not announced a larger limit keep the original 10 MiB contract.
 MAX_FILE = 10 * 1024 * 1024
@@ -449,12 +450,12 @@ class DeviceFiles:
                     metadata.st_ino,
                 ]:
                     raise ValueError()
-                for part in relative.parts[:-1]:
-                    child = os.open(
-                        part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor
-                    )
-                    os.close(descriptor)
-                    descriptor = child
+            except BaseException:
+                os.close(descriptor)
+                raise
+            # Takes ownership of the root descriptor and closes it on a refusal.
+            descriptor = open_folder_below(descriptor, relative.parts[:-1])
+            try:
                 # A FIFO must not block open before fstat can reject it. Regular
                 # files ignore O_NONBLOCK; descriptor checks still prevent races.
                 source = os.open(

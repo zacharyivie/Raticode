@@ -30,7 +30,7 @@ class LiveRequestNumbersTest {
 
     private fun home() = client.desktopViews["rem.home"] as? RemHome
     private fun userMessages(body: String) = home()?.messages?.count { it.role == "user" && it.body == body } ?: 0
-    private fun refused() = (listOfNotNull(client.requestError, client.remUnsent?.detail) + client.desktopErrors.values).filter { refusal in it }
+    private fun refused() = (listOfNotNull(client.requestError) + client.remUnsent.values.map { it.detail } + client.desktopErrors.values).filter { refusal in it }
 
     private fun waitFor(what: String, timeout: Long = 20000, condition: () -> Boolean) {
         try { compose.waitUntil(timeout, condition) }
@@ -83,7 +83,7 @@ class LiveRequestNumbersTest {
             compose.waitUntil(6000) { System.currentTimeMillis() >= settled }
             assertEquals(emptyList<String>(), refused())
             assertNull(client.requestError)
-            assertNull(client.remUnsent)
+            assertTrue(client.remUnsent.isEmpty())
             for (body in listOf("Sent while previews load", "Queued while offline", "Sent after reconnecting")) assertEquals(body, 1, userMessages(body))
         } finally {
             compose.runOnUiThread { owners.clear() }

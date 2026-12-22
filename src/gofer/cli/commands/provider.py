@@ -270,6 +270,9 @@ def edit_profile(
         }.items()
         if value is not None
     }
+    if api_key_secret is not None and api_key_secret != profile.api_key_secret:
+        # The keychain restriction belongs to the name selected in Settings.
+        updates["api_key_source"] = None
     if extra_arg is not None:
         updates["extra_args"] = list(extra_arg)
     if tool is not None:

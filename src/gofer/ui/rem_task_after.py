@@ -47,6 +47,7 @@ from gofer.ui import rem_self_work_windows as windows
 from gofer.ui import rems
 from gofer.ui.rem_home_models import ACTIVE, now
 from gofer.utils.instants import stored_instant
+from gofer.utils.list_text import and_list
 
 MAX_AFTER = 10
 # How deep a chain of waiting tasks is followed to explain a hold.
@@ -437,8 +438,7 @@ def idle_waiters(db: sqlite3.Connection, clock: datetime) -> list[str]:
 
 
 def _names(titles: list[str]) -> str:
-    quoted = [f"“{title}”" for title in titles]
-    return quoted[0] if len(quoted) == 1 else ", ".join(quoted[:-1]) + " and " + quoted[-1]
+    return and_list([f"“{title}”" for title in titles])
 
 
 def results(db: sqlite3.Connection, status: dict[str, Any]) -> list[dict[str, Any]]:
@@ -524,8 +524,7 @@ def queued_text(task: dict[str, Any]) -> str:
         parts.append(f"not before {label}")
     if not parts:
         return f"“{task['title']}” will start soon."
-    joined = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
-    return f"“{task['title']}” will start {joined}."
+    return f"“{task['title']}” will start {and_list(parts)}."
 
 
 def hold_notice(task: dict[str, Any], status: dict[str, Any]) -> tuple[str, str]:

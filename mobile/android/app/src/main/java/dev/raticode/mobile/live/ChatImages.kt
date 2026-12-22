@@ -12,6 +12,23 @@ sealed interface ChatImage {
 }
 
 /**
+ * When Markdown's web images load, by the desktop's rules: [LOAD] on sight (a reply that used web tools, a file the
+ * user opened), [TAP] behind a "Show image" tile that asks the desktop only when tapped, and [NONE] for ticket text,
+ * which shows only each image's alt text.
+ */
+enum class ChatImageMode {
+    LOAD, TAP, NONE;
+
+    /** Whether the phone asks the desktop for the image now. */
+    fun fetches(tapped: Boolean) = this == LOAD || (this == TAP && tapped)
+
+    companion object {
+        /** A Rem message loads on sight only when its desktop said so; without the mark the phone fails closed. */
+        fun reply(loadOnSight: Boolean) = if (loadOnSight) LOAD else TAP
+    }
+}
+
+/**
  * Web images in Rem's replies. The phone asks the desktop for them with the `media.image`
  * read, so image addresses stay inside end-to-end TLS and traffic stays on Wi-Fi.
  */

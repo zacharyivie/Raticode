@@ -4,6 +4,8 @@
 
 import { selfWorkRoundTag } from "./backgroundNotices.js";
 import { clockTime, localTimeZone, longDate, shortDate, timeAgo, weekdayName } from "./timeText.js";
+import { plural } from "./numbers.js";
+import { andList } from "./listText.js";
 
 export const TASK_TYPES = Object.freeze({
   research: { label: "Research", blurb: "Reads and searches the web, then saves a report." },
@@ -130,6 +132,17 @@ export function groupTasks(tasks = [], now = new Date()) {
     return { ...group, label: group.id === "attention" && items.every(item => item.task.last_run?.needs_user === false) ? "Updates" : group.label, items };
   }).filter(group => group.items.length);
 }
+// Done lists tasks that finished within the last week, newest first, DONE_PAGE rows at a
+// time; older ones and those the user archived are in Archived tasks (rem_task_archive).
+export const DONE_PAGE = 50;
+const DONE_FOR_MS = 7 * 86400000;
+// Whether an archived task can move back to Done: the user archived it and it finished
+// within the last week. An older one would stay in Archived tasks.
+export function canMoveBackToDone(task, now = new Date()) {
+  if (task?.archived_by !== "user") return false;
+  const ended = Date.parse(task.last_run?.finished_at || "");
+  return Number.isNaN(ended) || now - ended < DONE_FOR_MS;
+}
 // What Dismiss all clears: tasks whose last run stopped, failed or ended unclear and
 // wasn't dismissed. A run still waiting for the user's answer and a task on hold stay,
 // as the backend's rem_home_store.attention decides.
@@ -170,7 +183,6 @@ export function workingCounts(tasks = [], now = new Date()) {
   }
   return counts;
 }
-const plural = (count, one, many) => `${count} ${count === 1 ? one : many}`;
 
 export function formatClock(value) {
   const match = /^(\d{1,2}):(\d{2})$/.exec(String(value || ""));
@@ -196,18 +208,18 @@ export function describeSchedule(schedule, cronSummary = "") {
     if (days.length === 5 && !days.includes("saturday") && !days.includes("sunday")) return `Weekdays${time}`;
     if (days.length === 2 && days.includes("saturday") && days.includes("sunday")) return `Weekends${time}`;
     if (days.length === 1) return `Every ${WEEKDAY_LONG[days[0]]}${time}`;
-    return `${listJoin(days.map(day => WEEKDAY_SHORT[day]))}${time}`;
+    return `${andList(days.map(day => WEEKDAY_SHORT[day]))}${time}`;
   }
   if (schedule.kind === "interval") {
     const minutes = Number(schedule.every_minutes) || 0;
     if (minutes && minutes % 1440 === 0) return minutes === 1440 ? "Every day" : `Every ${minutes / 1440} days`;
     if (minutes && minutes % 60 === 0) return minutes === 60 ? "Every hour" : `Every ${minutes / 60} hours`;
+    if (minutes === 1) return "Every minute";
     return minutes ? `Every ${minutes} minutes` : "On an interval";
   }
   if (schedule.kind === "cron") return cronSummary || (schedule.cron ? `Custom (${schedule.cron})` : "Custom schedule");
   return "Custom schedule";
 }
-const listJoin = items => (items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`);
 
 function startOfDay(date) { const copy = new Date(date); copy.setHours(0, 0, 0, 0); return copy; }
 const dayDiff = (date, now) => Math.round((startOfDay(date) - startOfDay(now)) / 86400000);
@@ -343,7 +355,9 @@ export function workStatus(work, tasks = []) {
     threadId: run?.thread_id || work.thread_id,
     verificationThreadId: run?.verification_thread_id || work.verification_thread_id,
     criteria: run?.criteria || work.criteria || null,
-    deleted: Boolean(work.task_id) && !task && Boolean(tasks.length),
+    // The task the card opens. One the list leaves out (archived, or deleted) still opens:
+    // the task sheet reads it, and says so when it is gone.
+    taskId: task?.id || work.task_id || "",
     // Paused by you, or by self-work making way for your own work.
     pausedBy: state === "paused" ? (run ? pausedBy(run) : work.paused_by === "priority" ? "priority" : "user") : "",
     ...runState(state, run?.needs_user ?? work.needs_user, run?.paused_by || run?.paused?.by || work.paused_by),
@@ -425,6 +439,31 @@ export function replySummary(root) {
   };
 }
 
+// What a conversation's first message lists of its replies' tasks and files: the 3 tasks
+// heard from most recently, newest first, and the files their messages show, with those Rem's
+// own answers show, at most the newest 6. The root's own task counts as shown, since its card
+// is the root. [moreTasks] and [moreFiles] count the rest, which the conversation itself shows
+// ("7 more tasks"). The desktop lists the tasks with the one heard from last at the end, and
+// names on each file the tasks whose messages show it (rem_chat_replies.summarize).
+const REPLY_PREVIEW_TASKS = 3;
+const REPLY_PREVIEW_FILES = 6;
+export function replyPreview(root) {
+  const summary = replySummary(root);
+  const shownTasks = summary.tasks.slice(-REPLY_PREVIEW_TASKS).reverse();
+  const shownIds = new Set([root?.work?.task_id, ...shownTasks.map(work => work.task_id)].filter(Boolean));
+  // A file no task's message shows, or one from a desktop that doesn't say, stays listed.
+  const fromShown = file => !Array.isArray(file.task_ids) || !file.task_ids.length || file.task_ids.some(id => shownIds.has(id));
+  const shownFiles = summary.files.filter(fromShown).slice(-REPLY_PREVIEW_FILES);
+  return {
+    tasks: shownTasks,
+    moreTasks: summary.tasks.length - shownTasks.length,
+    files: shownFiles,
+    moreFiles: summary.files.length - shownFiles.length,
+  };
+}
+export const moreTasksLabel = count => plural(count, "more task", "more tasks");
+export const moreFilesLabel = count => plural(count, "more file", "more files");
+
 // The chat message a click on a task in the side pane scrolls to: the one that started its
 // newest run (message_id, from the desktop), or else the newest card for it in [messages].
 export function taskMessageId(task, messages = []) {
@@ -435,6 +474,15 @@ export function taskMessageId(task, messages = []) {
 
 export const repliesLabel = count => `${count} ${count === 1 ? "reply" : "replies"}`;
 
+// Open replies in the chat show the newest few; "View 3 older replies" above them shows the
+// rest. [all] shows every reply. Opening the conversation itself shows them all as well.
+const RECENT_REPLIES = 5;
+export function recentReplies(replies = [], all = false) {
+  const older = all ? 0 : Math.max(0, replies.length - RECENT_REPLIES);
+  return { older, shown: older ? replies.slice(older) : replies };
+}
+export const olderRepliesLabel = count => `View ${count} older ${count === 1 ? "reply" : "replies"}`;
+
 // The report Rem posts when a self-work period ends: one row per thing it worked on, with
 // how that went. A row opens its task like a task card does, or its thread when the task
 // is gone. Messages without a report, from older desktops, have no rows.
@@ -442,11 +490,11 @@ const REPORT_OUTCOMES = Object.freeze({
   finished: ["Finished", "success"], running: ["Still running", "active"], paused: ["Paused", "neutral"],
   blocked: ["Blocked", "attention"], failed: ["Failed", "danger"], stopped: ["Stopped", "neutral"],
 });
-export function selfWorkReportItems(message, tasks = []) {
+export function selfWorkReportItems(message, tasks) {
   if (message?.kind !== "self_work_report" || !Array.isArray(message.self_work_report?.items)) return [];
   return message.self_work_report.items.filter(item => item && typeof item === "object").map((item, index) => {
     const [outcome, tone] = REPORT_OUTCOMES[item.outcome] || [item.outcome ? String(item.outcome) : "", "neutral"];
-    const known = Boolean(item.task_id) && (!tasks.length || tasks.some(task => task.id === item.task_id && !task.deleted_at));
+    const known = Boolean(item.task_id) && (!tasks || tasks.some(task => task.id === item.task_id && !task.deleted_at));
     return {
       key: `${item.run_id || item.task_id || "item"}-${index}`,
       title: plainMarkdown(item.title) || "Task",
@@ -617,8 +665,31 @@ function selfWorkRoundNotice({ round, runs }) {
 }
 
 // Editor drafts keep raw strings; they only become a request on save.
+function scheduleDraft({ every_minutes, ...schedule }, timezone) {
+  // Other schedule kinds can carry the server's unused every_minutes default.
+  const minutes = schedule.kind === "interval" ? every_minutes : 24 * 60;
+  const hours = minutes % 60 === 0;
+  return {
+    local_time: "09:00", weekdays: ["monday"], cron: "", timezone, ...schedule,
+    repeatEvery: String(hours ? minutes / 60 : minutes), repeatUnit: hours ? "hours" : "minutes",
+  };
+}
+
+function repeatMinutes({ repeatEvery, repeatUnit }) {
+  if (!/^\d+$/.test(repeatEvery)) return null;
+  const minutes = Number(repeatEvery) * (repeatUnit === "hours" ? 60 : 1);
+  return minutes >= 1 && minutes <= 525600 ? minutes : null;
+}
+
+export function repeatError(schedule) {
+  if (schedule.kind !== "interval" || repeatMinutes(schedule) !== null) return null;
+  return schedule.repeatUnit === "hours"
+    ? "Enter a whole number from 1 to 8,760 hours."
+    : "Enter a whole number from 1 to 525,600 minutes.";
+}
+
 export function newTaskDraft({ type = "research", project_dir = "", timezone = localTimeZone() } = {}) {
-  return { title: "", type, prompt: "", project_dir, schedule: { kind: "once", local_time: "09:00", weekdays: ["monday"], cron: "", timezone }, criteria: [], after: [] };
+  return { title: "", type, prompt: "", project_dir, schedule: scheduleDraft({ kind: "once" }, timezone), criteria: [], after: [] };
 }
 export function taskToDraft(task) {
   const schedule = task.schedule || { kind: "once" };
@@ -627,22 +698,26 @@ export function taskToDraft(task) {
     type: task.type || "research",
     prompt: task.prompt || "",
     project_dir: task.project_dir || "",
-    schedule: { local_time: "09:00", weekdays: ["monday"], cron: "", timezone: localTimeZone(), ...schedule },
+    schedule: scheduleDraft(schedule, localTimeZone()),
     criteria: (task.acceptance_criteria || []).map(item => ({ id: item.id, description: item.description, authored_by: item.authored_by })),
     after: [...(task.after || [])],
     // Set by Rem from the user's words; the form shows them but doesn't edit them.
     after_running: task.after_running || null,
     after_self_work: Boolean(task.after_self_work),
+    // The Rem that owns it; a task without rem_id is the default Rem's.
+    rem_id: task.rem_id || "rem",
   };
 }
 
-export function scheduleIsEditable(schedule) { return ["once", "now", "daily", "weekly", "cron"].includes(schedule?.kind || "once"); }
+export function scheduleIsEditable(schedule) { return ["once", "now", "daily", "weekly", "interval", "cron"].includes(schedule?.kind || "once"); }
 
 export function validateDraft(draft) {
   const errors = {};
   if (!draft.prompt.trim()) errors.prompt = "Tell Rem what to do.";
   if (draft.type === "maintain" && !draft.project_dir) errors.project_dir = `${TASK_TYPES[draft.type].label} tasks need a project.`;
   const schedule = draft.schedule;
+  const error = repeatError(schedule);
+  if (error) errors.schedule = error;
   if ((schedule.kind === "daily" || schedule.kind === "weekly") && !/^([01]?\d|2[0-3]):[0-5]\d$/.test(schedule.local_time || "")) errors.schedule = "Pick a time.";
   if (schedule.kind === "weekly" && !(schedule.weekdays || []).length) errors.schedule = "Pick at least one day.";
   if (schedule.kind === "cron" && String(schedule.cron || "").trim().split(/\s+/).length !== 5) errors.schedule = "Use five cron fields, like 0 9 * * 1.";
@@ -656,24 +731,31 @@ export function draftTitle(draft) {
   return firstLine.length > 60 ? `${firstLine.slice(0, 57).trimEnd()}…` : firstLine;
 }
 
-function scheduleRequest(schedule) {
+// Compare only active controls. Keep unfinished cron and repeat text intact
+// across refreshes until the request is built.
+export function activeScheduleFields(schedule) {
   const { kind, timezone } = schedule;
   if (kind === "once" || kind === "now") return schedule.at ? { kind: "once", at: schedule.at, timezone } : { kind: "once", timezone };
   if (kind === "daily") return { kind, local_time: schedule.local_time, timezone };
   if (kind === "weekly") return { kind, weekdays: WEEKDAYS.filter(day => schedule.weekdays.includes(day)), local_time: schedule.local_time, timezone };
-  if (kind === "cron") return { kind, cron: schedule.cron.trim(), timezone };
+  if (kind === "cron") return { kind, cron: schedule.cron, timezone };
+  if (kind === "interval") return { kind, repeatEvery: schedule.repeatEvery, repeatUnit: schedule.repeatUnit, timezone };
   return schedule;
 }
 
 // Full recipe for POST, or only changed fields for PATCH. Criteria the person
 // wrote are marked as theirs; untouched suggestions keep their origin.
 export function draftToRequest(draft, task = null) {
+  const schedule = draft.schedule.kind === "interval"
+    ? { kind: "interval", every_minutes: repeatMinutes(draft.schedule), timezone: draft.schedule.timezone }
+    : activeScheduleFields(draft.schedule);
+  if (schedule.kind === "cron") schedule.cron = schedule.cron.trim();
   const request = {
     title: draftTitle(draft),
     type: draft.type,
     prompt: draft.prompt.trim(),
     project_dir: draft.project_dir || null,
-    schedule: scheduleRequest(draft.schedule),
+    schedule,
     acceptance_criteria: draft.criteria
       .filter(item => item.description.trim())
       .map(item => ({ ...(item.id ? { id: item.id } : {}), description: item.description.trim(), authored_by: item.authored_by || "user" })),
@@ -682,7 +764,9 @@ export function draftToRequest(draft, task = null) {
   const after = request.schedule.kind === "once" ? [...(draft.after || [])] : [];
   if (task || after.length) request.after = after;
   if (!task) return request;
-  const before = { ...draftToRequest(taskToDraft(task)), after: [...(task.after || [])] };
+  // Only an edit picks the owner; Owner changes who runs it from its next run.
+  request.rem_id = draft.rem_id || "rem";
+  const before = { ...draftToRequest(taskToDraft(task)), after: [...(task.after || [])], rem_id: task.rem_id || "rem" };
   return Object.fromEntries(Object.entries(request).filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(before[key])));
 }
 
@@ -697,7 +781,7 @@ export function startsWhen(draft, isNew) {
     draft.after_running === "idle" ? "nothing else is running" : "",
     draft.after_self_work ? "the self-work window ends" : "",
   ].filter(Boolean) : [];
-  if (waits.length) return `Starts by itself once ${listJoin(waits)}.`;
+  if (waits.length) return `Starts by itself once ${andList(waits)}.`;
   return isNew ? "Starts as soon as you save." : "Runs once. Run it again any time.";
 }
 

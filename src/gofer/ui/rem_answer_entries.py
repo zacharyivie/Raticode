@@ -18,13 +18,25 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
-from typing import Any, TypeVar
+from typing import Annotated, Any, TypeVar
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, BeforeValidator, Field, ValidationError
+from pydantic_core import PydanticCustomError
 
 FENCED_BLOCK = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 
 Entry = TypeVar("Entry", bound=BaseModel)
+
+
+def _not_bool(value: Any) -> Any:
+    # Python's bool is an int, so pydantic would store true as 1.
+    if isinstance(value, bool):
+        raise PydanticCustomError("int_type", "Input should be a whole number, not true or false")
+    return value
+
+
+# A 1-5 score (impact, relevance). true or false is refused rather than read as 1 or 0.
+Score = Annotated[int, BeforeValidator(_not_bool), Field(ge=1, le=5)]
 
 
 def answer_block(text: str, keys: Sequence[str], what: str) -> tuple[dict[str, Any] | None, str]:
@@ -123,8 +135,8 @@ def read_entry(
     ``text`` maps a field to its character limit and ``lists`` a list field to its entry
     count and per-entry limit. A ``required`` field that doesn't validate loses the entry,
     and a required list is read whole or not at all. Any other field that doesn't validate
-    is left out and its default used, and a list keeps its usable items; the third value
-    names each of those repairs ("objective: Input should be a valid string; used the
+    is left out and its default used, null included, and a list keeps its usable items; the
+    third value names each of those repairs ("objective: Input should be a valid string; used the
     default"), so a caller can record them. Text cut to its stated limit isn't listed.
     """
     if not isinstance(raw, dict):
@@ -149,7 +161,9 @@ def read_entry(
         if fatal:
             return None, "; ".join(error_text(e, noun) for e in fatal), []
         for field in dict.fromkeys(str((e.get("loc") or ("",))[0]) for e in errors):
-            if data.pop(field, None) is not None:
+            # Present counts, null included: a null that fell back is a repair too.
+            if field in data:
+                del data[field]
                 first = next(e for e in errors if str((e.get("loc") or ("",))[0]) == field)
                 repairs.append(f"{error_text(first, noun)}; used the default")
     return None, f"{noun}: could not be read", []

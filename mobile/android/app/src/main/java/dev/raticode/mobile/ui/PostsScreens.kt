@@ -108,7 +108,7 @@ private fun PostsGate(client: LiveClient, content: @Composable () -> Unit) {
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 LinearProgressIndicator(Modifier.fillMaxWidth()); Note("Checking what your desktop supports…")
             }
-        else -> DesktopGate(client, Posts.LIST, "Loading posts…", content)
+        else -> DesktopGate(client, Posts.LIST, "Loading posts…", content = content)
     }
 }
 

@@ -675,6 +675,8 @@ class _Converter:
             }
         elif key == "smtp_password" and isinstance(value, str):
             value = self._secret_value(node, key, key, value)
+        elif key == "secret_fields" and isinstance(value, list):
+            value = _secret_field_entries(value)
         value = self._templated(node, value)
         node.fields[key.replace("_", "-")] = value
 
@@ -1132,6 +1134,27 @@ def _retry(value: Mapping[str, Any]) -> dict[str, Any]:
     if value.get("retry_on_statuses"):
         retry["retry_on_statuses"] = value["retry_on_statuses"]
     return retry
+
+
+def _secret_field_entries(value: list[Any]) -> list[str]:
+    """TOML secret_fields entries as Rattish ones, which must name a request field.
+
+    TOML matched an entry against any field's last name part, ignoring case, so a bare
+    name such as Authorization becomes both headers.Authorization and params.Authorization,
+    and a part of the url, json or body covers that whole field.
+    """
+    entries: list[str] = []
+    for item in value:
+        text = str(item).strip()
+        root, dotted, name = text.partition(".")
+        if root.lower() in {"url", "json", "body"}:
+            entries.append(root.lower())
+        elif dotted and root.lower() in {"headers", "params"} and name:
+            entries.append(f"{root.lower()}.{name}")
+        elif text:
+            last = text.rsplit(".", maxsplit=1)[-1]
+            entries.extend((f"headers.{last}", f"params.{last}"))
+    return list(dict.fromkeys(entries))
 
 
 def _input_from_parameter(spec: Mapping[str, Any]) -> dict[str, Any]:

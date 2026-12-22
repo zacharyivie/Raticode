@@ -26,12 +26,23 @@ from gofer.utils.atomic_output import atomic_binary_output, mkdir_without_links,
 from gofer.utils.paths import get_data_dir
 
 P = ParamSpec("P")
+# The token totals a Codex thread reported at its last turn (usage.thread_usage_totals).
+# Codex reports a resumed turn's usage with them included, so the next turn takes them off.
+CODEX_THREAD_TOTALS = "codexThreadTotals"
 RECOVERY_DELAYS = (1.0, 3.0)
 RECOVERY_PROMPT = (
     "Your previous response was interrupted by a provider error. Continue the original task "
     "in this same session. Inspect the current files and completed actions before doing more "
     "work, avoid repeating completed edits or external actions, and finish the user's request."
 )
+
+
+class ResendRequired(ValueError):
+    """The provider session refused this turn; the user fixes it by editing and resending.
+
+    A ValueError still, so callers that catch ValueError keep working. Callers that log
+    can tell it from a fault: it needs a warning naming the turn, not a traceback.
+    """
 
 
 def _recoverable(provider: str, event: dict[str, Any]) -> bool:
@@ -53,6 +64,21 @@ async def _recovery_delay(delay: float, cancel: Any) -> bool:
             return False
         await anyio.sleep(min(0.05, max(0, deadline - anyio.current_time())))
     return cancel is None or not cancel.is_set()
+
+
+def _never_started(provider: str, terminal: dict[str, Any]) -> bool:
+    """Whether a turn that ended without a native ID never had a provider session.
+
+    Then nothing can be lost or done twice, and the next turn starts a new session in
+    the same thread with the whole history. A turn that answered, or failed after the
+    provider wrote output, may have done work in a session Rem can't name, so its
+    next turn waits for an explicit resend instead.
+    """
+    if terminal.get("type") != "error":
+        return False
+    # Codex names its thread (thread.started) before it reads the prompt or does any
+    # work, so a Codex turn without a thread ID never had a thread.
+    return provider.split("@", 1)[0] == "codex" or terminal.get("noProviderOutput") is True
 
 
 def session_key(provider: str, profile: Any = None) -> str:
@@ -168,7 +194,12 @@ def _fork_source(
         "generation": uuid.uuid4().hex,
         "forkFrom": saved["nativeId"],
         "users": previous,
-        **{key: saved[key] for key in ("instructions", "context") if key in saved},
+        # A fork starts with the parent thread's totals, as a resumed thread does.
+        **{
+            key: saved[key]
+            for key in ("instructions", "context", CODEX_THREAD_TOTALS)
+            if key in saved
+        },
     }
 
 
@@ -238,8 +269,14 @@ def _plan(root: Path, options: dict[str, Any]) -> tuple[ChatSession, list[dict[s
     previous = state.get("users")
     previous = previous if isinstance(previous, list) else []
     same_provider = state.get("provider") == provider and state.get("project") == project
-    if same_provider and state.get("deliveryUncertain") and not options.get("reset_session"):
-        raise ValueError(
+    uncertain = state.get("deliveryUncertain")
+    if uncertain is True and provider.split("@", 1)[0] == "codex":
+        # Saved before Rem told a turn that never started from one that did. A
+        # Codex turn without a thread ID never had a thread (see _never_started),
+        # as when Codex refused its settings at startup.
+        uncertain = False
+    if same_provider and uncertain and not options.get("reset_session"):
+        raise ResendRequired(
             "The previous turn ended without a native session ID. "
             "Edit and resend the message to start a new provider session safely."
         )
@@ -260,7 +297,7 @@ def _plan(root: Path, options: dict[str, Any]) -> tuple[ChatSession, list[dict[s
     )
     if resumed:
         if len(users) == len(previous):
-            raise ValueError("This message was already sent to the provider session")
+            raise ResendRequired("This message was already sent to the provider session")
         seen = 0
         for index, message in enumerate(messages):
             if message.get("role", "user") == "user":
@@ -341,8 +378,12 @@ def with_chat_session(
                     await source.aclose()
                 if terminal is None:
                     return
-                if not session.native_id:
-                    session.state["deliveryUncertain"] = True
+                if not session.native_id and not _never_started(options["provider"], terminal):
+                    # Why, so a record saved before the reason was kept (True) stays
+                    # apart from one that knows the provider answered or wrote output.
+                    session.state["deliveryUncertain"] = (
+                        "answered" if terminal.get("type") == "final" else "output"
+                    )
                     session.save()
                     if terminal.get("type") == "final":
                         raise ValueError(

@@ -176,6 +176,7 @@ Rem then gets these tools, limited to the selected brains:
 Create a report from search results, a collection or the Reports page. Choose sources, question, scope, output format and coverage.
 
 - Generation uses the research **Provider and model**, and an optional **Provider profile**, chosen for the report.
+- *Fixed in Raticode 0.8.0.* If an API profile has no saved model, the picker shows Raticode’s request default, `gpt-6.1-terra` for OpenAI or `claude-sonnet-5-5` for Anthropic. Switching providers leaves that choice automatic. Select a [Fast model](../rem/providers.md#fast-mode) explicitly to request a faster speed.
 - A localhost API profile can process private brains. Remote providers need cloud permission on every source brain.
 - Source-only research runs with Codex, Claude Code, Cursor, Copilot, OpenCode, Grok, Antigravity, or an OpenAI or Anthropic API profile (which also takes a custom model ID). Grok and Antigravity research uses that CLI's own permissions.
 

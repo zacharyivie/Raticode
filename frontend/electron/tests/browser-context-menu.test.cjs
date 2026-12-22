@@ -31,9 +31,10 @@ const DOWNLOADS_FILE = path.join(__dirname, "..", "browser-downloads.cjs");
 const AGENT_TABS_FILE = path.join(__dirname, "..", "browser-agent-tabs.cjs");
 const STREAM_TABS_FILE = path.join(__dirname, "..", "browser-stream-tabs.cjs");
 const GUEST_FILE = path.join(__dirname, "..", "browser-guest.cjs");
-// Measured right after a tab's page events, links, zoom and history moved out.
-const SESSIONS_MAX_LINES = 1695;
-const CLOSURE_MAX_LINES = 1554;
+const PROFILE_DATA_FILE = path.join(__dirname, "..", "browser-profile-data.cjs");
+// Measured right after clearing site data and Rem's shared sign-ins moved out.
+const SESSIONS_MAX_LINES = 1590;
+const CLOSURE_MAX_LINES = 1454;
 const MOVED = [
   "copyText", "print", "showMessage", "chooseSavePath", "showContextMenu", "saveImageAs", "saveLinkAs",
   "startSaveAs", "takePendingSaveAs", "savePage", "saveAsPdf", "toggleBookmark", "withTimeout",
@@ -123,12 +124,12 @@ function bindingNames(pattern) {
   return [];
 }
 
-test("browser-sessions.cjs stays at most 1,695 lines", () => {
+test("browser-sessions.cjs stays at most 1,590 lines", () => {
   const lines = lineCount(sessionsSource);
   assert.ok(lines <= SESSIONS_MAX_LINES, `browser-sessions.cjs is ${lines} lines, over ${SESSIONS_MAX_LINES}`);
 });
 
-test("createBrowserSessions() stays at most 1,554 lines", () => {
+test("createBrowserSessions() stays at most 1,454 lines", () => {
   const closure = sessionsProgram.body.find((node) => node.type === "FunctionDeclaration" && node.id.name === "createBrowserSessions");
   assert.ok(closure, "browser-sessions.cjs has no function createBrowserSessions");
   const lines = closure.loc.end.line - closure.loc.start.line + 1;
@@ -335,6 +336,14 @@ test("Search for the selection uses the policy in force when the menu opens", ()
   h.menu.showContextMenu(h.session(), { selectionText: "  two   words " });
   h.item(h.menus.at(-1), "Search for “two words”").click();
   assert.deepEqual(h.opened, [{ url: "https://other.test/find?text=two%20words", background: false }]);
+});
+
+test("code that moved into browser-profile-data.cjs isn't declared in browser-sessions.cjs again", () => {
+  const moved = ["syncRemSignIns", "noteMirrorFailure", "mirrorCookie", "clearSiteData", "sitesWithData", "clearBrowsingData", "emptyRemProfile", "remProfileInUse", "cookieUrl"];
+  for (const name of moved) assert.doesNotMatch(sessionsSource, new RegExp(`function ${name}\\(`), `browser-sessions.cjs declares ${name} again`);
+  assert.equal(sessionsSource.split("createBrowserProfileData(").length - 1, 1, "browser-sessions.cjs should call createBrowserProfileData exactly once");
+  const source = fs.readFileSync(PROFILE_DATA_FILE, "utf8");
+  assert.doesNotMatch(source.replace(/getPolicy\(\)/g, ""), /(?<![\w-])policy\.(?!cjs)/, "the profile data module reads the policy only through getPolicy()");
 });
 
 test("code that moved into browser-downloads.cjs isn't declared in browser-sessions.cjs again", () => {

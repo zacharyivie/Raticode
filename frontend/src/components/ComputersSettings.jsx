@@ -3,6 +3,9 @@ import { ArrowDown, ArrowUp } from "lucide-react";
 import { apiJson } from "../lib/api.js";
 import { NumberControl } from "./SettingControls.jsx";
 import { pollWithoutOverlap } from "../lib/statusPolling.js";
+import { fetchLastKnown, readLastKnown, writeLastKnown } from "../lib/lastKnown.js";
+import { SETTINGS_LOADERS, settingsReadKey } from "../lib/settingsReads.js";
+import SettingsSkeleton from "./SettingsSkeleton.jsx";
 import {
   STRATEGY_OPTIONS,
   missingLabel,
@@ -20,14 +23,19 @@ import {
   workText,
 } from "../lib/computerPlacement.js";
 
+export const COMPUTERS_TEXT = {
+  title: "Your computers",
+  description: "This computer and each desktop paired with it. Work starts on this computer for now. A paired desktop takes work only when you pick Run there on waiting work. Set this computer's worker limit on its row. Change a paired desktop's limit in Raticode on that desktop.",
+  placement: "Where work runs",
+  limit: "Worker limit",
+};
+
 const tones = {
   Online: "bg-success-soft text-success",
   "Back online": "bg-info-soft text-info",
   Offline: "bg-surface-muted text-muted",
 };
 const iconButton = "grid h-7 w-7 place-items-center rounded-md border border-line text-muted transition hover:bg-slate-50 hover:text-ink focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-500 disabled:cursor-not-allowed disabled:opacity-40";
-
-const send = (path, body) => apiJson(path, { method: "POST", body, failure: "Raticode couldn't save that change." });
 
 function withoutKey(record, key) {
   const next = { ...record };
@@ -45,9 +53,12 @@ const MAX_WORKERS = 16;
 // Settings > Computers: each computer with its load and the user's order of them,
 // then where Rem runs its workers. This computer's row also
 // sets its worker limit (assistant.maxWorkers) when onMaxWorkers is given.
+const COMPUTERS_KEY = settingsReadKey("computers");
+
 export default function ComputersSettings({ maxWorkers = 0, onMaxWorkers } = {}) {
-  const [computers, setComputers] = useState(null);
-  const [placement, setPlacement] = useState(null);
+  // The last answer shows at once (memory only) while the first poll refreshes it.
+  const [view, setView] = useState(() => readLastKnown(COMPUTERS_KEY));
+  const { computers, placement } = view ?? {};
   const [loadError, setLoadError] = useState("");
   // Unsaved edits by consumer: a manual placement with no computer yet, or one the
   // backend refused, so the user can fix it instead of losing it.
@@ -56,12 +67,12 @@ export default function ComputersSettings({ maxWorkers = 0, onMaxWorkers } = {})
   const [refusals, setRefusals] = useState({});
   const [saving, setSaving] = useState("");
 
+  // The first poll shares a read Settings started when it opened.
   const load = useCallback(async (signal) => {
-    const [listed, placed] = await Promise.all(["/computers", "/computers/placement"].map(
-      (path) => apiJson(path, { signal, cache: "no-store", failure: "Computers could not be loaded." }),
-    ));
-    setComputers(listed.computers ?? []);
-    setPlacement(placed);
+    await fetchLastKnown(COMPUTERS_KEY, SETTINGS_LOADERS.computers);
+    if (signal?.aborted) return;
+    // A save may have replaced this read while it was in flight.
+    setView(readLastKnown(COMPUTERS_KEY));
     setLoadError("");
   }, []);
   useEffect(() => {
@@ -73,13 +84,20 @@ export default function ComputersSettings({ maxWorkers = 0, onMaxWorkers } = {})
   const refuse = (key, message) => setRefusals((current) => ({ ...current, [key]: message }));
   const clear = (key) => setRefusals((current) => withoutKey(current, key));
 
+  async function savePlacement(body) {
+    const saved = await apiJson("/computers/placement", { method: "POST", body, failure: "Raticode couldn't save that change." });
+    const next = { ...readLastKnown(COMPUTERS_KEY), placement: saved };
+    writeLastKnown(COMPUTERS_KEY, next, { replacePending: true });
+    setView(next);
+  }
+
   async function move(id, step) {
     const order = moveInOrder(placement.order ?? [], id, step);
     if (!order) return;
     const key = `order:${id}`;
     setSaving(key);
     try {
-      setPlacement(await send("/computers/placement", { order }));
+      await savePlacement({ order });
       clear(key);
     } catch (failure) {
       refuse(key, failure.message);
@@ -94,7 +112,7 @@ export default function ComputersSettings({ maxWorkers = 0, onMaxWorkers } = {})
     if (!body) return;
     setSaving(consumer.consumer);
     try {
-      setPlacement(await send("/computers/placement", body));
+      await savePlacement(body);
       setDrafts((current) => withoutKey(current, consumer.consumer));
       clear(consumer.consumer);
     } catch (failure) {
@@ -105,7 +123,8 @@ export default function ComputersSettings({ maxWorkers = 0, onMaxWorkers } = {})
   }
 
   if (!computers || !placement) {
-    return <p className="py-3 text-xs text-muted" role={loadError ? "alert" : "status"}>{loadError || "Loading computers…"}</p>;
+    return loadError ? <p className="py-3 text-xs text-muted" role="alert">{loadError}</p>
+      : <div className="py-3"><SettingsSkeleton label="Loading computers…" rows={3} rowHeight={96} /></div>;
   }
   const listed = orderedComputers(computers, placement.order);
   const ids = listed.map((computer) => computer.id);
@@ -114,9 +133,9 @@ export default function ComputersSettings({ maxWorkers = 0, onMaxWorkers } = {})
     <div className="space-y-6 py-3" data-testid="computers-settings">
       {loadError ? <p role="alert" className="text-[11px] text-danger">{loadError}</p> : null}
       <section aria-labelledby="computers-list-heading">
-        <h3 id="computers-list-heading" className="text-xs font-semibold text-ink">Your computers</h3>
+        <h3 id="computers-list-heading" className="text-xs font-semibold text-ink">{COMPUTERS_TEXT.title}</h3>
         <p className="mt-1 max-w-[60ch] text-[10px] leading-4 text-muted">
-          This computer and each desktop paired with it. Work starts on this computer for now. A paired desktop takes work only when you pick Run there on waiting work. Set this computer's worker limit on its row. Change a paired desktop's limit in Raticode on that desktop.
+          {COMPUTERS_TEXT.description}
         </p>
         <ol className="mt-3 divide-y divide-line rounded-lg border border-line">
           {listed.map((computer, index) => {
@@ -154,7 +173,7 @@ export default function ComputersSettings({ maxWorkers = 0, onMaxWorkers } = {})
         </ol>
       </section>
       <section aria-labelledby="computers-placement-heading">
-        <h3 id="computers-placement-heading" className="text-xs font-semibold text-ink">Where work runs</h3>
+        <h3 id="computers-placement-heading" className="text-xs font-semibold text-ink">{COMPUTERS_TEXT.placement}</h3>
         <ul className="mt-3 divide-y divide-line rounded-lg border border-line">
           {placement.consumers.map((consumer) => (
             <ConsumerRow
@@ -199,18 +218,22 @@ function RunningWork({ computer }) {
 }
 
 // This computer's worker limit: 0 is Auto, which picks a number from the cores and memory.
-function WorkerLimit({ computer, onCommit, value }) {  const auto = computer.default_max_threads;
-  const picks = auto == null ? "a number" : String(auto);
+export function workerLimitDescription(computer = readLastKnown(COMPUTERS_KEY)?.computers?.find(item => item.this_computer)) {
+  const picks = computer?.default_max_threads ?? "a number";
+  return `How many workers run here at once. It counts Rem tasks, self-work, phone turns and work from other desktops. Each idle worker uses about 0.5 GB of memory, and all of them share your provider's usage limits. 0 = Auto, which picks ${picks} from this computer's cores and memory.`;
+}
+
+function WorkerLimit({ computer, onCommit, value }) {
   return (
     <div className="mt-2 flex items-start gap-3 rounded-md bg-slate-50 px-2.5 py-2" data-setting-row="maxWorkers">
       <div className="min-w-0 flex-1">
-        <p className="text-xs font-medium text-ink">Worker limit</p>
+        <p className="text-xs font-medium text-ink">{COMPUTERS_TEXT.limit}</p>
         <p className="mt-0.5 max-w-[60ch] text-[10px] leading-4 text-muted" data-testid="worker-limit-help">
-          How many workers run here at once. It counts Rem tasks, self-work, phone turns and work from other desktops. Each idle worker uses about 0.5 GB of memory, and all of them share your provider's usage limits. 0 = Auto, which picks {picks} from this computer's cores and memory.
+          {workerLimitDescription(computer)}
         </p>
       </div>
       <div className="w-20 shrink-0">
-        <NumberControl label="Worker limit" value={value} min={0} max={MAX_WORKERS} suffix={value === 0 ? "Auto" : ""} onCommit={(next) => onCommit(Math.round(next))} />
+        <NumberControl label={COMPUTERS_TEXT.limit} value={value} min={0} max={MAX_WORKERS} suffix={value === 0 ? "Auto" : ""} onCommit={(next) => onCommit(Math.round(next))} />
       </div>
     </div>
   );

@@ -1,7 +1,8 @@
 import { apiUrl } from "./api.js";
 
 export function isForkableMessage(message) {
-  if (!message || message.running) return false;
+  // A message still uploading its files isn't in the thread yet, so nothing can fork from it.
+  if (!message || message.running || message.pending) return false;
   return (message.role === "user" && !message.kind)
     || (message.role === "assistant" && (!message.kind || message.kind === "final"));
 }

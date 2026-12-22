@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import operator
+import re
 import threading
 from collections import Counter, OrderedDict
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from gofer.core.json_types import json_equal
 from gofer.core.structured_output import StructuredOutputError, validate_schema
 from gofer.rattish.schema_compat import instance_matches_schema, schema_accepts_schema
 
@@ -200,7 +203,7 @@ def validate_ir_invariants(document: Mapping[str, Any]) -> None:
             if route["predicate"] is not None:
                 _validate_predicate_references(route["predicate"], known_nodes, node_id)
                 if not node["execution"]["allow_fail"] and _predicate_matches_failure(
-                    route["predicate"]
+                    route["predicate"], node_id
                 ):
                     _invalid(f"node {node_id!r} contains an unreachable failure route")
         if len(otherwise_targets) > 1:
@@ -216,6 +219,16 @@ def validate_ir_invariants(document: Mapping[str, Any]) -> None:
         if len(binding_names) != len(set(binding_names)):
             _invalid(f"node {node_id!r} contains duplicate bindings")
         for binding in node["bindings"]:
+            # Both kinds also write to the local name table. A different delivery
+            # name could overwrite another binding after its port was validated.
+            delivery = binding["delivery"]
+            if (
+                delivery["kind"] in {"local_binding", "workflow_input"}
+                and delivery["name"] != binding["name"]
+            ):
+                _invalid(
+                    f"node {node_id!r} binding {binding['name']!r} has a mismatched delivery name"
+                )
             source = binding["source"]
             source_schema = binding["source_schema"]
             destination_schema = binding["destination_schema"]
@@ -344,17 +357,95 @@ def _validate_predicate_references(
                 _validate_reference(operand["reference"], known_nodes, owner)
 
 
-def _predicate_matches_failure(predicate: Mapping[str, Any]) -> bool:
+ROUTE_STATUS_WORDS = {"failure": "failed", "success": "succeeded"}
+OPPOSITE_OUTCOME = {"failure": "success", "success": "failure"}
+_STATUS_ORDERINGS = {
+    "<": operator.lt,
+    "<=": operator.le,
+    ">": operator.gt,
+    ">=": operator.ge,
+}
+
+
+def status_comparison_holds(
+    comparison: str, status: str, literal: Any, *, status_on_left: bool
+) -> bool:
+    """Whether ``node.<id>.status <comparison> literal`` holds when the status is ``status``.
+
+    Follows how a route compares JSON values when it runs: == and != never match across
+    types, and an operator that can't apply to the values doesn't match.
+    """
+    left, right = (status, literal) if status_on_left else (literal, status)
+    if comparison == "==":
+        return json_equal(left, right)
+    if comparison == "!=":
+        return not json_equal(left, right)
+    if comparison == "contains" and isinstance(left, list):
+        return any(json_equal(item, right) for item in left)
+    if not isinstance(left, str) or not isinstance(right, str):
+        return False
+    if comparison in _STATUS_ORDERINGS:
+        return bool(_STATUS_ORDERINGS[comparison](left, right))
+    if comparison == "contains":
+        return right in left
+    if comparison == "matches":
+        try:
+            return re.search(right, left) is not None
+        except re.error:
+            return False
+    return False
+
+
+def _predicate_matches_failure(predicate: Mapping[str, Any], source_id: str) -> bool:
+    return _predicate_may_hold(predicate, source_id, "failure")
+
+
+def _predicate_may_hold(predicate: Mapping[str, Any], source_id: str, outcome: str) -> bool:
+    """Whether a route predicate from ``source_id`` may hold after that node's ``outcome``.
+
+    ``when failed`` and a comparison of the node's own status channel are judged exactly;
+    under ``not``, any other predicate is judged against the opposite outcome.
+    """
     kind = predicate["kind"]
     if kind == "status":
-        return bool(predicate["value"] == "failed")
+        return bool(predicate["value"] == ROUTE_STATUS_WORDS[outcome])
     if kind == "logical":
-        return _predicate_matches_failure(predicate["left"]) or _predicate_matches_failure(
-            predicate["right"]
+        return _predicate_may_hold(predicate["left"], source_id, outcome) or _predicate_may_hold(
+            predicate["right"], source_id, outcome
         )
     if kind == "not":
-        return _predicate_matches_success(predicate["operand"])
-    return False
+        operand = predicate["operand"]
+        held = _own_status_comparison(operand, source_id, outcome)
+        if held is not None:
+            return not held
+        return _predicate_may_hold(operand, source_id, OPPOSITE_OUTCOME[outcome])
+    return _own_status_comparison(predicate, source_id, outcome) is True
+
+
+def _own_status_comparison(
+    predicate: Mapping[str, Any], source_id: str, outcome: str
+) -> bool | None:
+    """Whether a comparison of ``node.<source_id>.status`` with a literal holds; None if not one."""
+    if predicate["kind"] != "comparison":
+        return None
+    for status_side, literal_side in (("left", "right"), ("right", "left")):
+        operand, literal = predicate[status_side], predicate[literal_side]
+        if operand["kind"] != "reference" or literal["kind"] != "literal":
+            continue
+        reference = operand["reference"]
+        if (
+            reference["root"] == "node"
+            and reference["symbol"] == source_id
+            and reference["channel"] == "status"
+            and not reference["path"]
+        ):
+            return status_comparison_holds(
+                predicate["operator"],
+                outcome,
+                literal["value"],
+                status_on_left=status_side == "left",
+            )
+    return None
 
 
 def _predicate_contains_status(predicate: Mapping[str, Any]) -> bool:
@@ -367,19 +458,6 @@ def _predicate_contains_status(predicate: Mapping[str, Any]) -> bool:
         )
     if kind == "not":
         return _predicate_contains_status(predicate["operand"])
-    return False
-
-
-def _predicate_matches_success(predicate: Mapping[str, Any]) -> bool:
-    kind = predicate["kind"]
-    if kind == "status":
-        return bool(predicate["value"] == "succeeded")
-    if kind == "logical":
-        return _predicate_matches_success(predicate["left"]) or _predicate_matches_success(
-            predicate["right"]
-        )
-    if kind == "not":
-        return _predicate_matches_failure(predicate["operand"])
     return False
 
 

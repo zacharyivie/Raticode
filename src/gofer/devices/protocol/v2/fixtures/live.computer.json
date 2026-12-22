@@ -1,0 +1,43 @@
+{
+  "version": 2,
+  "type": "live.computer",
+  "state": {
+    "supported": true,
+    "reason": "",
+    "active": true,
+    "label": "Rem",
+    "status": "Rem is looking at your screen.",
+    "paused": false,
+    "steps": 3,
+    "approvals": [
+      {
+        "id": "a12",
+        "kind": "action",
+        "app": "Firefox",
+        "text": "Rem wants to press Enter in Firefox",
+        "choices": []
+      }
+    ],
+    "thread_id": "3f2e1d0c-b9a8-4776-8554-433221100fed",
+    "session": "voice-1734647000000",
+    "voice": "listening",
+    "voice_status": "Listening",
+    "voice_source": "phone",
+    "queue": [
+      {
+        "text": "Go to YouTube Music in Firefox",
+        "running": true
+      },
+      {
+        "text": "Turn the volume down",
+        "running": false
+      }
+    ],
+    "reply": "Opened YouTube Music.",
+    "failed": false,
+    "can_start": false,
+    "wake_word": "computer",
+    "phone_wake": false,
+    "preview": true
+  }
+}

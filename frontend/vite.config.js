@@ -43,8 +43,12 @@ export default defineConfig({
     rolldownOptions: { plugins: [monacoPatches()] },
   },
   server: {
-    // What's new imports the repository's CHANGELOG.md, outside this folder.
-    fs: { allow: [searchForWorkspaceRoot(process.cwd()), fileURLToPath(new URL("../CHANGELOG.md", import.meta.url))] },
+    // What's new and the shared Rem artwork each import one file outside this folder.
+    fs: { allow: [
+      searchForWorkspaceRoot(process.cwd()),
+      fileURLToPath(new URL("../CHANGELOG.md", import.meta.url)),
+      fileURLToPath(new URL("../mobile/android/app/src/main/res/raw/rem_picture_layers.json", import.meta.url)),
+    ] },
     proxy: {
       "/api": apiProxy.proxy,
     },

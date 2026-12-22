@@ -619,7 +619,7 @@ method = "POST"
 url = "https://api.example.com/issues"
 expected_statuses = [201]
 response_mode = "json"
-secret_fields = ["Authorization"]
+secret_fields = ["headers.Authorization"]
 
 [nodes.headers]
 Authorization = "{{secret.API_TOKEN}}"

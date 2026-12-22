@@ -12,6 +12,7 @@ from typing import Any
 
 from gofer.subscriptions.tool_trace import per_call_receipts
 from gofer.ui import rem_auto_mode as auto_mode
+from gofer.ui import rem_device_test as device_tests
 from gofer.ui import rem_project_checks as project_checks
 from gofer.ui import rem_proving_test as proving_tests
 from gofer.ui import rem_review_findings as review_findings
@@ -57,6 +58,15 @@ REVIEW_RULES = (
     "When occurrence is present, judge this run's period: covering what is new "
     "since new_since passes, and so does a clear report that nothing new happened. "
     "Earlier findings presented as new do not.\n"
+    "The worker runs in a sandbox like yours. Never ask it in feedback or findings for "
+    "evidence that sandbox can't produce: a screenshot or capture the sandbox blocks, one "
+    "that needs a tool this thread doesn't have on (such as Browser), a real device, an "
+    "account, network access or a person's check, and never 'when it is available'. When "
+    "only such evidence is missing, judge from what can be checked (the source, tests, "
+    "builds and check receipts) and say in the evidence what couldn't be captured; when "
+    "a criterion itself asks for that evidence, mark it unknown and say why instead of "
+    "asking the worker for it. Your own sandbox's limits are never the work's problem to "
+    "fix.\n"
 )
 
 # Added to a review when the change touches paths that decision records are about.
@@ -161,8 +171,12 @@ def worker_instructions(
     auto: bool,
     sleeping_guidance: str,
     ui_review: bool = False,
+    device_guidance: str = "",
 ) -> str:
     """A worker turn's instructions: its role, limits, guidance and the private task.
+
+    ``device_guidance`` is rem_device_test.guidance, the emulator lane's rule where it
+    can run, added after the proving-test rule.
 
     ``glossary`` is RemHome._glossary_pointer's line (or nothing), ``auto`` whether auto
     mode governs the run, ``sleeping_guidance`` rem_home_sleep.guidance for the turn and
@@ -205,7 +219,11 @@ def worker_instructions(
         + sleeping_guidance.lstrip("\n")
         + "\n"
         + (auto_mode.WORKER_GUIDANCE if auto else "")
-        + (PROVING_TEST_GUIDANCE if proving_test_asked(run["recipe"]) else "")
+        + (
+            PROVING_TEST_GUIDANCE + device_guidance
+            if proving_test_asked(run["recipe"])
+            else ""
+        )
         # Work that changes what a user sees is checked from screenshots (rem_ui_review).
         + (
             ui_review_rules.WORKER_GUIDANCE
@@ -241,6 +259,7 @@ def review_prompt(
     ui_changes: list[str] | None = None,
     ui_review: bool = False,
     ui_screenshots: list[str] | None = None,
+    device: dict[str, Any] | None = None,
 ) -> str:
     """An independent review's instructions for one worker result.
 
@@ -253,14 +272,19 @@ def review_prompt(
     (rem_ui_review.worker_screenshots). A restart
     recovery's saved worker conversation is added by RemHome.
     """
+    # The review of a repair is bounded: only what round one found and the repair left,
+    # a regression, a failed criterion or a failed check sends the work back again.
+    later = review_findings.later_round(run)
     prompt = (
         REVIEW_RULES
         + review_findings.REVIEW_FORMAT
+        + (review_findings.LATER_ROUND if later else "")
         + standards
         + (auto_mode.REVIEW_GUIDANCE if auto else "")
         + (REVIEW_DECISIONS if decided and decided["records"] else "")
         + (project_checks.REVIEW_GUIDANCE if check is not None else "")
         + (REVIEW_PROVING_TEST if proving_test_asked(run["recipe"]) else "")
+        + (device_tests.REVIEW_GUIDANCE if device is not None else "")
         + (
             ui_review_rules.REVIEW_GUIDANCE
             if ui_review and proving_test_asked(run["recipe"])
@@ -269,6 +293,7 @@ def review_prompt(
         + encode(
             {
                 "recipe": run["recipe"],
+                **({"earlier_feedback": str(run.get("review_feedback") or "")} if later else {}),
                 **(
                     {"decision_records": decided["records"]}
                     if decided and decided["records"]
@@ -278,6 +303,11 @@ def review_prompt(
                 **(
                     {"raticode_proving_test": proving_tests.receipt(proving)}
                     if proving is not None
+                    else {}
+                ),
+                **(
+                    {"raticode_device_test": device_tests.receipt(device)}
+                    if device is not None
                     else {}
                 ),
                 **({"ui_changes": ui_changes} if ui_review and ui_changes else {}),

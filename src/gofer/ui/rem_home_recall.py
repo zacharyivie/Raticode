@@ -5,14 +5,18 @@ from __future__ import annotations
 import json
 import math
 import re
+import threading
 from collections import Counter
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from gofer.ui import rem_recall_store as recall_store
 from gofer.ui.rem_home_lookups import MAX_LOOKUPS, Lookup
-from gofer.ui.rem_home_store import RemHomeStore, with_author
+from gofer.ui.rem_home_store import RemHomeStore, run_field_sql, with_author, with_internals
+from gofer.ui.rem_run_fields import RunFields
 from gofer.ui.rem_thread_listing import LINKED_LISTED
 
 
@@ -323,16 +327,18 @@ def bounded_messages(messages: list[dict[str, Any]], budget: int) -> list[dict[s
     return list(reversed(result))
 
 
-# The run fields linked-thread listings and permission checks read, in one JSON array.
+# The run fields linked-thread listings and permission checks read: one JSON array, then
+# the Second Brain settings the run had (from run_internals once its config moved there).
 LINKED_RUN = (
-    "json_extract(r.body, '$.id', '$.task_id', '$.state', '$.recipe.project_dir', "
-    "'$.recipe.prompt', '$.config.brain')"
+    "json_extract(body, '$.id', '$.task_id', '$.state', '$.recipe.project_dir', "
+    "'$.recipe.prompt'), " + run_field_sql("$.config.brain")
 )
 
 
-def linked_run(fields: list[Any]) -> dict[str, Any]:
+def linked_run(fields: list[Any], brain_text: str | None) -> dict[str, Any]:
     """A run holding only the fields ``LINKED_RUN`` read, shaped like the stored run."""
-    identity, task_id, state, project_dir, prompt, brain = fields
+    identity, task_id, state, project_dir, prompt = fields
+    brain = json.loads(brain_text) if brain_text is not None else None
     recipe: dict[str, Any] = {"project_dir": project_dir}
     if prompt is not None:
         recipe["prompt"] = prompt
@@ -340,6 +346,20 @@ def linked_run(fields: list[Any]) -> dict[str, Any]:
     if brain is not None:
         run["config"] = {"brain": brain}
     return run
+
+
+# Every run's ``LINKED_RUN`` fields, read again only for runs written since: workers write
+# runs all the time, and each such write made recall parse every linked run again.
+LINKED_RUNS = RunFields(
+    LINKED_RUN, lambda _identity, columns: linked_run(json.loads(columns[0]), columns[1])
+)
+
+
+# Each Rem database's linked threads with their run IDs, and the version they were read
+# at. A reply makes a new RemRecall, so the cache lives here; reading them parsed every
+# linked thread and joined threads, runs, tasks and messages on every reply.
+_linked_cache: dict[Path, tuple[tuple[int, ...], list[tuple[dict[str, Any], str]]]] = {}
+_linked_lock = threading.Lock()
 
 
 class RemRecall:
@@ -538,18 +558,44 @@ class RemRecall:
 
         Each run comes back with only the fields recall reads (see ``LINKED_RUN``):
         whole run bodies average hundreds of kilobytes, and decoding all of them took
-        seconds and stalled the backend's other threads while it ran.
+        seconds and stalled the backend's other threads while it ran. Which threads are
+        linked, and their bodies, are kept until a write changes them (``linked_count``),
+        and callers never change them. Each read joins them to ``LINKED_RUNS``, which
+        reads again only the runs saved since, so a run's state stays current while a
+        worker's progress saves leave the threads cached.
         """
+        # The file's identity changes when a backup is restored in its place.
+        stat = self.store.path.stat()
         with self.store.read() as db:
-            rows = db.execute(
-                f"SELECT t.body, {LINKED_RUN} FROM threads t JOIN runs r "
-                "ON r.id=json_extract(t.body, '$.managedRunId') JOIN tasks task ON task.id=r.task "
-                "WHERE json_extract(task.body, '$.deleted_at') IS NULL AND EXISTS "
-                "(SELECT 1 FROM messages m WHERE json_extract(m.body, '$.work.run_id')=r.id) "
-                "ORDER BY t.rowid DESC"
-            ).fetchall()
-        pairs = [(json.loads(row[0]), linked_run(json.loads(row[1]))) for row in rows]
-        return [(thread, run) for thread, run in pairs if self.permitted(run)]
+            count = recall_store.linked_count(db)
+            version = None if count is None else (stat.st_dev, stat.st_ino, count)
+            with _linked_lock:
+                cached = _linked_cache.get(self.store.path)
+            if version is not None and cached is not None and cached[0] == version:
+                rows = cached[1]
+            else:
+                rows = [
+                    (json.loads(body), identity)
+                    for body, identity in db.execute(
+                        "SELECT t.body, r.id FROM threads t JOIN runs r "
+                        "ON r.id=json_extract(t.body, '$.managedRunId') "
+                        "JOIN tasks task ON task.id=r.task "
+                        "WHERE json_extract(task.body, '$.deleted_at') IS NULL AND EXISTS "
+                        "(SELECT 1 FROM messages m "
+                        "WHERE json_extract(m.body, '$.work.run_id')=r.id) "
+                        "ORDER BY t.rowid DESC"
+                    )
+                ]
+                if version is not None:
+                    with _linked_lock:
+                        _linked_cache[self.store.path] = (version, rows)
+            # The same snapshot: every run the rows name is among these.
+            runs = LINKED_RUNS.read(db, self.store.path)
+        return [
+            (thread, runs[identity])
+            for thread, identity in rows
+            if identity in runs and self.permitted(runs[identity])
+        ]
 
     def linked_threads(self) -> list[dict[str, Any]]:
         """Every readable linked task thread in brief, for the threads lookup."""
@@ -599,7 +645,13 @@ class RemRecall:
         with self.store.read() as db:
             weights = self.rare_words(db, query)
             distinct = self.distinctive(weights)
-            # One query per thread, reading each message's text once for all the words.
+            # Every thread's words from plain text and its trigram index (rem_recall_store).
+            # Until an older store's text is filled in, or for a thread with a message
+            # that isn't strict JSON, one query per thread parses its messages instead.
+            ready = bool(weights) and recall_store.complete(db)
+            found_by_thread = recall_store.words_found(db, list(weights)) if ready else {}
+            if weights and not recall_store.filled(db):
+                recall_store.start_backfill(self.store)
             found_query = (
                 "SELECT "
                 + ", ".join("coalesce(max(instr(text, ?) > 0), 0)" for _ in weights)
@@ -607,13 +659,16 @@ class RemRecall:
                 "FROM thread_messages WHERE thread=? AND "
                 "coalesce(json_extract(body, '$.kind'), '') != 'thought')"
             )
+            nothing = (0,) * len(weights)
             for thread, run in pairs:
                 text = (thread["title"] + " " + run["recipe"]["prompt"]).casefold()
                 score = sum(weight for w, weight in weights.items() if w in text)
                 hits = {w for w in distinct if w in text}
                 score += 4 if run["id"] in linked else 0
                 if weights:
-                    found = db.execute(found_query, [*weights, thread["id"]]).fetchone()
+                    found = found_by_thread.get(thread["id"], nothing) if ready else None
+                    if found is None:
+                        found = db.execute(found_query, [*weights, thread["id"]]).fetchone()
                     score += 2 * max(
                         (
                             weight
@@ -666,9 +721,11 @@ class RemRecall:
                 "(SELECT 1 FROM messages m WHERE json_extract(m.body, '$.work.run_id')=r.id)",
                 (request.thread_id,),
             ).fetchone()
-            if not row or not self.permitted(json.loads(row[1])):
+            # The check reads the run's config, kept beside its body.
+            run = with_internals(db, json.loads(row[1]), ("config",)) if row else {}
+            if not row or not self.permitted(run):
                 return {"thread_id": request.thread_id, "unavailable": True}
-            thread, run = json.loads(row[0]), json.loads(row[1])
+            thread = json.loads(row[0])
             anchor = None
             if request.before_message_id:
                 anchor = db.execute(

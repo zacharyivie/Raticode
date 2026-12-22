@@ -39,49 +39,84 @@ class NetworkPolicyTarget(NetworkPolicyResult):
     connect_port: int = 443
 
 
+class AddressRefused(ValueError):
+    """``checked_address`` refused a host: ``address`` is the refused answer, or empty
+    when the host resolved to no usable address."""
+
+    def __init__(self, host: str, address: str = "") -> None:
+        if address:
+            message = f"{host} resolves to the blocked address {address}"
+        else:
+            message = f"{host} did not resolve to a usable address"
+        super().__init__(message)
+        self.host = host
+        self.address = address
+
+
+def checked_address(
+    host: str,
+    port: int,
+    resolver: AddressResolver | None = None,
+    allowlist: Iterable[str] = (),
+) -> str:
+    """The one address to connect to for ``host``, after a single lookup.
+
+    An IP-literal host is used as it is, with no lookup. Every answer must pass
+    ``_address_is_blocked`` (loopback, private, link-local, multicast, reserved,
+    unspecified, not global, IPv4 carried in IPv6) unless ``allowlist`` admits the host
+    or that answer. Raises ``AddressRefused`` for the first refused answer, or when the
+    host resolves to nothing usable. The caller connects to the returned address only,
+    so a later DNS answer can't swap it.
+    """
+    entries = tuple(_parse_allowlist(allowlist))
+    normalized_host = _normalize_host(host)
+    literal = _parse_ip(normalized_host)
+    if literal is not None:
+        answers: tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, ...] = (literal,)
+    else:
+        try:
+            raw = tuple((resolver or resolve_host_addresses)(host, port))
+        except (OSError, UnicodeError):
+            raw = ()
+        parsed = (_parse_ip(str(text)) for text in raw)
+        answers = tuple(dict.fromkeys(address for address in parsed if address is not None))
+    if not answers:
+        raise AddressRefused(host)
+    host_allowed = _host_allowlist_match(normalized_host, entries) is not None
+    for address in answers:
+        if host_allowed or _address_allowlist_match(address, entries) is not None:
+            continue
+        if _address_is_blocked(address):
+            raise AddressRefused(host, str(address))
+    return str(answers[0])
+
+
 def validate_http_request_url(
     url: str,
     *,
     allowlist: Iterable[str] = (),
     resolver: AddressResolver | None = None,
 ) -> NetworkPolicyResult:
+    """Check a URL without connecting, for preflight and run checks.
+
+    A host that doesn't resolve passes here; the request itself fails later.
+    """
     parsed = parse_http_request_url(url)
     safe_url = _safe_url_for_error(parsed)
-    scheme = parsed.scheme.lower()
-    if scheme not in {"http", "https"}:
-        raise NetworkPolicyViolation(
-            f"unsupported URL scheme '{parsed.scheme or '<missing>'}'",
-            safe_url,
-        )
-    host = parsed.hostname
-    if not host:
-        raise NetworkPolicyViolation("missing URL host", safe_url)
-
-    normalized_host = _normalize_host(host)
+    allowlist = tuple(allowlist)
     entries = tuple(_parse_allowlist(allowlist))
-    host_allow = _host_allowlist_match(normalized_host, entries)
+    host, host_allow = _checked_http_host(parsed, safe_url, entries)
     if host_allow is not None:
         return NetworkPolicyResult(url=url, host=host, port=parsed.port, allowed_by=host_allow)
-
-    if normalized_host in METADATA_HOSTNAMES:
-        raise NetworkPolicyViolation(
-            f"metadata host '{normalized_host}' is blocked",
-            safe_url,
-        )
-
-    direct_address = _parse_ip(normalized_host)
-    if direct_address is not None:
-        return _validate_address(url, safe_url, host, parsed.port, direct_address, entries)
-
-    resolved_addresses = tuple((resolver or resolve_host_addresses)(host, parsed.port))
-    for address_text in resolved_addresses:
-        address = _parse_ip(address_text)
-        if address is None:
-            continue
-        result = _validate_address(url, safe_url, host, parsed.port, address, entries)
-        if result.allowed_by is None and not _address_is_blocked(address):
-            continue
-    return NetworkPolicyResult(url=url, host=host, port=parsed.port)
+    try:
+        address = checked_address(host, _connect_port(parsed), resolver, allowlist)
+    except AddressRefused as refused:
+        if not refused.address:
+            return NetworkPolicyResult(url=url, host=host, port=parsed.port)
+        raise _blocked(refused.address, safe_url) from None
+    return NetworkPolicyResult(
+        url=url, host=host, port=parsed.port, allowed_by=allowlist_match(host, address, allowlist)
+    )
 
 
 def resolve_http_request_target(
@@ -90,70 +125,76 @@ def resolve_http_request_target(
     allowlist: Iterable[str] = (),
     resolver: AddressResolver | None = None,
 ) -> NetworkPolicyTarget:
+    """Check a URL and the one address its request connects to, with a single lookup."""
     parsed = parse_http_request_url(url)
-    result = validate_http_request_url(url, allowlist=allowlist, resolver=resolver)
-    port = result.port or (80 if parsed.scheme.lower() == "http" else 443)
-    normalized_host = _normalize_host(result.host)
-    address = _parse_ip(normalized_host)
-    if address is not None:
-        return NetworkPolicyTarget(
-            url=result.url,
-            host=result.host,
-            port=result.port,
-            allowed_by=result.allowed_by,
-            connect_host=str(address),
-            connect_port=port,
-        )
-
-    resolved_addresses = tuple((resolver or resolve_host_addresses)(result.host, result.port))
-    if result.allowed_by is not None:
-        for address_text in resolved_addresses:
-            address = _parse_ip(address_text)
-            if address is None:
-                continue
-            return NetworkPolicyTarget(
-                url=result.url,
-                host=result.host,
-                port=result.port,
-                allowed_by=result.allowed_by,
-                connect_host=str(address),
-                connect_port=port,
-            )
-
+    safe_url = _safe_url_for_error(parsed)
+    allowlist = tuple(allowlist)
     entries = tuple(_parse_allowlist(allowlist))
-    for address_text in resolved_addresses:
-        address = _parse_ip(address_text)
-        if address is None:
-            continue
-        address_result = _validate_address(
-            url,
-            _safe_url_for_error(parsed),
-            result.host,
-            result.port,
-            address,
-            entries,
-        )
-        return NetworkPolicyTarget(
-            url=result.url,
-            host=result.host,
-            port=result.port,
-            allowed_by=result.allowed_by or address_result.allowed_by,
-            connect_host=str(address),
-            connect_port=port,
-        )
-
-    raise NetworkPolicyViolation(
-        f"host '{normalized_host}' did not resolve to a usable address",
-        _safe_url_for_error(parsed),
+    host, _host_allow = _checked_http_host(parsed, safe_url, entries)
+    port = _connect_port(parsed)
+    try:
+        address = checked_address(host, port, resolver, allowlist)
+    except AddressRefused as refused:
+        if refused.address:
+            raise _blocked(refused.address, safe_url) from None
+        raise NetworkPolicyViolation(
+            f"host '{_normalize_host(host)}' did not resolve to a usable address",
+            safe_url,
+        ) from None
+    return NetworkPolicyTarget(
+        url=url,
+        host=host,
+        port=parsed.port,
+        allowed_by=allowlist_match(host, address, allowlist),
+        connect_host=address,
+        connect_port=port,
     )
 
 
+def _checked_http_host(
+    parsed: urllib.parse.SplitResult,
+    safe_url: str,
+    entries: tuple[tuple[str, object], ...],
+) -> tuple[str, str | None]:
+    """The URL's host and the allowlist entry naming it, after the scheme, host and
+    metadata-host checks. A host the allowlist names skips the metadata check."""
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise NetworkPolicyViolation(
+            f"unsupported URL scheme '{parsed.scheme or '<missing>'}'",
+            safe_url,
+        )
+    host = parsed.hostname
+    if not host:
+        raise NetworkPolicyViolation("missing URL host", safe_url)
+    normalized_host = _normalize_host(host)
+    host_allow = _host_allowlist_match(normalized_host, entries)
+    if host_allow is None and normalized_host in METADATA_HOSTNAMES:
+        raise NetworkPolicyViolation(
+            f"metadata host '{normalized_host}' is blocked",
+            safe_url,
+        )
+    return host, host_allow
+
+
+def _connect_port(parsed: urllib.parse.SplitResult) -> int:
+    return parsed.port or (80 if parsed.scheme.lower() == "http" else 443)
+
+
+def _blocked(address: str, safe_url: str) -> NetworkPolicyViolation:
+    return NetworkPolicyViolation(f"blocked private or local address '{address}'", safe_url)
+
+
 def resolve_host_addresses(host: str, port: int | None) -> Iterable[str]:
+    """Every address ``host`` resolves to, in the resolver's order, each once."""
     try:
         records = socket.getaddrinfo(host, port or 443, type=socket.SOCK_STREAM)
-    except OSError:
+    except (OSError, UnicodeError):
         return ()
-    return {record[4][0] for record in records if record[4] and isinstance(record[4][0], str)}
+    return tuple(
+        dict.fromkeys(
+            record[4][0] for record in records if record[4] and isinstance(record[4][0], str)
+        )
+    )
 
 
 def allowlist_match(host: str, address: str | None, allowlist: Iterable[str]) -> str | None:
@@ -167,25 +208,6 @@ def allowlist_match(host: str, address: str | None, allowlist: Iterable[str]) ->
     return matched
 
 
-def _validate_address(
-    url: str,
-    safe_url: str,
-    host: str,
-    port: int | None,
-    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
-    entries: tuple[tuple[str, object], ...],
-) -> NetworkPolicyResult:
-    address_allow = _address_allowlist_match(address, entries)
-    if address_allow is not None:
-        return NetworkPolicyResult(url=url, host=host, port=port, allowed_by=address_allow)
-    if _address_is_blocked(address):
-        raise NetworkPolicyViolation(
-            f"blocked private or local address '{address}'",
-            safe_url,
-        )
-    return NetworkPolicyResult(url=url, host=host, port=port)
-
-
 # IPv6 ranges that carry an IPv4 address Python's is_global doesn't look inside: the
 # deprecated IPv4-compatible form (::a.b.c.d) and NAT64's well-known prefix, which a
 # NAT64 network routes to that IPv4 address.
@@ -197,31 +219,45 @@ _EMBEDDED_V4 = (
 )
 
 
+def _carried_ipv4(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> ipaddress.IPv4Address | None:
+    """The IPv4 address an IPv6 address carries (mapped, compatible, NAT64, translated)."""
+    if not isinstance(address, ipaddress.IPv6Address):
+        return None
+    if address.ipv4_mapped is not None:
+        return address.ipv4_mapped
+    for network in _EMBEDDED_V4:
+        if address in network:
+            return ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
+    return None
+
+
 def is_global_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """``is_global``, judging an IPv6 address that carries an IPv4 one by that IPv4 one."""
-    if isinstance(address, ipaddress.IPv6Address):
-        # Site-local (fec0::/10) is deprecated but still routes to the local site, and
-        # Python counts it as global.
-        if address.is_site_local:
-            return False
-        if address.ipv4_mapped is not None:
-            return address.ipv4_mapped.is_global
-        for network in _EMBEDDED_V4:
-            if address in network:
-                return ipaddress.IPv4Address(int(address) & 0xFFFFFFFF).is_global
-    return address.is_global
+    # Site-local (fec0::/10) is deprecated but still routes to the local site, and
+    # Python counts it as global.
+    if isinstance(address, ipaddress.IPv6Address) and address.is_site_local:
+        return False
+    carried = _carried_ipv4(address)
+    return (carried or address).is_global
 
 
 def _address_is_blocked(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    return (
-        address.is_loopback
+    if not is_global_address(address):
         # Shared address space (100.64.0.0/10) is neither private nor global.
         # It can route to internal carrier/VPN services and needs explicit consent.
-        or not is_global_address(address)
-        or address.is_link_local
-        or address.is_multicast
-        or address.is_reserved
-        or address.is_unspecified
+        return True
+    # An IPv6 address that carries an IPv4 one is judged by that IPv4 one: Python calls
+    # all of ::/8 reserved, NAT64 of a public address included.
+    judged = _carried_ipv4(address) or address
+    return (
+        judged.is_loopback
+        or judged.is_link_local
+        # Python counts multicast (224.0.0.0/4, ff00::/8) as global.
+        or judged.is_multicast
+        or judged.is_reserved
+        or judged.is_unspecified
     )
 
 

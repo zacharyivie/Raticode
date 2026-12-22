@@ -21,7 +21,7 @@ from pathlib import PurePath
 from typing import Any
 from uuid import uuid4
 
-from gofer.ui.rem_home_models import now
+from gofer.ui.rem_home_models import RemConflict, now
 from gofer.utils.instants import aware_instant
 
 TEXT_LIMIT = 2000
@@ -73,6 +73,21 @@ def mode(settings: dict[str, Any]) -> str:
     return value if value in MODES else "on"
 
 
+def revision(item: dict[str, Any]) -> int:
+    """Older memories start at revision one, without a write on first read."""
+    return int(item.get("revision", 1))
+
+
+def check_revision(item: dict[str, Any], payload: dict[str, Any]) -> None:
+    # The CLI and older phones send no revision. Never treat a malformed one as absent.
+    if "expected_revision" in payload:
+        expected = payload["expected_revision"]
+        if type(expected) is not int or expected < 1:
+            raise ValueError("Invalid memory revision")
+        if expected != revision(item):
+            raise RemConflict("This memory changed elsewhere. Review the latest version.")
+
+
 def _saved_at(item: dict[str, Any]) -> str:
     return str(item.get("edited_at") or item.get("created_at") or "")
 
@@ -122,6 +137,17 @@ def project_of(item: dict[str, Any]) -> str | None:
     """The project root a memory belongs to, or None for a global memory."""
     root = item.get("project")
     return root if isinstance(root, str) and root else None
+
+
+def by_project_and_text(saved: dict[str, Any]) -> dict[tuple[str | None, str], dict[str, Any]]:
+    """Index additions by exact project root (None for every project) and folded words."""
+    known: dict[tuple[str | None, str], dict[str, Any]] = {}
+    for item in saved.values():
+        key = project_of(item), str(item.get("text") or "").strip().casefold()
+        # Edits and moves can leave several matches. An active one always wins.
+        if key not in known or ended(known[key]):
+            known[key] = item
+    return known
 
 
 def in_project(root: str, place: str) -> bool:
@@ -316,6 +342,7 @@ def apply(
     current = mode(settings)
     result = dict(saved)
     record: dict[str, list[dict[str, Any]]] = {"saved": [], "updated": [], "forgotten": []}
+    corrections: dict[str, dict[str, Any]] = {}
     refused = 0
     if current != "off":
         for change in changes:
@@ -324,7 +351,11 @@ def apply(
                 continue
             if change.action == "forget":
                 del result[change.id]
-                record["forgotten"].append({"id": change.id, "text": item["text"], "item": item})
+                corrections.pop(change.id, None)
+                original = saved[change.id]
+                record["forgotten"].append(
+                    {"id": change.id, "text": original["text"], "item": original}
+                )
                 continue
             text = (change.text or "").strip()
             if not text or text == item["text"]:
@@ -332,61 +363,129 @@ def apply(
             if looks_secret(text):
                 refused += 1
                 continue
-            result[change.id] = {**item, "text": text, "edited_at": now()}
-            # "written" keeps the reply's own words; "text" follows later edits for display.
-            record["updated"].append(
-                {"id": change.id, "text": text, "written": text, "previous": item["text"]}
-            )
-    if current == "on":
-        known = {str(item.get("text") or "").strip().casefold() for item in result.values()}
+            result[change.id] = {
+                **item,
+                "text": text,
+                "edited_at": now(),
+                "revision": revision(item) + 1,
+            }
+            # One Undo per memory, even if the reply corrected it several times.
+            # "text" follows later edits for display, "written" stays as sent.
+            corrections[change.id] = {
+                "id": change.id,
+                "text": text,
+                "written": text,
+                "previous": saved[change.id]["text"],
+                "revision": result[change.id]["revision"],
+            }
+        for identity, correction in corrections.items():
+            if correction["written"] == correction["previous"]:
+                result[identity] = saved[identity]
+            else:
+                record["updated"].append(correction)
+    ended_matches: set[tuple[str | None, str]] = set()
+    if current == "on" and added:
+        known = by_project_and_text(result)
         for memory in added:
             text, until = _proposed(memory)
-            if not text or len(text) > TEXT_LIMIT or text.casefold() in known:
+            if not text or len(text) > TEXT_LIMIT:
                 continue
             if looks_secret(text):
                 refused += 1
+                continue
+            project = project_for(text, projects)
+            key = project, text.casefold()
+            if key in known:
+                if ended(known[key]):
+                    ended_matches.add(key)
                 continue
             identity = str(uuid4())
             result[identity] = {
                 "text": text,
                 "source_message_id": source_message_id,
+                "revision": 1,
                 "created_at": now(),
             }
-            entry = {"id": identity, "text": text, "written": text}
-            project = project_for(text, projects)
+            entry = {"id": identity, "text": text, "written": text, "revision": 1}
             if project:
                 result[identity]["project"] = project
                 entry["project"] = project
             if until:
                 result[identity]["until"] = until
                 entry["until"] = until
-            known.add(text.casefold())
+            known[key] = result[identity]
             record["saved"].append(entry)
     summary: dict[str, Any] = {key: value for key, value in record.items() if value}
+    if ended_matches:
+        # Point to the right copies without putting ended memory text in chat history.
+        labels = set()
+        for root, _ in ended_matches:
+            if root:
+                name = project_name(root, projects).replace("`", "'")
+                labels.add(f"`{name}`")
+            else:
+                labels.add("every project")
+        where = ", ".join(sorted(labels))
+        summary["ended_notice"] = (
+            f"The memory for {where} is already saved but has ended."
+            if len(ended_matches) == 1
+            else f"{len(ended_matches)} matching memories for {where} have ended."
+        )
     if refused:
         summary["refused"] = refused
     return result, summary
 
 
-def undo(saved: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
-    """Reverse one reply's memory changes, leaving later edits by the user alone.
+def _unchanged(item: dict[str, Any], entry: dict[str, Any]) -> bool:
+    if entry.get("removed") or item["text"] != entry.get("written", entry.get("text")):
+        return False
+    if revision(item) != revision(entry):
+        return False
+    # Older saves recorded the project and end date even before revisions.
+    if "revision" in entry:
+        return True
+    return project_of(item) == project_of(entry) and until_of(item) == until_of(entry)
 
-    A saved or updated memory whose words no longer match what the reply wrote
-    was changed afterwards, so Undo keeps it as it is now.
-    """
+
+def undo(saved: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
+    """Reverse untouched changes and mark each skipped entry in the reply's note."""
     result = dict(saved)
     for entry in record.get("saved", []):
         item = result.get(entry["id"])
-        if item and item.get("text") == entry.get("written", entry.get("text")):
+        if item and _unchanged(item, entry):
             del result[entry["id"]]
+        else:
+            entry["skipped"] = "edited" if item else "forgotten"
     for entry in record.get("updated", []):
         item = result.get(entry["id"])
-        written = entry.get("written", entry.get("text"))
-        if item and item.get("text") == written and entry.get("previous"):
-            result[entry["id"]] = {**item, "text": entry["previous"], "edited_at": now()}
+        # Older corrections recorded neither project nor end date. The current
+        # revision alone cannot tell us when either of those fields changed.
+        if (
+            item
+            and "revision" not in entry
+            and item["text"] == entry.get("written", entry.get("text"))
+        ):
+            entry["skipped"] = "unverified"
+        elif item and _unchanged(item, entry) and entry.get("previous"):
+            result[entry["id"]] = {
+                **item,
+                "text": entry["previous"],
+                "edited_at": now(),
+                "revision": revision(item) + 1,
+            }
+        else:
+            entry["skipped"] = "edited" if item else "forgotten"
     for entry in record.get("forgotten", []):
         if entry["id"] not in result and isinstance(entry.get("item"), dict):
-            result[entry["id"]] = entry["item"]
+            result[entry["id"]] = {**entry["item"], "revision": revision(entry["item"]) + 1}
+        else:
+            entry["skipped"] = "edited" if entry["id"] in result else "forgotten"
+    # A timestamp alone on older replies says only that someone pressed Undo.
+    entries = [e for kind in ("saved", "updated", "forgotten") for e in record.get(kind, [])]
+    skipped = sum("skipped" in entry for entry in entries)
+    record["undo_result"] = (
+        "none" if skipped == len(entries) else "partial" if skipped else "complete"
+    )
     return result
 
 
@@ -402,10 +501,10 @@ def scrub(record: dict[str, Any], identity: str, text: str | None) -> bool:
             if entry.get("id") != identity:
                 continue
             if text is None:
-                for field in ("text", "written", "previous", "item"):
-                    if field in entry:
-                        entry.pop(field)
-                        changed = True
+                # Only the identity and Undo outcome can survive Forget.
+                for field in entry.keys() - {"id", "removed", "skipped"}:
+                    entry.pop(field)
+                    changed = True
                 entry["removed"] = True
             elif entry.get("text") != text:
                 if key != "forgotten":
@@ -429,6 +528,11 @@ def phone_record(record: Any) -> dict[str, Any] | None:
                     "id": str(e.get("id") or "")[:64],
                     "text": str(e.get("text") or "")[:TEXT_LIMIT],
                     "removed": e.get("removed") is True,
+                    **(
+                        {"skipped": e["skipped"]}
+                        if e.get("skipped") in ("edited", "forgotten", "unverified")
+                        else {}
+                    ),
                     **({"until": str(e["until"])[:80]} if e.get("until") else {}),
                 }
                 for e in entries[:10]
@@ -439,4 +543,6 @@ def phone_record(record: Any) -> dict[str, Any] | None:
     if isinstance(record.get("refused"), int):
         shown["refused"] = record["refused"]
     shown["undone"] = bool(record.get("undone_at"))
+    if shown["undone"] and record.get("undo_result") in ("complete", "partial", "none"):
+        shown["undo_result"] = record["undo_result"]
     return shown

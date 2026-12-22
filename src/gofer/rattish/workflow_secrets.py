@@ -9,7 +9,7 @@ A reference checks the keychain first. When the keychain has no saved value, or 
 it, a headless backend with a secrets folder (:mod:`gofer.core.secrets_folder`) reads the
 read-only file ``workflow-secret-NAME``. Last comes the environment variable with the same
 name, so workflows that read secrets from the environment keep working. The keychain is
-only asked about names the index lists, so a workflow that uses only environment
+only asked at runtime about names the index lists, so a workflow that uses only environment
 variables never touches it. Saving still needs the keychain; Raticode never writes the
 folder. Nothing here returns, logs or exports a saved value except to the
 runtime binding that asked for it, which redacts it from node results.
@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import threading
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -40,6 +41,7 @@ from gofer.core.secrets_folder import (
     workflow_secret_file,
 )
 from gofer.core.secrets_folder import WORKFLOW_SECRET_PREFIX as FOLDER_FILE_PREFIX
+from gofer.rattish.lexer import strict_json_loads
 from gofer.utils.atomic_output import replace_file
 from gofer.utils.paths import get_data_dir
 
@@ -67,6 +69,10 @@ class WorkflowSecretError(ValueError):
     def __init__(self, message: str, source: str | None = None) -> None:
         super().__init__(message)
         self.source = source
+
+
+class WorkflowSecretConflict(WorkflowSecretError):
+    """An addition would replace a saved secret."""
 
 
 class _Store(Protocol):
@@ -148,29 +154,51 @@ def _index_path(data_dir: Path | None) -> Path:
     return _root(data_dir) / INDEX_FILE
 
 
-def _load(data_dir: Path | None) -> dict[str, dict[str, str]]:
+def _read_index(data_dir: Path | None) -> dict[str, Any]:
+    path = _index_path(data_dir)
+    # A dangling link or a file that disappears during the read isn't a first save.
     try:
-        raw = json.loads(_index_path(data_dir).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
         return {}
-    secrets = raw.get("secrets") if isinstance(raw, dict) else None
-    if not isinstance(secrets, dict):
-        return {}
-    clean: dict[str, dict[str, str]] = {}
-    for name, entry in secrets.items():
-        if (
-            isinstance(name, str)
-            and _NAME.fullmatch(name)
-            and isinstance(entry, dict)
-            and isinstance(entry.get("revision"), str)
-            and entry["revision"]
-        ):
-            updated = entry.get("updatedAt")
-            clean[name] = {
-                "revision": entry["revision"],
-                "updatedAt": updated if isinstance(updated, str) else "",
-            }
-    return clean
+    if not stat.S_ISREG(mode):
+        raise ValueError("Expected a regular file")
+    raw = strict_json_loads(path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(raw, dict)
+        or raw.keys() != {"version", "secrets"}
+        or type(raw["version"]) is not int
+        or raw["version"] != 1
+        or not isinstance(raw["secrets"], dict)
+        or len(raw["secrets"]) > MAX_SECRETS
+    ):
+        raise ValueError("Invalid workflow secret index")
+    entries: dict[str, Any] = raw["secrets"]
+    return entries
+
+
+def _load(data_dir: Path | None) -> dict[str, dict[str, str]]:
+    """Validate every entry before listing or rewriting the index."""
+    try:
+        entries = _read_index(data_dir)
+        for name, entry in entries.items():
+            if (
+                not _NAME.fullmatch(name)
+                or not isinstance(entry, dict)
+                or entry.keys() != {"revision", "updatedAt"}
+                or not isinstance(entry["revision"], str)
+                or not re.fullmatch(r"[0-9a-f]{32}", entry["revision"])
+                or not isinstance(entry["updatedAt"], str)
+                or datetime.fromisoformat(entry["updatedAt"]).tzinfo is None
+            ):
+                raise ValueError("Invalid workflow secret entry")
+        return entries
+    except (OSError, ValueError, RecursionError):
+        # Parser and filesystem errors can include private data.
+        raise WorkflowSecretError(
+            f"Raticode couldn't read the saved secret names. Check {INDEX_FILE} "
+            "in the data folder and try again."
+        ) from None
 
 
 def _save(data_dir: Path | None, secrets: dict[str, dict[str, str]]) -> None:
@@ -223,22 +251,53 @@ def list_folder_workflow_secrets(data_dir: Path | None = None) -> list[dict[str,
     return entries
 
 
+def _revision(name: str, data_dir: Path | None) -> str | None:
+    # Lookup only needs this name's revision. Applying the rewrite checks here
+    # could silently switch a workflow to a folder or environment credential.
+    path = _index_path(data_dir)
+    try:
+        if not path.is_file():
+            return None
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    entries = raw.get("secrets") if isinstance(raw, dict) else None
+    entry = entries.get(name) if isinstance(entries, dict) else None
+    revision = entry.get("revision") if isinstance(entry, dict) and _NAME.fullmatch(name) else None
+    return revision if isinstance(revision, str) and revision else None
+
+
 def workflow_secret_saved(name: str, data_dir: Path | None = None) -> bool:
-    return name in _load(data_dir)
+    return _revision(name, data_dir) is not None
 
 
-def save_workflow_secret(name: Any, value: Any, data_dir: Path | None = None) -> dict[str, Any]:
+def save_workflow_secret(
+    name: Any, value: Any, data_dir: Path | None = None, *, replace: bool = True
+) -> dict[str, Any]:
+    """Save a value. The CLI's `set` can replace an existing value by default."""
     name = check_name(name)
     value = _check_value(value)
     revision = uuid4().hex
     with _index_lock(data_dir):
         secrets = _load(data_dir)
+        if name in secrets and not replace:
+            raise WorkflowSecretConflict(
+                f"{name} is already saved. Choose Replace next to its name to change the value."
+            )
         if name not in secrets and len(secrets) >= MAX_SECRETS:
             raise WorkflowSecretError(f"Raticode keeps at most {MAX_SECRETS} workflow secrets.")
+        account = _account(data_dir, name)
         try:
-            _secret_store().put(
-                _account(data_dir, name), json.dumps({"revision": revision, "value": value})
-            )
+            store = _secret_store()
+            # A previous save may have written the keychain but failed to update the index.
+            if not replace and store.get(account) is not None:
+                raise WorkflowSecretConflict(
+                    f"{name} is already in the keychain. Restore {INDEX_FILE} in the data "
+                    "folder to use Replace, or choose another name."
+                )
+            store.put(account, json.dumps({"revision": revision, "value": value}))
+        except WorkflowSecretConflict:
+            raise
         except Exception:
             raise WorkflowSecretError(save_error(name)) from None
         secrets[name] = {"revision": revision, "updatedAt": datetime.now(UTC).isoformat()}
@@ -263,10 +322,20 @@ def remove_workflow_secret(name: Any, data_dir: Path | None = None) -> dict[str,
     return {"name": name, "removed": True}
 
 
-def _read_saved(name: str, revision: str, data_dir: Path | None) -> str:
+def saved_workflow_secret_value(name: str, data_dir: Path | None = None) -> str:
+    """Read the selected keychain entry now, without a cached or fallback value."""
+    revision = _revision(check_name(name), data_dir)
+    if revision is None:
+        raise WorkflowSecretError(
+            f"No keychain value is saved for {name}. Add it in Settings > Secrets.", "keychain"
+        )
+    return _read_saved(name, revision, data_dir, use_cache=False)
+
+
+def _read_saved(name: str, revision: str, data_dir: Path | None, *, use_cache: bool = True) -> str:
     account = _account(data_dir, name)
     with _lock:
-        cached = _cache.get((account, revision))
+        cached = _cache.get((account, revision)) if use_cache else None
         if cached is not None:
             return cached
         try:
@@ -276,13 +345,14 @@ def _read_saved(name: str, revision: str, data_dir: Path | None) -> str:
                 f"Workflow secret {name!r} is saved. {STORE_ERROR}", "keychain"
             ) from None
         value = record.get("value") if isinstance(record, dict) else None
-        if record.get("revision") != revision or not isinstance(value, str):
+        if not isinstance(value, str) or not value.strip() or record.get("revision") != revision:
             raise WorkflowSecretError(
                 f"Workflow secret {name!r} is missing from the system keychain. Save it again "
                 f"in Workflow settings > Secrets or with `Raticode rattish secrets set {name}`.",
                 "keychain",
             )
-        _cache[(account, revision)] = value
+        if use_cache:
+            _cache[(account, revision)] = value
         return value
 
 
@@ -311,11 +381,11 @@ def workflow_secret_value(
     value and neither the folder nor the environment has one.
     """
     env = os.environ if environ is None else environ
-    record = _load(data_dir).get(name)
+    revision = _revision(name, data_dir)
     keychain_error: WorkflowSecretError | None = None
-    if record is not None:
+    if revision is not None:
         try:
-            return _read_saved(name, record["revision"], data_dir)
+            return _read_saved(name, revision, data_dir)
         except WorkflowSecretError as exc:
             keychain_error = exc
     folder_value = _read_folder(name)

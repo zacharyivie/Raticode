@@ -202,7 +202,9 @@ def retired_organizations_request(event: dict[str, Any]) -> bool:
         return str(params.get("consumer") or "").startswith("org:")
     if op == "computers.run_there":
         return "organization_id" in params
-    return params.get("scope") == "organization"
+    # An older phone sends an empty organization_id with Rem tickets; a filled one named
+    # an organization ticket, and every one of those was deleted.
+    return params.get("scope") == "organization" or bool(params.get("organization_id"))
 
 
 def _refusal(reason: str) -> tuple[str, str]:
@@ -218,6 +220,10 @@ def _refusal(reason: str) -> tuple[str, str]:
         return "conflict", (
             "The desktop already has a different request with this number. Send it again."
         )
+    if reason == "desktop_locked":
+        from gofer.devices.phone_guard import DESKTOP_LOCKED_DETAIL
+
+        return "unauthorized", DESKTOP_LOCKED_DETAIL
     if reason in ("phone_locked", "suspicious_request"):
         from gofer.devices.phone_guard import LOCKED_DETAIL
 
@@ -419,6 +425,28 @@ class DeviceApplication:
         from gofer.devices.phone_guard import PhoneLocks
 
         self.locks = PhoneLocks(self)
+        from gofer.devices.phone_live import PhoneLive
+
+        # RT Computer Use's live channel: pushed state, controls, phone microphone, preview.
+        self.live = PhoneLive(
+            lambda: self.desktop.computer,
+            trusted=self.live_trusted,
+            check_speech=self.locks.check_speech,
+            check_answer=self.locks.check_answer,
+        )
+
+    def live_trusted(self, peer: str) -> bool:
+        """Whether [peer] may use live records: an active, unlocked phone allowed to control."""
+        with self.registry.lock:
+            row = self.registry.db.execute(
+                "SELECT role, state FROM peers WHERE device_id=?", (peer,)
+            ).fetchone()
+            return (
+                row is not None
+                and tuple(row) == ("controller", "active")
+                and self.desktop.allowed(peer)
+                and not self.locks.locked(peer)
+            )
 
     def _encode(self, peer: str, value: dict[str, Any]) -> bytes:
         raw = json.dumps(value, separators=(",", ":"), ensure_ascii=True).encode()
@@ -430,6 +458,13 @@ class DeviceApplication:
             self.registry._cipher.decrypt(value[:12], value[12:], ("application:" + peer).encode())
         )
         return result
+
+    def _is_desktop(self, peer: str) -> bool:
+        with self.registry.lock:
+            try:
+                return bool(self.registry._row(peer)["role"] == "desktop")
+            except PairingError:
+                return False
 
     def _trusted(self, peer: str) -> None:
         row = self.registry._row(peer)
@@ -579,6 +614,43 @@ class DeviceApplication:
                 )
             ]
 
+    def earlier_sync_answer(self, peer: str, event: dict[str, Any]) -> dict[str, Any] | None:
+        """The snapshot that answered ``event``, a sync request this peer already sent.
+
+        None for a new request, one sent with other contents under the same ID, or one
+        whose answer is no longer in the outbox. Call it before handle(), which records
+        a new request. The answer comes after the request's own cursor, so only that
+        part of the outbox is read; this runs only when a phone resends a request.
+        """
+        if event.get("type") != "sync.request" or not isinstance(event.get("id"), str):
+            return None
+        payload = event.get("payload")
+        after = payload.get("after_sequence") if isinstance(payload, dict) else None
+        after = after if isinstance(after, int) and not isinstance(after, bool) else 0
+        digest = hashlib.sha256(
+            json.dumps(event, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        with self.registry.lock:
+            db = self.registry.db
+            if not any(
+                db.execute(
+                    f"SELECT 1 FROM {table} WHERE peer=? AND id=? AND digest=?",
+                    (peer, event["id"], digest),
+                ).fetchone()
+                for table in ("device_inbox", "device_inbox_reads")
+            ):
+                return None
+            for (blob,) in db.execute(
+                "SELECT event FROM device_outbox WHERE peer=? AND sequence>? ORDER BY sequence",
+                (peer, after),
+            ):
+                answer = self._decode(peer, blob)
+                if answer.get("type") == "sync.snapshot" and answer.get("request_id") == event.get(
+                    "request_id"
+                ):
+                    return answer
+        return None
+
     def _prepare_desktop_read(self, peer: str, event: dict[str, Any]) -> dict[str, Any] | None:
         """Read Rem and usage data for a phone view outside the device lock.
 
@@ -617,12 +689,16 @@ class DeviceApplication:
             json.dumps(event, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
         try:
-            # Screens a phone's request before anything else, Rem included, sees it.
+            # Screens a phone's request, or a paired desktop's request that would run
+            # something here, before anything else, Rem included, sees it.
             blocked = self.locks.check(peer, event)
         except PairingError as exc:
             if str(exc) in _SESSION_ENDING:
                 raise
             return self._refuse(peer, event, digest, str(exc))
+        if blocked == "suspicious_request" and self._is_desktop(peer):
+            # The request that just locked a desktop gets the desktop's sentence.
+            blocked = "desktop_locked"
         if blocked:
             return self._refuse(peer, event, digest, blocked)
         prepared = self._prepare_desktop_read(peer, event)
@@ -1427,7 +1503,8 @@ class DeviceApplication:
         """Mark the oldest startable request running and return it, or None.
 
         A job a removed organization on another desktop queued before Organizations was
-        removed never starts: it fails, and its sender is told why.
+        removed never starts: it fails, and its sender is told why. A locked paired
+        desktop's queued turns stay queued until the user unlocks it.
         """
         with self.registry.transaction():
             row = None
@@ -1438,7 +1515,9 @@ class DeviceApplication:
                 "JOIN device_grants g ON g.peer=w.peer AND g.thread=w.thread WHERE "
                 "w.state='accepted' AND p.state='active' AND NOT EXISTS (SELECT 1 FROM "
                 "device_work busy WHERE busy.thread=w.thread AND busy.state='running') "
-                "ORDER BY w.rowid"
+                # A locked desktop's queued turns wait for the user's Unlock (phone_guard).
+                "AND NOT (p.role='desktop' AND EXISTS (SELECT 1 FROM device_phone_locks l "
+                "WHERE l.peer=w.peer)) ORDER BY w.rowid"
             ).fetchall():
                 queued = self._decode(candidate["peer"], candidate["event"])
                 if queued["type"] == "job.submit" and "rem_task" in queued["payload"]:
@@ -1558,16 +1637,19 @@ class DeviceApplication:
         (accepted, running, or cancelled when the sender asked to stop it), this
         desktop's Rem ``run_id`` once one was made, the ``task`` and the project's
         ``root`` here, and whether the sender still has the hosting grant
-        (``authorized``). A task whose sender was unpaired stays listed, not authorized,
-        so its run here is stopped instead of left running unseen.
+        (``authorized``), and whether the user must unlock the sender first (``locked``,
+        phone_guard). A task whose sender was unpaired stays listed, not authorized, so its
+        run here is stopped instead of left running unseen.
         """
         with self.registry.lock:
             rows = self.registry.db.execute(
                 "SELECT w.peer, w.request, w.thread, w.event, w.state, r.run_id, n.name, "
-                "p.state AS peer_state, g.context FROM device_rem_tasks r JOIN device_work w "
+                "p.state AS peer_state, g.context, l.peer IS NOT NULL AS locked "
+                "FROM device_rem_tasks r JOIN device_work w "
                 "ON w.peer=r.peer AND w.request=r.request LEFT JOIN peers p ON p.device_id=r.peer "
                 "LEFT JOIN peer_names n ON n.device_id=r.peer "
                 "LEFT JOIN device_grants g ON g.peer=w.peer AND g.thread=w.thread "
+                "LEFT JOIN device_phone_locks l ON l.peer=r.peer "
                 "WHERE r.settled=0 ORDER BY w.rowid"
             ).fetchall()
             tasks = []
@@ -1596,6 +1678,7 @@ class DeviceApplication:
                             and row["peer_state"] == "active"
                             and row["peer"] in self._hosting_peers()
                         ),
+                        "locked": bool(row["locked"]),
                     }
                 )
             return tasks

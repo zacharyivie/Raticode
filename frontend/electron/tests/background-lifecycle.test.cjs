@@ -35,8 +35,11 @@ test('cold startup creates the shell while backend and terminal readiness are pe
   const context = {
     shellPathReady: new Promise(resolve => { releaseShellPath = resolve; }),
     BrowserWindow: {}, session: {}, protocol: { handle() {} }, startReportPdfService: async () => ({ env: {} }),
+    reportPdfService: undefined, agentBrowserService: undefined,
     startAgentBrowserService: async () => ({}), agentBrowser: { handle() {} }, agentBrowserCapabilities: {},
     removeLegacyAgentBrowserConnection() {}, getGoferDataDir: () => '/data',
+    // RT Computer Use's Feature Preview is off, so nothing starts for it.
+    featurePreview: () => ({}), computerUse: null,
     app: { whenReady: () => ({ then: callback => { readyCallback = callback; } }),
       getPath: () => '/logs', getVersion: () => 'test', on() {} },
     createAppLog: () => ({ write() {}, emergency() {} }), captureMainConsole() {},
@@ -45,7 +48,7 @@ test('cold startup creates the shell while backend and terminal readiness are pe
     setupIpcHandlers() {}, setupAutoUpdater() {}, createBackgroundTray() {},
     allocateBackendPort: async () => 43210,
     startBackend: port => { assert.equal(port, 43210); return backend; },
-    startTerminalEditorServer: () => never,
+    terminalEditorServer: { start: () => never },
     createWindow: url => windows.push(url),
     showMainWindow() {}, isSmokeTest: false,
     createBackendErrorWindow: error => { throw error; },
@@ -160,6 +163,7 @@ function quitHarness() {
     isQuitting: false, quitPending: false, backendStoppedDuringQuit: false, backendProcess: undefined,
     archivesDrained: false, conversationArchives: { close: () => new Promise(() => {}) },
     showBackendCrash: error => crashes.push(error), logMainError() {}, Promise,
+    terminalSessions: new Map(), busyTerminals: () => [],
   };
   vm.runInNewContext(source.slice(start, end), context);
   context.completeLifecycle({ sender: owner }, { requestId: 'renderer-ready', ready: true });

@@ -97,7 +97,8 @@ object SourceControl {
     private fun historyCommit(json: JSONObject) = SourceHistoryCommit(json.optString("hash").take(40), json.optString("short").take(12),
         json.optString("author").take(80), json.optString("at").take(40), json.optString("subject").take(300), json.optString("body").take(2000),
         json.strings("parents").take(8), json.strings("labels").take(40), json.optBoolean("is_head"),
-        json.count("insertions"), json.count("deletions"), json.count("binary_files") ?: 0)
+        json.count("insertions"), json.count("deletions"), json.count("binary_files") ?: 0,
+        json.optJSONObject("rem")?.optString("name").orEmpty().take(40))
 
     /** A line count as git reported it, or null when it is missing or not a whole number of at least zero. */
     private fun JSONObject.count(key: String): Int? = (opt(key) as? Number)?.let { n ->
@@ -275,7 +276,9 @@ data class SourceRef(val id: String, val name: String, val hash: String, val typ
 data class SourceHistoryCommit(val hash: String, val short: String, val author: String, val at: String, val subject: String, val body: String,
                                val parents: List<String>, val labels: List<String>, val isHead: Boolean,
                                /** Null when the desktop sent no count; see [SourceControl.commitStats]. */
-                               val insertions: Int?, val deletions: Int?, val binaryFiles: Int)
+                               val insertions: Int?, val deletions: Int?, val binaryFiles: Int,
+                               /** The Rem whose task made it, from the desktop's own records; blank when none is known. */
+                               val rem: String = "")
 /** A commit's line counts and how to say them; [lines] is false when only binary files changed. */
 data class CommitStats(val insertions: Int, val deletions: Int, val binaryFiles: Int, val lines: Boolean, val label: String)
 /** A branch or tag whose newest commit isn't in the desktop's repository yet; History leaves it out. */

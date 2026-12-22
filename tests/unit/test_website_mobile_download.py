@@ -13,6 +13,8 @@ from typing import Any
 
 import pytest
 
+from tests.helpers.node import typescript_node
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WEBSITE = REPO_ROOT / "website"
 COMPONENTS = WEBSITE / ".vitepress" / "theme" / "components"
@@ -23,23 +25,9 @@ CERT = (
 CERT_HEX = CERT.replace(":", "").lower()
 
 
-def _node() -> str | None:
-    node = shutil.which("node")
-    if node is None:
-        return None
-    # Node strips TypeScript types from imported .ts files from 22.18 on.
-    module = (WEBSITE / "data" / "releases.ts").as_uri()
-    probe = subprocess.run(
-        [node, "--input-type=module", "-e", f"await import({json.dumps(module)})"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return node if probe.returncode == 0 else None
-
-
-NODE = _node()
-needs_node = pytest.mark.skipif(NODE is None, reason="needs Node 22.18 or newer")
+_TYPESCRIPT_NODE = typescript_node(WEBSITE / "data" / "releases.ts")
+NODE = _TYPESCRIPT_NODE.path
+needs_node = _TYPESCRIPT_NODE.needed
 
 API = "https://api.github.com/repos/zacharyivie/Raticode/releases"
 CHECKS_URL = "https://example.invalid/mobile-v0.33.0/apk-checks.json"

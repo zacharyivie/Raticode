@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "type": "live.computer",
+  "state": {
+    "supported": true,
+    "reason": "",
+    "active": false,
+    "can_start": true,
+    "wake_word": "",
+    "phone_wake": false,
+    "preview": true
+  }
+}

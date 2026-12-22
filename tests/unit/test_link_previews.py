@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from gofer.core.public_fetch import PublicFetchError, public_address
 from gofer.ui import link_previews
 from gofer.ui.link_previews import (
     LinkPreviews,
@@ -507,14 +508,12 @@ def test_a_host_must_resolve_and_only_the_allowlist_admits_a_private_address() -
 
     for resolve in (unknown, nothing):
         with pytest.raises(PreviewError, match="could not be found"):
-            link_previews.public_address("nowhere.test", 443, resolve)
+            link_previews.fetch("https://nowhere.test/", "*/*", 100, resolver=resolve)
     private = resolver("10.0.0.5")
-    assert (
-        link_previews.public_address("intranet.test", 443, private, allowlist=["10.0.0.0/8"])
-        == "10.0.0.5"
-    )
-    with pytest.raises(PrivateAddressError):
-        link_previews.public_address("intranet.test", 443, private, allowlist=["other.test"])
+    assert public_address("intranet.test", 443, private, allowlist=["10.0.0.0/8"]) == "10.0.0.5"
+    with pytest.raises(PublicFetchError) as refused:
+        public_address("intranet.test", 443, private, allowlist=["other.test"])
+    assert refused.value.code == "private_address"
 
 
 def test_a_direct_image_link_previews_as_the_image_and_other_files_have_none(site: Site) -> None:

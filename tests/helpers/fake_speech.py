@@ -4,13 +4,17 @@ Each chunk of real (non-silent) audio advances the script by one step. A step is
 text the recognizer shows after that chunk and whether it ends a phrase there (an
 endpoint). ``final`` is what the last phrase reads once the dictation is finished.
 The fake records every call, so tests can check the lead-in and tail silence and the
-order of audio without a real model.
+order of audio without a real model. Audio that repeats the newest audio already heard
+(the second a new phrase's stream hears again) is logged as ``carry`` and holds no new
+words, so it doesn't advance the script.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any
+
+from gofer.ui import offline_speech
 
 
 @dataclass
@@ -29,9 +33,14 @@ class FakeSherpaEngine:
     calls: list[str] = field(default_factory=list)
     streams: list[FakeStream] = field(default_factory=list)
     step: int = 0
+    heard: list[float] = field(default_factory=list)
+    hotwords: list[str] = field(default_factory=list)
 
-    def create_stream(self) -> FakeStream:
-        self.calls.append("create_stream")
+    def create_stream(self, hotwords: str | None = None) -> FakeStream:
+        # A live voice stream listens for the spoken controls (sherpa-onnx hotwords).
+        self.calls.append("create_stream" if hotwords is None else "create_stream+commands")
+        if hotwords is not None:
+            self.hotwords.append(hotwords)
         stream = FakeStream()
         self.streams.append(stream)
         return stream
@@ -40,11 +49,20 @@ class FakeSherpaEngine:
         assert sample_rate == 16_000
         values = [float(value) for value in samples]
         stream.samples.append(values)
-        if any(values):
+        if any(values) and self._carried(stream, values):
+            self.calls.append(f"carry:{len(values)}")
+        elif any(values):
             stream.pending += 1
+            self.heard.extend(values)
             self.calls.append(f"audio:{len(values)}")
         else:
             self.calls.append(f"silence:{len(values)}")
+
+    def _carried(self, stream: FakeStream, values: list[float]) -> bool:
+        """The last second heard, again, right after a new stream's lead-in silence."""
+        fresh = len(self.streams) > 1 and len(stream.samples) == 2 and not any(stream.samples[0])
+        carried = min(len(self.heard), offline_speech.CARRY_OVER_SAMPLES)
+        return fresh and len(values) == carried and values == self.heard[-carried:]
 
     def is_ready(self, stream: FakeStream) -> bool:
         return stream.pending > 0 or (stream.finished and stream.text != self.final)
@@ -94,8 +112,8 @@ class FakeRecognizerEngine:
     def calls(self) -> list[str]:
         return self.fake.calls
 
-    def create_stream(self) -> _BoundStream:
-        return _BoundStream(self.fake, self.fake.create_stream())
+    def create_stream(self, hotwords: str | None = None) -> _BoundStream:
+        return _BoundStream(self.fake, self.fake.create_stream(hotwords))
 
     def is_ready(self, stream: _BoundStream) -> bool:
         return self.fake.is_ready(stream.stream)

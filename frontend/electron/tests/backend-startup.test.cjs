@@ -1,12 +1,15 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { EventEmitter } = require('node:events');
+const { EventEmitter, once } = require('node:events');
+const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const os = require('node:os');
-const { featureEnv, featureStates, readFeatureChoices, writeFeatureChoice } = require('../feature-preview.cjs');
+const { computerActionLimit, computerPermissions, featureEnv, featureStates, readFeatureChoices, writeFeatureChoice } = require('../feature-preview.cjs');
 const { createBackendOutput } = require('../backend-log.cjs');
+const { createCapabilityRegistry, startAgentBrowserService } = require('../agent-browser.cjs');
+const { createComputerControl } = require('../computer-control.cjs');
 const { createTerminalOutput } = require('../main-errors.cjs');
 
 const source = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
@@ -32,9 +35,12 @@ function harness(t, { stderr = { write() {} } } = {}) {
   child.stderr = new EventEmitter();
   const stopped = [];
   const crashes = [];
+  const exits = [];
   const logs = [];
   const entries = [];
   const terminalLog = [];
+  const agentBrowserCapabilities = createCapabilityRegistry();
+  const computerCapabilities = createCapabilityRegistry();
   const context = {
     applicationLog: { write: (...args) => entries.push(args) },
     createBackendOutput, path, Date,
@@ -50,17 +56,31 @@ function harness(t, { stderr = { write() {} } } = {}) {
     BACKEND_START_TIMEOUT_MS: 15000,
     BACKEND_READY_PREFIX: 'GOFER_UI_READY ',
     repoRoot: '/app', desktopGrantSecret: 'test-secret',
-    agentBrowserService: { url: 'http://127.0.0.1:4100/browser', adminToken: 'b'.repeat(64) },
+    agentBrowserService: {
+      url: 'http://127.0.0.1:4100/browser', adminToken: 'b'.repeat(64),
+      revokeBackendAccess: agentBrowserCapabilities.revokeAll,
+    },
+    agentBrowserCapabilities,
+    // RT Computer Use's service, started because its Feature Preview is on.
+    computerUse: { service: {
+      url: 'http://127.0.0.1:4200/computer', adminToken: 'c'.repeat(64),
+      capabilities: computerCapabilities, revokeBackendAccess: computerCapabilities.revokeAll,
+    } },
     singleInstanceSocket: { GOFER_SINGLE_INSTANCE_SOCKET_DIR: '/tmp/scoped_dirTest' },
     getBackendCommand: () => ({ command: 'test-backend', args: [] }),
     getGoferDataDir: () => '/data',
+    app: { getPath: (name) => (name === 'userData' ? '/profile' : `/${name}`) },
     spawn: (_command, _args, options) => {
       assert.equal(options.env.RATICODE_REPORT_PDF_TOKEN, 'pdf-test-token');
       // The backend alone may grant and revoke Rem's browser access.
       assert.equal(options.env.GOFER_BROWSER_SERVICE_URL, 'http://127.0.0.1:4100/browser');
       assert.equal(options.env.GOFER_BROWSER_ADMIN_TOKEN, 'b'.repeat(64));
+      assert.equal(options.env.GOFER_COMPUTER_SERVICE_URL, 'http://127.0.0.1:4200/computer');
+      assert.equal(options.env.GOFER_COMPUTER_ADMIN_TOKEN, 'c'.repeat(64));
       // The backend hides the single-instance socket's folder from sandboxed commands.
       assert.equal(options.env.GOFER_SINGLE_INSTANCE_SOCKET_DIR, '/tmp/scoped_dirTest');
+      // The backend hides the sign-ins in the app's own profile from sandboxed turns.
+      assert.equal(options.env.GOFER_ELECTRON_USER_DATA, '/profile');
       // Feature Preview choices replace the inherited environment.
       assert.equal(options.env.RATICODE_DEVICE_EXPERIMENTAL_NETWORK, '1');
       // Backend log records come back as JSON lines the desktop can file by level.
@@ -75,15 +95,105 @@ function harness(t, { stderr = { write() {} } } = {}) {
     expectedBackendStops: new WeakSet(), isQuitting: false,
     quitPending: false, backendStoppedDuringQuit: false, BACKEND_CRASH_GRACE_MS: 2000,
     terminalOutput: createTerminalOutput({ stderr, log: (...args) => terminalLog.push(args) }),
-    showBackendCrash: error => crashes.push(error),
+    isSmokeTest: false,
+    // A stop after readiness goes to the crash restarts (backend-restart.cjs) with its exit.
+    backendCrashed: (exit, error) => { exits.push(exit); crashes.push(error); },
   };
   const start = vm.runInNewContext(`${startupSource}\nstartBackend`, context);
-  return { start, child, stopped, crashes, logs, entries, terminalLog, context };
+  return { start, child, stopped, crashes, exits, logs, entries, terminalLog, context };
 }
 
 function emitReady(child) {
   child.stdout.emit('data', Buffer.from('GOFER_UI_READY {"port":43210,"apiToken":"test-token"}\n'));
 }
+
+// Wait until the service has accepted the headers and is reading the body.
+// The test chooses when that body finishes, without depending on a timer.
+async function pendingGrant(service, token) {
+  const reading = once(service.server, 'request');
+  const request = http.request(service.url + '/admin', {
+    method: 'POST', headers: { Authorization: `Bearer ${token}` }, agent: false,
+  });
+  const reply = once(request, 'response');
+  request.flushHeaders();
+  await reading;
+  return async () => {
+    request.end(JSON.stringify({ action: 'grant', owner: 'thread-one' }));
+    const [response] = await reply;
+    let body = '';
+    for await (const chunk of response) body += chunk;
+    return { status: response.statusCode, ...JSON.parse(body) };
+  };
+}
+
+test('shutdown rejects outstanding Computer and browser grants without revoking replacement grants', async t => {
+  const { start, child, context } = harness(t);
+  const browser = await startAgentBrowserService(async () => ({}), context.agentBrowserCapabilities);
+  t.after(() => { browser.server.closeAllConnections(); browser.close(); });
+  const computer = await startAgentBrowserService(async () => ({}), undefined, { route: '/computer', claimOnce: true });
+  t.after(() => { computer.server.closeAllConnections(); computer.close(); });
+  context.agentBrowserService = browser;
+  context.computerUse = { service: computer };
+  context.BACKEND_STOP_WAIT_MS = 5000;
+  vm.runInContext(source.slice(source.indexOf('function stopBackend()'), source.indexOf('function createBackendLogStream()')), context);
+  const launch = async backend => {
+    let env;
+    context.spawn = (_command, _args, options) => { env = options.env; return backend; };
+    const ready = start();
+    emitReady(backend);
+    await ready;
+    return [env.GOFER_BROWSER_ADMIN_TOKEN, env.GOFER_COMPUTER_ADMIN_TOKEN];
+  };
+  child.kill = () => {};
+  const services = [browser, computer];
+  const old = await launch(child);
+  const pending = tokens => Promise.all(services.map((service, i) => pendingGrant(service, tokens[i])));
+  const finish = requests => Promise.all(requests.map(send => send()));
+  const duringStop = await pending(old);
+  const acrossRestart = await pending(old);
+  const stopped = context.stopBackend();
+  const late = await finish(duringStop);
+  child.emit('exit', 0, null);
+  await stopped;
+  const ownersAtExit = services.map(service => service.capabilities.activeOwners().size);
+
+  const replacement = await launch(Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() }));
+  const fresh = await finish(await pending(replacement));
+  const delayed = await finish(acrossRestart);
+  assert.deepEqual(late.map(reply => reply.status), [403, 403]);
+  assert.deepEqual(ownersAtExit, [0, 0]);
+  assert.deepEqual(delayed.map(reply => reply.status), [403, 403]);
+  assert.deepEqual((await finish(await pending(old))).map(reply => reply.status), [403, 403]);
+  assert.equal(browser.capabilities.resolve(fresh[0].capability)?.owner, 'thread-one');
+  const claimed = computer.capabilities.claim(fresh[1].capability);
+  assert.equal(computer.capabilities.resolve(claimed?.capability)?.owner, 'thread-one');
+});
+
+test('a backend crash ends Computer and browser access before any restart, including live voice and unused grants', async t => {
+  const { start, child, context } = harness(t);
+  const ready = start();
+  emitReady(child);
+  await ready;
+  const { computerUse, agentBrowserCapabilities } = context;
+  const { capabilities } = computerUse.service;
+  const owner = 'thread-one';
+  const control = createComputerControl({
+    driver: { kind: 'x11' }, revokeOwner: id => capabilities.revokeOwner(id),
+  });
+  computerUse.control = control;
+  t.after(() => control.stop());
+  capabilities.onEnd(() => control.grantsEnded(capabilities.activeOwners()));
+  control.liveVoice('start', 'mic', owner);
+  const claimed = capabilities.claim(capabilities.grant({ owner }).capability);
+  capabilities.grant({ owner: 'thread-two' });
+  agentBrowserCapabilities.grant({ owner });
+  assert.ok(control.status().voice);
+  assert.ok(capabilities.resolve(claimed.capability));
+  child.emit('exit', null, 'SIGKILL');
+  assert.equal(capabilities.activeOwners().size, 0);
+  assert.equal(control.status().active, false);
+  assert.equal(agentBrowserCapabilities.activeOwners().size, 0);
+});
 
 test('slow backend stays alive and all readiness waiters resume after ten minutes', async t => {
   const { start, child, stopped, logs, entries } = harness(t);
@@ -156,7 +266,7 @@ test('invalid readiness messages still reject startup', async t => {
 });
 
 test('backend crash after readiness still reaches crash handling', async t => {
-  const { start, child, crashes } = harness(t);
+  const { start, child, crashes, exits } = harness(t);
   const ready = start();
   emitReady(child);
   await ready;
@@ -167,6 +277,7 @@ test('backend crash after readiness still reaches crash handling', async t => {
   t.mock.timers.tick(1);
   assert.equal(crashes.length, 1);
   assert.match(crashes[0].message, /Backend exited with code 1/);
+  assert.equal(JSON.stringify(exits), JSON.stringify([{ exitCode: 1, signal: null }]));
 });
 
 test('feature preview choices persist and fall back to the launch environment', t => {
@@ -175,10 +286,15 @@ test('feature preview choices persist and fall back to the launch environment', 
   const file = path.join(directory, 'feature-preview.json');
   const env = { RATICODE_DEVICE_EXPERIMENTAL_NETWORK: '1' };
   assert.deepEqual(readFeatureChoices(file), {});
-  assert.deepEqual(featureStates({}, env), { 'device-network': true });
+  // RT Computer Use is off unless chosen or launched with RATICODE_COMPUTER_USE=1.
+  assert.deepEqual(featureStates({}, env), { 'device-network': true, 'computer-use': false });
   writeFeatureChoice(file, 'device-network', false);
   assert.deepEqual(readFeatureChoices(file), { 'device-network': false });
-  assert.deepEqual(featureStates(readFeatureChoices(file), env), { 'device-network': false });
+  assert.deepEqual(featureStates(readFeatureChoices(file), env), { 'device-network': false, 'computer-use': false });
+  writeFeatureChoice(file, 'computer-use', true);
+  assert.equal(featureEnv(readFeatureChoices(file), {}).RATICODE_COMPUTER_USE, '1');
+  writeFeatureChoice(file, 'computer-use', false);
+  assert.equal(featureEnv(readFeatureChoices(file), { RATICODE_COMPUTER_USE: '1' }).RATICODE_COMPUTER_USE, undefined);
   // A choice saved for the removed Organizations preview is ignored, and it can't be set.
   fs.writeFileSync(file, JSON.stringify({ organizations: true, 'device-network': true }));
   assert.deepEqual(readFeatureChoices(file), { 'device-network': true });
@@ -241,21 +357,27 @@ test('a restart starts the new backend only after the old one exits and frees th
   const signals = [];
   old.kill = signal => { signals.push(signal); old.killed = true; };
   const events = [];
+  const capabilities = createCapabilityRegistry();
+  capabilities.grant({ owner: 'thread-one' });
   const context = {
+    agentBrowserService: null,
+    computerUse: { service: { capabilities, revokeBackendAccess: capabilities.revokeAll } },
     backendProcess: old, backendPathGrants: { reset() {} }, loggedPathGrants: new Set(),
     agentBrowserCapabilities: { revokeAll() {} }, expectedBackendStops: new WeakSet(),
     closeBackendLogStream() {}, setTimeout, Promise, BACKEND_STOP_WAIT_MS: 5000,
     removeLegacyAgentBrowserConnection() {}, getGoferDataDir: () => '/data',
-    startBackend: async () => { events.push('start'); return { apiBaseUrl: 'http://127.0.0.1:1', apiToken: '' }; },
     workflowShortcuts: { sync: async () => ({}) }, backendErrorWindow: null, mainWindow: null,
     createWindow: () => events.push('window'), createBackendErrorWindow: error => { throw error; },
   };
   vm.createContext(context);
+  vm.runInContext(startupSource, context);
+  context.startBackend = async () => { events.push('start'); return { apiBaseUrl: 'http://127.0.0.1:1', apiToken: '' }; };
   vm.runInContext(source.slice(source.indexOf('function stopBackend()'), source.indexOf('function createBackendLogStream()')), context);
-  vm.runInContext(source.slice(source.indexOf('async function replaceBackendWindow()'), source.indexOf('function openLogsFolder()')), context);
+  vm.runInContext(source.slice(source.indexOf('async function replaceBackendWindow('), source.indexOf('function openLogsFolder()')), context);
   const replaced = context.replaceBackendWindow();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(signals, ['SIGTERM']);
+  assert.equal(capabilities.activeOwners().size, 0, 'Computer access ends before waiting for exit');
   assert.deepEqual(events, []);
   old.emit('exit', 0, null);
   await replaced;
@@ -272,4 +394,52 @@ test('a restart starts the new backend only after the old one exits and frees th
   t.mock.timers.tick(5000);
   await later;
   assert.deepEqual(events, ['start', 'window']);
+});
+
+test('Computer starts with Auto mode and remembers the first choice across preview changes', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'raticode-features-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const file = path.join(directory, 'feature-preview.json');
+  const first = writeFeatureChoice(file, 'computer-use', true);
+  assert.equal(featureStates(first, {})['computer-auto'], true);
+  const original = computerPermissions(file);
+  assert.equal(original.auto, true);
+  assert.equal(original.seen, false, 'existing preview users also see the notice');
+  original.save(false);
+  writeFeatureChoice(file, 'device-network', true);
+  writeFeatureChoice(file, 'computer-use', false);
+  assert.equal(featureStates(readFeatureChoices(file), {})['computer-auto'], undefined);
+  writeFeatureChoice(file, 'computer-use', true);
+  const manual = computerPermissions(file);
+  assert.equal(manual.auto, false);
+  assert.equal(manual.seen, true);
+  writeFeatureChoice(file, 'computer-auto', true);
+  assert.equal(manual.auto, false, 'current session keeps its mode');
+  assert.equal(computerPermissions(file).auto, true);
+  assert.equal(computerPermissions(file).seen, true);
+});
+
+test('RT Computer Use has no action limit until one is set, and keeps a set limit across preview changes', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'raticode-features-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const file = path.join(directory, 'feature-preview.json');
+  assert.equal(computerActionLimit(file), 0);
+  const on = writeFeatureChoice(file, 'computer-use', true);
+  assert.equal(featureStates(on, {})['computer-action-limit'], 0, 'off by default');
+  writeFeatureChoice(file, 'computer-action-limit', 500);
+  assert.equal(computerActionLimit(file), 500);
+  assert.equal(featureStates(readFeatureChoices(file), {})['computer-action-limit'], 500);
+  writeFeatureChoice(file, 'computer-use', false);
+  assert.equal(featureStates(readFeatureChoices(file), {})['computer-action-limit'], undefined);
+  writeFeatureChoice(file, 'computer-use', true);
+  assert.equal(computerActionLimit(file), 500);
+  for (const bad of [0, -1, 1.5, 100_001, '300', true, null]) {
+    assert.throws(() => writeFeatureChoice(file, 'computer-action-limit', bad), /whole number of actions from 1 to 100,000/);
+  }
+  writeFeatureChoice(file, 'computer-action-limit', false);
+  assert.equal(computerActionLimit(file), 0);
+  assert.equal('computer-action-limit' in JSON.parse(fs.readFileSync(file, 'utf8')), false);
+  // A hand-edited file with a bad value reads as no limit.
+  fs.writeFileSync(file, JSON.stringify({ 'computer-use': true, 'computer-action-limit': 'lots' }));
+  assert.equal(computerActionLimit(file), 0);
 });

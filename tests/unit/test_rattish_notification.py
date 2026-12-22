@@ -470,6 +470,71 @@ def test_phone_alert_store_caps_notices_per_run(tmp_path: Path, monkeypatch) -> 
         assert store.add(title="x", body="", workflow_id="wf", run_id="")["more_from_run"] == 0
 
 
+def test_phone_alert_store_rolls_back_a_failed_write_and_adds_each_key_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    from gofer.core import phone_alerts
+
+    store = phone_alerts.PhoneAlertStore(tmp_path)
+    real_insert = phone_alerts._insert
+
+    def broken_insert(db: sqlite3.Connection, row: tuple[Any, ...]) -> int:
+        real_insert(db, row)
+        raise RuntimeError("disk went away")
+
+    monkeypatch.setattr(phone_alerts, "_insert", broken_insert)
+    with pytest.raises(RuntimeError):
+        store.add(title="t", body="b", workflow_id="wf", run_id="r")
+    with pytest.raises(RuntimeError):
+        store.add_decision(decision_id="d1", question="Ship?", project_name="App", recommended="")
+    with pytest.raises(RuntimeError):
+        store.add_social(key="post-1:linkedin:due", title="Due", body="Tap Publish")
+    # Nothing stayed: no notice, and neither key counts as used.
+    assert store.after(0)["alerts"] == []
+    monkeypatch.setattr(phone_alerts, "_insert", real_insert)
+
+    decision = store.add_decision(
+        decision_id="d1", question="Ship?", project_name="App", recommended="Yes"
+    )
+    social = store.add_social(key="post-1:linkedin:due", title="Due", body="Tap Publish")
+    assert decision is not None and social is not None
+    workflow = store.add(title="t", body="b", workflow_id="wf", workflow_name="Nightly", run_id="r")
+    assert decision == {
+        "id": "decision-d1",
+        "reason": phone_alerts.DECISION_REASON,
+        "source": phone_alerts.DECISION_SOURCE,
+        "decision_id": "d1",
+        "question": "Ship?",
+        "project_name": "App",
+        "recommended": "Yes",
+        "at": decision["at"],
+    }
+    assert social == {
+        "id": social["id"],
+        "reason": phone_alerts.WORKFLOW_REASON,
+        "source": phone_alerts.SOCIAL_SOURCE,
+        "title": "Due",
+        "body": "Tap Publish",
+        "workflow_id": "",
+        "workflow_name": phone_alerts.SOCIAL_NAME,
+        "run_id": "",
+        "at": social["at"],
+        "more_from_run": 0,
+    }
+    assert workflow["workflow_name"] == "Nightly" and workflow["more_from_run"] == 0
+    # What add returned is what a reader sees.
+    assert store.after(0)["alerts"] == [decision, social, workflow]
+    # Each key leaves one notice ever; an empty key leaves none.
+    no_answer = {"question": "?", "project_name": "", "recommended": ""}
+    assert store.add_decision(decision_id="d1", **no_answer) is None
+    assert store.add_social(key="post-1:linkedin:due", title="x", body="y") is None
+    assert store.add_decision(decision_id="", **no_answer) is None
+    assert store.add_social(key="", title="x", body="y") is None
+    assert len(store.after(0)["alerts"]) == 3
+
+
 def test_phone_alert_store_reads_a_file_from_before_the_cap(tmp_path: Path) -> None:
     import sqlite3
 

@@ -1,5 +1,6 @@
 // Settings > Usage > Tokens in Raticode: periods, the saved choices and the stacked chart.
 // Mirrors gofer/core/usage_history.py, which does the bucketing.
+import { relativeLuminance } from "./colorContrast.js";
 import { usageProviderName } from "./usage.js";
 import { clockTime, dateTime, localTimeZone, monthName, shortDate } from "./timeText.js";
 
@@ -166,9 +167,8 @@ export function seriesStyle(style, index) {
 
 /** Pattern lines that show on a fill: dark on light colors such as Cursor's cream, white otherwise. */
 export function patternInk(hex) {
-  const [r, g, b] = [1, 3, 5].map(at => parseInt(hex.slice(at, at + 2), 16) / 255)
-    .map(channel => (channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4));
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.5 ? "rgb(0 0 0 / .35)" : "rgb(255 255 255 / .45)";
+  const rgb = [1, 3, 5].map(at => parseInt(hex.slice(at, at + 2), 16));
+  return relativeLuminance(rgb) > 0.5 ? "rgb(0 0 0 / .35)" : "rgb(255 255 255 / .45)";
 }
 
 /** The CSS variables a segment or swatch reads its colors from, for both themes. */

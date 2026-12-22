@@ -23,6 +23,7 @@ const { addonSlugFromUrl, createFirefoxManager } = require("./firefox-manager.cj
 const { createBrowserContextMenu } = require("./browser-context-menu.cjs");
 const { createPreviewGuard } = require("./browser-preview-guard.cjs");
 const { createBrowserDownloads } = require("./browser-downloads.cjs");
+const { createBrowserProfileData } = require("./browser-profile-data.cjs");
 const { createBrowserAgentTabs } = require("./browser-agent-tabs.cjs");
 const { GOOGLE_REJECTED, createBrowserStreamTabs } = require("./browser-stream-tabs.cjs");
 const { MAX_PAGE_STATE_CHARS, createBrowserGuest } = require("./browser-guest.cjs");
@@ -36,7 +37,6 @@ const {
 
 const {
   PARTITIONS,
-  cookieMatchesSite,
   hostOf,
   permissionDecision,
   permissionKeys,
@@ -78,7 +78,7 @@ const MAX_RESTORED_ENTRIES = 25;
 const DEFAULT_VIEW_BOUNDS = { x: 0, y: 0, width: 1280, height: 800 };
 const VIEW_DETACH_GRACE_MS = 3000;
 
-// Matches browser_owner() in src/gofer/ui/browser_tools.py.
+// Matches thread_owner() in src/gofer/ui/desktop_grants.py.
 function remOwnerForThread(threadId) {
   return crypto.createHash("sha256").update(String(threadId)).digest("hex").slice(0, 32);
 }
@@ -120,6 +120,9 @@ function createBrowserSessions({
   // Told the user's Gecko tabs shared with Rem whenever they change, for every
   // window that can show Raticode (gecko).
   onGeckoShared = () => {},
+  // Rem's browser grants (agent-browser.cjs createCapabilityRegistry). Rem's
+  // profile is emptied once none is active and no Rem tab is open.
+  remGrants = null,
 }) {
   const sessions = new Map();
   const ownersWithCleanup = new WeakSet();
@@ -211,6 +214,12 @@ function createBrowserSessions({
     sessions, store, log, app, shell, getMainWindow, openWith, quarantineDir,
     recordAgentActivity, sessionForContents, liveContents, takePendingSaveAs, engineLabel,
   });
+  const {
+    install: installProfileData, emptyRemProfile, syncRemSignIns, clearSiteData, sitesWithData, clearBrowsingData,
+  } = createBrowserProfileData({
+    getPolicy: () => policy,
+    profile, sessions, store, streamEngines, engineLabel, clientHints, privateSites, emitState, emitLibraryChanged, log, remGrants,
+  });
   // Last: it takes the stream tabs', menu's and preview guard's functions.
   // Those factories reach configure, syncZoom, openPageLink and reload
   // through the functions passed to them above, once a tab exists.
@@ -254,11 +263,7 @@ function createBrowserSessions({
       log("warn", `Spellcheck unavailable: ${error.message}`);
     }
     try { profile("rem").setSpellCheckerEnabled(false); } catch { /* Spellcheck is optional. */ }
-    // Shared sign-ins: mirror cookies for granted sites into Rem's profile.
-    user.cookies.on("changed", (_event, cookie, _cause, removed) => {
-      if (!policy.remSignInSites.some((site) => cookieMatchesSite(cookie.domain, site))) return;
-      void mirrorCookie(cookie, removed).catch((error) => noteMirrorFailure(cookie.domain, error));
-    });
+    installProfileData();
   }
 
   // Tabs present as the Chromium they run on: Chrome's reduced user agent,
@@ -451,54 +456,6 @@ function createBrowserSessions({
       if (previousDownloads !== policy.remDownloads) void engine.setRemDownloads(policy.remDownloads === "allow");
     }
     return { ok: true };
-  }
-
-  async function syncRemSignIns(added = policy.remSignInSites, removed = []) {
-    const user = profile("user");
-    const rem = profile("rem");
-    const userCookies = await user.cookies.get({});
-    for (const site of added) {
-      for (const cookie of userCookies.filter((item) => cookieMatchesSite(item.domain, site))) await mirrorCookie(cookie, false);
-    }
-    if (removed.length) {
-      const remCookies = await rem.cookies.get({});
-      let failed = 0;
-      for (const cookie of remCookies) {
-        if (!removed.some((site) => cookieMatchesSite(cookie.domain, site))) continue;
-        if (policy.remSignInSites.some((site) => cookieMatchesSite(cookie.domain, site))) continue;
-        await rem.cookies.remove(cookieUrl(cookie), cookie.name).catch(() => { failed += 1; });
-      }
-      // Revoking sharing must not silently leave Rem signed in. Cookie names and values stay out of the log.
-      if (failed) log("warn", `Could not remove ${failed} of Rem's shared sign-in cookies for ${removed.join(", ")}; Rem may stay signed in there. Clear that site's data in Rem's browser.`);
-    }
-  }
-
-  // Mirroring runs on every cookie change; report each site and reason once.
-  const mirrorFailures = new Set();
-  function noteMirrorFailure(domain, error) {
-    const key = `${domain}:${error?.message || error}`;
-    if (mirrorFailures.has(key)) return;
-    mirrorFailures.add(key);
-    log("warn", `Could not update Rem's shared sign-in for ${String(domain || "").replace(/^\./, "")}: ${error?.message || error}`);
-  }
-
-  async function mirrorCookie(cookie, removed) {
-    const rem = profile("rem");
-    if (removed) {
-      await rem.cookies.remove(cookieUrl(cookie), cookie.name);
-      return;
-    }
-    await rem.cookies.set({
-      url: cookieUrl(cookie),
-      name: cookie.name,
-      value: cookie.value,
-      ...(cookie.hostOnly ? {} : { domain: cookie.domain }),
-      path: cookie.path,
-      secure: cookie.secure,
-      httpOnly: cookie.httpOnly,
-      ...(cookie.session ? {} : { expirationDate: cookie.expirationDate }),
-      ...(cookie.sameSite ? { sameSite: cookie.sameSite } : {}),
-    });
   }
 
   // ---------------------------------------------------------------------------
@@ -830,6 +787,7 @@ function createBrowserSessions({
     const restoreOwnerFocus = contents?.isFocused() === true;
     sessions.delete(session.id);
     if (session.privateBrowsing && ![...sessions.values()].some((item) => item.privateBrowsing)) forgetPrivateDataSoon();
+    if (session.kind === "rem") void emptyRemProfile();
     if (session.geckoShared) notifyGeckoShared();
     session.closed = true;
     session.contents = null;
@@ -1452,64 +1410,6 @@ function createBrowserSessions({
     };
   }
 
-  async function clearSiteData(origin, kind = "user", cookieHost = "") {
-    if (!origin || origin === "file://") return;
-    const ses = profile(kind === "rem" || kind === "private" ? kind : "user");
-    const host = cookieHost || hostOf(origin);
-    await ses.clearStorageData({ origin });
-    clientHints.get(kind === "rem" || kind === "private" ? kind : "user")?.clear(origin);
-    const cookies = await ses.cookies.get({});
-    let failed = 0;
-    for (const cookie of cookies) {
-      if (cookieMatchesSite(cookie.domain, host)) await ses.cookies.remove(cookieUrl(cookie), cookie.name).catch(() => { failed += 1; });
-    }
-    if (failed) log("warn", `Could not remove ${failed} cookies while clearing ${host}; some sign-ins may remain.`);
-    if (kind === "private") privateSites.delete(origin);
-    else if (kind !== "rem") store.clearSite(origin);
-  }
-
-  async function sitesWithData(kind = "user") {
-    const ses = profile(kind === "rem" ? "rem" : "user");
-    const cookies = await ses.cookies.get({});
-    const counts = new Map();
-    for (const cookie of cookies) {
-      const domain = String(cookie.domain || "").replace(/^\./, "");
-      counts.set(domain, (counts.get(domain) || 0) + 1);
-    }
-    const settings = kind === "rem" ? [] : store.listSites();
-    const rows = new Map();
-    for (const [domain, cookieCount] of counts) rows.set(domain, { host: domain, cookies: cookieCount, settings: false });
-    for (const item of settings) {
-      const host = hostOf(item.origin);
-      if (!host) continue;
-      rows.set(host, { ...(rows.get(host) || { host, cookies: 0 }), origin: item.origin, settings: true, permissions: item.permissions || {}, zoom: item.zoom || null, popups: item.popups || null });
-    }
-    return [...rows.values()].sort((a, b) => a.host.localeCompare(b.host));
-  }
-
-  async function clearBrowsingData(options = {}) {
-    const kind = options.profile === "rem" ? "rem" : "user";
-    const ses = profile(kind);
-    const range = ["hour", "day", "week", "month", "all"].includes(options.range) ? options.range : "all";
-    if (options.history && kind === "user") store.clearHistory(range);
-    if (options.downloads) store.clearDownloads();
-    if (options.cache) await ses.clearCache();
-    if (options.cookies) {
-      // Electron cannot clear cookies and site storage by age, so these are
-      // always cleared for all time; the UI says so.
-      for (const [name, engine] of Object.entries(streamEngines)) {
-        await engine.clearSiteCookies(kind, "").catch((error) => log("warn", `Could not clear ${engineLabel(name)} cookies: ${error.message}`));
-      }
-      await ses.clearStorageData();
-      clientHints.get(kind)?.clear();
-      if (kind === "rem" && policy.remSignInSites.length) await syncRemSignIns(policy.remSignInSites, []);
-    }
-    if (options.siteSettings && kind === "user") store.clearSites();
-    for (const session of sessions.values()) emitState(session);
-    emitLibraryChanged("all");
-    return { cleared: true };
-  }
-
   async function browserLibrary(event, options = {}) {
     const text = typeof options.text === "string" ? options.text.slice(0, 500) : "";
     switch (options.action) {
@@ -1671,11 +1571,6 @@ function certificateSummary(certificate) {
     validExpiry: Number(certificate.validExpiry) || 0,
     fingerprint: String(certificate.fingerprint || ""),
   };
-}
-
-function cookieUrl(cookie) {
-  const host = String(cookie.domain || "").replace(/^\./, "");
-  return `${cookie.secure ? "https" : "http"}://${host}${cookie.path || "/"}`;
 }
 
 function sanitizeBrowserKeybindings(value) {

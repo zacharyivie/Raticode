@@ -1,58 +1,21 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, LoaderCircle, Sparkles } from "lucide-react";
 
 import { apiUrl } from "../lib/api";
 import { antigravityFamily as antigravityFamilyOf, menuModels } from "../lib/providerModels.js";
+import { providerPickerState, useProviderSettingsCapabilities } from "../lib/useProviderSettingsCapabilities.js";
 
 const activePickerStyle = {
   backgroundColor: "var(--model-picker-active-bg)",
   color: "var(--model-picker-active-fg)",
 };
 
+// The picker's catalog is the snapshot Settings reads, kept for the session: it shows at once
+// and each provider older than 5 minutes is checked again behind it, marked as checking.
+// loading is true only until this backend's first snapshot arrives, which starts no CLIs.
+// A stale catalog is fine for choosing; the backend checks the choice when the turn runs.
 export function useProviderCapabilities(projectRoot = "") {
-  const requestRef = useRef(0);
-  const abortRef = useRef(null);
-  const rootRef = useRef(projectRoot);
-  rootRef.current = projectRoot;
-  const [capabilities, setCapabilities] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-
-  const load = useCallback(async (refresh = false) => {
-    const requestId = ++requestRef.current;
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-    const current = () => requestId === requestRef.current && rootRef.current === projectRoot && !controller.signal.aborted;
-    setLoading(true);
-    setError("");
-    try {
-      const suffix = refresh ? "?refresh=1" : "";
-      const response = await fetch(apiUrl(`/provider/capabilities${suffix}`), { signal: controller.signal });
-      if (!response.ok) throw new Error("Could not discover provider capabilities");
-      const payload = await response.json();
-      if (!current()) return;
-      setCapabilities(Array.isArray(payload.providers) ? payload.providers : []);
-    } catch (loadError) {
-      if (!current() || loadError?.name === "AbortError") return;
-      setCapabilities([]);
-      setError(loadError instanceof Error ? loadError.message : "Could not discover providers");
-    } finally {
-      if (current()) setLoading(false);
-    }
-  }, [projectRoot]);
-
-  useEffect(() => {
-    load();
-    const reload = (event) => load(event.detail?.refresh === true);
-    window.addEventListener("raticode:providers-changed", reload);
-    return () => {
-      abortRef.current?.abort();
-      window.removeEventListener("raticode:providers-changed", reload);
-    };
-  }, [load]);
-
-  return { capabilities, error, loading, refresh: () => load(true) };
+  return providerPickerState(useProviderSettingsCapabilities(true, projectRoot));
 }
 
 export function ProviderModelEffortFields({
@@ -93,10 +56,13 @@ export function ProviderModelEffortFields({
       null,
     [configuredModelValue, selectedProvider],
   );
+  // Still asking this provider's CLI: the last catalog stays usable and nothing is called missing yet.
+  const checking = selectedProvider?.refreshing ?? (selectedProvider?.discoveryStatus === "pending");
   const modelOptions = selectableModels(
     selectedProvider,
     configuredModelValue,
     allowInheritedModel,
+    checking,
   );
   const effortOptions = selectableEfforts(selectedModel, effort);
   const selectedModelValue =
@@ -104,7 +70,7 @@ export function ProviderModelEffortFields({
   const selectedEffortValue = effort || nativeEffort || selectedModel?.defaultEffort || "";
   const deniedSelection = selectedProvider?.deniedModels?.includes(configuredModelValue);
   const discoveryMessage = deniedSelection ? "This model is denied. Choose an allowed model."
-    : ["unauthenticated", "access_denied"].includes(selectedProvider?.discoveryStatus)
+    : checking || ["unauthenticated", "access_denied"].includes(selectedProvider?.discoveryStatus)
     ? null : selectedProvider?.error || (!selectedProvider?.models?.length ? "No models available. Refresh to try discovery again." : "");
 
   useEffect(() => {
@@ -147,13 +113,14 @@ export function ProviderModelEffortFields({
     });
   }
 
-  if (loading) return <ProviderDiscoveryLoading className={className} />;
+  if (loading) return <ProviderPickerSkeleton className={className} showProvider={showProvider} />;
 
   return (
     <div className={`space-y-2 ${className}`.trim()}>
       <ModelPicker
         allowInheritedModel={allowInheritedModel}
         capabilities={capabilities}
+        checking={checking}
         disabled={disabled}
         effortOptions={effortOptions}
         modelOptions={modelOptions}
@@ -188,18 +155,22 @@ export function ProviderModelEffortFields({
   );
 }
 
-function ProviderDiscoveryLoading({ className = "" }) {
-  return <div role="status" aria-live="polite" aria-busy="true"
-    className={`flex min-h-10 items-center gap-3 rounded-xl border border-line bg-white px-3 py-2 text-xs text-muted ${className}`}>
-    <LoaderCircle aria-hidden="true" className="h-4 w-4 shrink-0 text-brand motion-safe:animate-spin" />
-    <span>Loading providers and models…</span>
+// The picker's own shape while this backend's first snapshot is read, which starts no CLIs and
+// takes a moment, so the message box doesn't jump when the picker fills in.
+function ProviderPickerSkeleton({ className = "", showProvider = true }) {
+  return <div role="status" aria-label="Loading providers and models" aria-busy="true" className={className}>
+    <div aria-hidden="true" data-picker-skeleton className={`grid h-9 w-full items-center gap-2 rounded-full border border-line bg-slate-50 px-3 ${
+      showProvider ? "grid-cols-[minmax(0,1.34fr)_minmax(0,1.57fr)_minmax(0,0.89fr)]" : "grid-cols-[minmax(0,1.57fr)_minmax(0,0.89fr)]"}`}>
+      {(showProvider ? ["w-3/4", "w-2/3", "w-1/2"] : ["w-2/3", "w-1/2"]).map(width =>
+        <span key={width} className={`view-skeleton-bar mx-auto h-2.5 ${width}`} />)}
+    </div>
   </div>;
 }
-
 
 function ModelPicker({
   allowInheritedModel,
   capabilities,
+  checking = false,
   disabled,
   effortOptions,
   menuPlacement,
@@ -318,10 +289,16 @@ function ModelPicker({
           disabled={disabled || !modelOptions.some(option => !option.disabled)}
           style={openMenu === "model" ? activePickerStyle : undefined}
           type="button"
+          title={checking ? `Checking ${providerName} for models. You can still choose.` : modelName}
           onClick={() => toggleMenu("model")}
         >
-          <span aria-hidden="true" />
-          <span className="min-w-0 truncate" data-picker-label>{modelName}</span>
+          {checking ? <span aria-hidden="true" className="model-picker-checking" data-provider-checking /> : <span aria-hidden="true" />}
+          <span className="flex min-w-0 items-center justify-center gap-1" data-picker-label>
+            {selectedModel?.speed && selectedModel.id === selectedModelValue && selectedProvider?.id !== "cursor"
+              ? <><span className="truncate">{selectedProvider.models.find(item => item.id === selectedModel.baseModel)?.displayName || selectedModel.baseModel}</span>
+                <span className="shrink-0 text-brand"> · {selectedModel.speed === "fast" ? "Fast" : "Ultrafast"}</span></>
+              : <span className="truncate">{modelName}</span>}
+          </span>
           <ChevronDown aria-hidden="true" className="justify-self-center text-muted" size={12} />
         </button>
         <button
@@ -341,6 +318,7 @@ function ModelPicker({
           <ChevronDown aria-hidden="true" className="justify-self-center text-muted" size={12} />
         </button>
       </div>
+      {checking ? <span role="status" className="sr-only">Checking {providerName} for models</span> : null}
 
       {openMenu === "provider" ? (
         <PickerMenu label="Provider" menu="provider" placement={menuPlacement}>
@@ -350,7 +328,7 @@ function ModelPicker({
               active={providerOption.id === selectedProvider?.id}
               disabled={!providerOption.available}
               label={providerOption.displayName ?? providerOption.id}
-              meta={providerOption.available ? "Ready" : "Unavailable"}
+              meta={providerOption.refreshing ? "Checking…" : providerOption.available ? "Ready" : "Unavailable"}
               onSelect={() => selectValue(onProviderChange, providerOption.id)}
             />
           ))}
@@ -370,6 +348,7 @@ function ModelPicker({
               active={option.id === selectedModelValue}
               disabled={option.disabled}
               label={option.menuLabel ?? option.label}
+              meta={option.speed ? (selectedProvider?.id === "claude_code" ? "Paid credits" : "More usage") : undefined}
               onSelect={() => selectValue(onModelChange, option.id)}
               />
             ))}
@@ -511,7 +490,7 @@ function ProviderMark({ providerId }) {
   );
 }
 
-function selectableModels(provider, configuredModel, allowInheritedModel) {
+function selectableModels(provider, configuredModel, allowInheritedModel, checking = false) {
   const options = allowInheritedModel ? [{ id: "", label: "Inherit agent" }] : [];
   const providerModels = menuModels(provider, configuredModel);
   const concreteDefaultModel = providerModels.find(
@@ -524,12 +503,15 @@ function selectableModels(provider, configuredModel, allowInheritedModel) {
     const label = model.displayName ?? model.id;
     options.push({
       id: model.id,
+      speed: model.speed,
       label,
       menuLabel: model.id === concreteDefaultModel?.id ? `${label} (default)` : label,
     });
   }
   if (configuredModel && !provider?.deniedModels?.includes(configuredModel) && !models.some((item) => item.id === configuredModel)) {
-    options.push({
+    // While the provider is checked the configured model stays as chosen: the catalog may not have it yet.
+    if (checking) options.push({ id: configuredModel, label: configuredModel });
+    else options.push({
       id: configuredModel,
       label: `${configuredModel} — configured, not reported by this host`,
       disabled: true,

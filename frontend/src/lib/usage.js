@@ -1,12 +1,6 @@
+import { readLastKnown, writeLastKnown } from "./lastKnown.js";
+import { PROVIDER_NAMES } from "./providerNames.js";
 import { dateTime, timeAgo } from "./timeText.js";
-
-const PROVIDER_NAMES = {
-  codex: "Codex", claude: "Claude Code", claude_code: "Claude Code", cursor: "Cursor", copilot: "GitHub Copilot",
-  opencode: "OpenCode", antigravity: "Antigravity", agy: "Antigravity", grok: "Grok",
-  openai: "OpenAI API", anthropic: "Anthropic API",
-  openai_api: "OpenAI API", anthropic_api: "Anthropic API",
-  jev: "Jev (TypeSafe)",
-};
 
 export function usageProviderName(provider) {
   return PROVIDER_NAMES[provider] || provider || "Unknown provider";
@@ -243,4 +237,19 @@ export function weeklyBurndown(account, timeZone) {
     startsAt: start,
     resetsAt: reset,
   };
+}
+
+// The last usage overview read for each range, kept for this window so Usage opens on
+// those numbers and updates them behind, instead of starting from nothing each time.
+// Memory only: it names the user's provider accounts.
+function usageOverviewKey(rangeQuery) {
+  return `usage.overview?${rangeQuery || ""}`;
+}
+
+export function lastUsageOverview(rangeQuery) {
+  return readLastKnown(usageOverviewKey(rangeQuery)) ?? null;
+}
+
+export function keepUsageOverview(rangeQuery, overview) {
+  if (overview && typeof overview === "object") writeLastKnown(usageOverviewKey(rangeQuery), overview);
 }

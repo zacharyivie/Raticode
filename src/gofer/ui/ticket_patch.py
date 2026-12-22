@@ -33,6 +33,7 @@ from gofer.utils.process import (
     build_subprocess_env,
     run_repository_git,
 )
+from gofer.utils.regular_files import read_regular
 from gofer.utils.worker_commit import HeadMoved, WorkerCommitError, commit_worker_leftovers
 
 GIT_TIMEOUT_SECONDS = 60
@@ -188,10 +189,9 @@ def _read_worktree_file(checkout: Path, relative: str, limit: int) -> bytes:
         return b""
     if info.st_size > limit:
         raise PatchError("This patch is too large to show here.")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(path, flags)
-    with os.fdopen(descriptor, "rb") as handle:
-        return handle.read(limit + 1)
+    # The worker can swap the file for a FIFO after the lstat; reading never waits on one.
+    data = read_regular(path, limit)
+    return b"" if data is None else data
 
 
 def _uncommitted(checkout: Path) -> list[str]:

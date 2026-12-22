@@ -38,6 +38,7 @@ from typing import Any
 
 from gofer.core.command_slots import memory_wait_reason
 from gofer.core.worker_claims import breakdown
+from gofer.utils.list_text import and_list
 
 OVERFLOW = "overflow"
 BALANCED = "balanced"
@@ -173,12 +174,6 @@ def _choose(strategy: str, candidates: Sequence[Computer]) -> Computer | None:
     return roomy[0]
 
 
-def _names(items: Sequence[str]) -> str:
-    if len(items) <= 1:
-        return "".join(items)
-    return ", ".join(items[:-1]) + " and " + items[-1]
-
-
 def _memory_wait(candidates: Sequence[Computer]) -> str | None:
     """The memory hold's reason when every computer that could take the start is held.
 
@@ -199,7 +194,7 @@ def _wait_reason(consumer: Consumer, candidates: Sequence[Computer], missing: li
     if not candidates:
         if consumer.strategy == MANUAL and not consumer.computers:
             return "Waiting for a computer: none is assigned to this work"
-        listed = f" ({_names(missing)} isn't listed)" if missing else ""
+        listed = f" ({and_list(missing)} isn't listed)" if missing else ""
         return f"Waiting for a computer: none of its computers is available{listed}"
     states = [c.state() for c in candidates]
     states += [f"{name} isn't listed" for name in missing]

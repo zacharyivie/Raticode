@@ -162,13 +162,6 @@ def grok(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
         accounts._status_cache.clear()
 
 
-@pytest.fixture
-def data_dir(tmp_path: Path) -> Path:
-    path = tmp_path / "data"
-    path.mkdir()
-    return path
-
-
 def _calls(tmp_path: Path) -> list[dict[str, Any]]:
     log = tmp_path / "calls.log"
     return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []

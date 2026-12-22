@@ -8,7 +8,7 @@ pageClass: docs-layout
 
 Raticode Mobile is an Android app for using Raticode on your computer from your phone: talk to Rem, follow threads and tasks, read files and Git history, work the board, and run workflows.
 
-All the work runs in Raticode on your computer. The phone sends requests and shows results. It never runs coding agents, and there's no Raticode cloud service in between.
+All the work runs in Raticode on your computer. The phone sends requests and shows results. It never runs coding agents, and there's no Raticode cloud service in between. A few pages need no computer at all and work right after you install the app; see [Before you pair](#before-you-pair).
 
 ## Install the app
 
@@ -51,7 +51,7 @@ Not yet tried on a physical phone: a real signed update installing over an older
 ## Requirements
 
 - **Android 10 or newer.** Older Android only shows a notice. The voice assistant and dictation need **Android 12 or newer** and an offline speech model.
-- **Raticode running on your computer.** Closing its window to the tray is fine. When the desktop is too old for a feature, the phone says so and asks you to update it.
+- **Raticode running on your computer**, for everything except the pages in [Before you pair](#before-you-pair). Closing its window to the tray is fine. When the desktop is too old for a feature, the phone says so and asks you to update it.
 - **The same Wi-Fi as the computer**, or your own [Tailscale network](./pairing.md#away-from-home-with-tailscale) when you're away. The phone never uses a relay, and only reaches the computer over mobile data through Tailscale.
 
 ## What you can do from the phone
@@ -63,6 +63,24 @@ Not yet tried on a physical phone: a real signed update installing over an older
 | Projects and work | Files, Source control, the global board and self-work, workflows, approvals, the developer log | [Projects, boards and workflows](./workspace.md) |
 | Browser | Raticode (chromium) and Raticode (gecko) tabs in one list, or Firefox, Chrome or Edge | [The phone's browser](./workspace.md#browser) |
 | Privacy | App lock and Child lock | [App lock and Child lock](./locks.md) |
+
+## Before you pair
+
+*Changed in Raticode Mobile 0.42.0.* Up to Raticode Mobile 0.41.0, a phone that wasn't paired showed only the pairing screen, apart from links opened from other apps.
+
+A new phone keeps its bottom bar and **More** before it's paired. These work on the phone alone:
+
+| Page | What works without a computer |
+| --- | --- |
+| **Browser** | Everything: Raticode (chromium) and Raticode (gecko) tabs, private tabs, downloads, Firefox extensions, and Firefox, Chrome or Edge when you chose them. **Ask Rem about this page** and your computer's tabs appear once paired. See [The phone's browser](./workspace.md#browser). |
+| **Board** | A board kept on this phone, for your own tickets. See [The board on this phone](./workspace.md#the-board-on-this-phone). |
+| **Files** | Folders on this phone that you choose. See [Folders on this phone](./workspace.md#folders-on-this-phone). |
+| **Voice assistant** | Setting Raticode as the digital assistant, and voice [phone commands](./rem.md#voice) such as calls, texts, timers and the flashlight. Anything else you say goes to Rem once paired. |
+| **More** | Child lock, [App lock](./locks.md#app-lock), **Bottom bar**, **Open with Raticode**, **People Rem can reach**, **Help** and the privacy policy. |
+
+Opening a file from another app with Raticode works too ([Open files from other apps](./workspace.md#open-files-from-other-apps)).
+
+These need your computer, because they show or change what's on it: **Rem**, **Threads**, **Workflows**, **Approvals**, **Desktop settings**, **Usage** and **Computers**, **Source control**, the **Developer log**, **Posts**, Rem's self-work, the global board's other sections and Files' **Your computer**. Before pairing, each one says why it needs the computer and shows the pairing controls under that, along with shortcuts to the pages that work now. The status line above them reads **Not paired** until you pair. In **More** their line reads *Needs your computer. Pair to use it*, and **Pair with your computer** opens the pairing controls. [Share to Rem](./rem.md#share-to-rem) asks you to pair first.
 
 ## What the computer controls
 
@@ -77,9 +95,9 @@ These never happen from the phone:
 
 ## The bottom bar
 
-After pairing, the app opens on the first page of its bottom bar. By default that's **Rem**, **Threads** and **More**.
+The app opens on the first page of its bottom bar, paired or not. By default that's **Rem**, **Threads** and **More**. Before pairing, Rem's page shows the pairing controls.
 
-**More › Bottom bar** lets you pick up to four pages and their order from Rem, Threads, Source control, Files, Workflows, Approvals, Usage, Voice assistant, Desktop settings, Developer log and Browser. **More** stays last and lists everything else.
+**More › Bottom bar** lets you pick up to four pages and their order from Rem, Threads, Source control, Files, Workflows, Approvals, Usage, Voice assistant, Desktop settings, Developer log, Browser, the board and Posts. **More** stays last and lists everything else.
 
 ## Help and reporting a problem
 

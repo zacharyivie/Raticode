@@ -24,29 +24,41 @@ MAX_PAGES = 20
 REPORT_TIMEOUT_SECONDS = 10.0
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
+class RejectRedirects(urllib.request.HTTPRedirectHandler):
+    """Refuse every 3xx, so a credential never reaches an address it wasn't sent to."""
+
     def redirect_request(
         self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
     ) -> None:
-        return None
+        raise urllib.error.HTTPError(req.full_url, code, "Redirect rejected", headers, fp)
+
+
+def credentialed_json(
+    request: urllib.request.Request, *, deadline: float, limit: int
+) -> dict[str, Any]:
+    """One JSON object from a request that carries a credential, by a time.monotonic deadline.
+
+    Redirects are refused, the body is capped at limit bytes and must be complete.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Request exceeded its time limit")
+    opener = urllib.request.build_opener(RejectRedirects())
+    with opener.open(request, timeout=remaining) as response:
+        raw = read_response_bytes(response, limit)
+    if time.monotonic() > deadline:
+        raise TimeoutError("Request exceeded its time limit")
+    if len(raw) > limit:
+        raise ValueError("Response exceeds size limit")
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise ValueError("Response is not a JSON object")
+    return payload
 
 
 def _get_json(url: str, headers: dict[str, str], deadline: float) -> dict[str, Any]:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError("Reporting request exceeded its time limit")
     request = urllib.request.Request(url, headers=headers)
-    opener = urllib.request.build_opener(_NoRedirect())
-    with opener.open(request, timeout=min(5.0, remaining)) as response:
-        raw = read_response_bytes(response, MAX_RESPONSE_BYTES)
-    if time.monotonic() > deadline:
-        raise TimeoutError("Reporting request exceeded its time limit")
-    if len(raw) > MAX_RESPONSE_BYTES:
-        raise ValueError("Reporting response exceeds size limit")
-    payload = json.loads(raw)
-    if not isinstance(payload, dict):
-        raise ValueError("Invalid reporting response")
-    return payload
+    return credentialed_json(request, deadline=deadline, limit=MAX_RESPONSE_BYTES)
 
 
 def _results(

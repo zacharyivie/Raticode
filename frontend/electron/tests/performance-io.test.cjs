@@ -69,7 +69,7 @@ test('normal quit awaits the log drain and repeated quit requests share it', asy
     lifecycleApproved: true, mainWindow: null, isSmokeTest: false,
     archivesDrained: true, logsDrained: false, logsClosing: false, isQuitting: false,
     applicationLog: { close: () => { closes++; return gate; } },
-    browsers: { closeAll() {} }, browserWindow: () => ({ destroy() {} }), geckoWindow: { close() {} }, closeTerminalEditorServer() {}, closeAllTerminals() {}, stopBackend() {},
+    browsers: { closeAll() {} }, browserWindow: () => ({ destroy() {} }), geckoWindow: { close() {} }, terminalEditorServer: { close() {} }, closeAllTerminals() {}, stopBackend() {},
   });
   const event = { preventDefault: () => { prevented++; } };
   callback(event); callback(event);
@@ -214,8 +214,8 @@ for (const platform of ['win32', 'linux']) {
         chmod: async () => {},
       } },
     });
-    vm.runInContext(source.slice(source.indexOf('let terminalEditorCommandPromise;'), source.indexOf('function startTerminalEditorServer')), context);
-    // The function block above ends before the server and has no Electron dependencies.
+    vm.runInContext(source.slice(source.indexOf('let terminalEditorCommandPromise;'), source.indexOf('function ownedTerminalSession(')), context);
+    // The function block above ends before the terminal sessions and has no Electron dependencies.
     const first = context.terminalEditorCommand();
     assert.equal(context.terminalEditorCommand(), first);
     assert.equal(writes.length, 0);

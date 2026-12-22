@@ -5,6 +5,7 @@ import {
   templateBody, templateDraft, timeTargets, timeZoneChoices, zonedInput, zonedToIso,
 } from "../lib/socialApi.js";
 import { dateTime, localTimeZone } from "../lib/timeText.js";
+import { andList } from "../lib/listText.js";
 import { PlatformIcon } from "./SocialPostsParts.jsx";
 import { useDiscardGuard } from "./ConfirmDialog.jsx";
 import { useRovingChoice } from "../lib/useRovingChoice.js";
@@ -349,5 +350,5 @@ function FoldedText({ text, platform }) {
 // "X, LinkedIn and Discord" for the platforms a suggested time suits.
 function fitsLabel(fits = [], platforms = []) {
   const names = fits.map(id => platforms.find(item => item.id === id)?.label || id);
-  return names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0] || "these accounts";
+  return andList(names) || "these accounts";
 }

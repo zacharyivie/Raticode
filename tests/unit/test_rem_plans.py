@@ -144,7 +144,10 @@ def test_asked_for_plan_reads_the_users_words():
 
 
 def test_the_chat_shape_and_rules_offer_plan():
-    assert "plan:null}" in REPLY_RULES and plans.RULES in REPLY_RULES
+    assert (
+        'plan:null,computer_use:[],computer_use_order:"add"}' in REPLY_RULES
+        and plans.RULES in REPLY_RULES
+    )
     assert Decision.model_validate({"reply": "x", "plan": None}).plan is None
 
 

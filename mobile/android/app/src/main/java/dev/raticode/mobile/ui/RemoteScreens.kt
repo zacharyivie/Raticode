@@ -11,8 +11,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.raticode.mobile.live.ApprovalNext
 import dev.raticode.mobile.live.LiveClient
+import dev.raticode.mobile.live.forAnswer
 
 private const val OPT_IN = "To answer approvals from this phone, open Paired devices on your computer and turn on Allow workflow approvals."
 
@@ -28,8 +31,51 @@ private fun PageHeader(title: String, onBack: (() -> Unit)?, action: @Composable
 /** One answer being confirmed: Approve or Reject, or one of a workflow gate's options. */
 private data class ApprovalAnswer(val approval: LiveClient.Approval, val approve: Boolean, val choice: String? = null)
 
-@androidx.annotation.RequiresApi(29)
+/** One waiting workflow approval: its answers, each with what it runs next when the desktop says. */
 @OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ApprovalCard(approval: LiveClient.Approval, enabled: Boolean, onAnswer: (approve: Boolean, choice: String?) -> Unit) {
+    SettingsGroup(approval.title) {
+        // Waiting on you, in the desktop's attention color, with the kind of request in words.
+        StatusPill("Workflow approval", RemTaskStatus.Tone.ATTENTION, icon = ThreadIcons.Waiting)
+        ClampedText(approval.summary, 6, style = MaterialTheme.typography.bodyMedium)
+        if (approval.options.isNotEmpty()) {
+            // The workflow named its answers: one button each, instead of Approve and Reject.
+            FlowRow(Modifier.testTag("approvalOptions"), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                approval.options.forEach { option ->
+                    AnswerWithNext(approval.next.forAnswer("option", option)) {
+                        OutlinedButton(onClick = { onAnswer(true, option) }, enabled = enabled) { Text(option) }
+                    }
+                }
+            }
+        } else Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            AnswerWithNext(approval.next.forAnswer("approve"), Modifier.weight(1f, fill = false)) {
+                Button(onClick = { onAnswer(true, null) }, enabled = enabled) { Text("Approve") }
+            }
+            AnswerWithNext(approval.next.forAnswer("reject"), Modifier.weight(1f, fill = false)) {
+                OutlinedButton(onClick = { onAnswer(false, null) }, enabled = enabled) { Text("Reject") }
+            }
+        }
+        approval.next.forAnswer("timeout")?.let { NextLine(it) }
+    }
+}
+
+/** An answer's button with the line saying what it runs next under it. */
+@Composable
+private fun AnswerWithNext(next: ApprovalNext?, modifier: Modifier = Modifier, button: @Composable () -> Unit) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        button()
+        next?.let { NextLine(it) }
+    }
+}
+
+@Composable
+private fun NextLine(next: ApprovalNext) {
+    Text(next.line, Modifier.testTag("approvalNext"), style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis)
+}
+
+@androidx.annotation.RequiresApi(29)
 @Composable
 internal fun ApprovalsPage(client: LiveClient, onBack: (() -> Unit)?) {
     LaunchedEffect(client.connected) { if (client.connected) client.refreshApprovals() }
@@ -50,22 +96,7 @@ internal fun ApprovalsPage(client: LiveClient, onBack: (() -> Unit)?) {
                 }, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             items(client.approvals, key = { it.id }) { approval ->
-                SettingsGroup(approval.title) {
-                    // Waiting on you, in the desktop's attention color, with the kind of request in words.
-                    StatusPill("Workflow approval", RemTaskStatus.Tone.ATTENTION, icon = ThreadIcons.Waiting)
-                    ClampedText(approval.summary, 6, style = MaterialTheme.typography.bodyMedium)
-                    if (approval.options.isNotEmpty()) {
-                        // The workflow named its answers: one button each, instead of Approve and Reject.
-                        FlowRow(Modifier.testTag("approvalOptions"), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            approval.options.forEach { option ->
-                                OutlinedButton(onClick = { instruction = ""; answering = ApprovalAnswer(approval, true, option) }, enabled = client.connected) { Text(option) }
-                            }
-                        }
-                    } else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { instruction = ""; answering = ApprovalAnswer(approval, true) }, enabled = client.connected) { Text("Approve") }
-                        OutlinedButton(onClick = { instruction = ""; answering = ApprovalAnswer(approval, false) }, enabled = client.connected) { Text("Reject") }
-                    }
-                }
+                ApprovalCard(approval, client.connected) { approve, choice -> instruction = ""; answering = ApprovalAnswer(approval, approve, choice) }
             }
         }
     }

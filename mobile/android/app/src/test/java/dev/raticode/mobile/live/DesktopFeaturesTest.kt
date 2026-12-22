@@ -48,10 +48,15 @@ class DesktopFeaturesTest {
         "developerLog" to (nothing.copy(developerLog = true) to setOf("developerLog")),
         "browser" to (nothing.copy(browser = true) to setOf("browser")),
         "posts" to (nothing.copy(posts = true) to setOf("posts")),
+        "computerUse" to (nothing.copy(computerUse = true) to setOf("computerUse")),
+        "computerLive" to (nothing.copy(computerUse = true, computerLive = true) to setOf("computerUse", "computerLive")),
         "computers" to (nothing.copy(computers = true) to setOf("computers")),
         "computerPlacement" to (nothing.copy(computerPlacement = true) to setOf("computerPlacement")),
         "runThere" to (nothing.copy(runThere = true) to setOf("runThere")),
         "rems" to (nothing.copy(rems = true) to setOf("rems")),
+        "remTaskEdit" to (nothing.copy(remTaskEdit = true) to setOf("remTaskEdit")),
+        "remConversationReads" to (nothing.copy(remConversationReads = true) to setOf("remConversationReads")),
+        "remConversationRenames" to (nothing.copy(remConversationRenames = true) to setOf("remConversationRenames")),
         "kanban" to (nothing.copy(kanban = true) to setOf("kanban")),
         "kanbanParticipants" to (nothing.copy(kanban = true, kanbanParticipants = true) to setOf("kanban", "kanbanParticipants")),
         "kanbanComments" to (nothing.copy(kanban = true, kanbanComments = true) to setOf("kanban", "kanbanComments")),
@@ -66,7 +71,7 @@ class DesktopFeaturesTest {
     }
 
     @Test fun anExtensionWithoutWhatItBuildsOnStaysOff() {
-        val alone = nothing.copy(accountSignIn = true, remNoticesWorkflow = true, kanbanParticipants = true, kanbanComments = true)
+        val alone = nothing.copy(accountSignIn = true, remNoticesWorkflow = true, kanbanParticipants = true, kanbanComments = true, computerLive = true)
         assertEquals(emptySet<String>(), on(DesktopFeatures.from(alone)))
     }
 

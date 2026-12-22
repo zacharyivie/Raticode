@@ -594,6 +594,32 @@ def _usage_tokens_text(data: dict[str, Any], by: str = "provider") -> str:
 # Projects --------------------------------------------------------------------------
 
 
+def setup_status_text(data: dict[str, Any]) -> str:
+    """A project's worktree setup state, what it does here, and what changed since the
+    version you approved (as the app's Review setup shows it)."""
+    states = {
+        "none": "No setup file.",
+        "approved": "Approved. New worktrees run it.",
+        "changed": "Changed since you approved it; new worktrees run the approved version.",
+        "unapproved": "Not approved yet; new worktrees skip it.",
+        "access_changed": "Approved to run write-limited, which isn't possible here now ("
+        + str(data.get("writeLimitLost") or "")
+        + "); new worktrees skip its commands until you approve it again.",
+        "invalid": "The setup file is invalid: " + str((data.get("file") or {}).get("error") or ""),
+    }
+    lines = [f"{data['project']}: {states.get(data['state'], data['state'])}"]
+    effective = (data.get("file") or {}).get("effective") or {}
+    for label, key in (("Runs", "setup"), ("Links", "link"), ("Copies", "copy")):
+        for item in effective.get(key) or []:
+            lines.append(f"  {label}: {item}")
+    changes = data.get("changes") or {}
+    if changes.get("diff"):
+        lines += ["", "Changes since you approved it:", changes["diff"]]
+        if changes.get("truncated"):
+            lines.append("… diff cut short. Open the file to read the rest.")
+    return "\n".join(lines)
+
+
 @projects_app.command("setup")
 def project_setup(
     project: Path | None = typer.Argument(
@@ -625,23 +651,7 @@ def project_setup(
                 [str(p.get("projectPath") or ""), str(p.get("seenAt") or "")[:19]] for p in data
             ]
             return table(rows, ["PROJECT", "SEEN"]) or "No setups are waiting for approval."
-        states = {
-            "none": "No setup file.",
-            "approved": "Approved. New worktrees run it.",
-            "changed": "Changed since you approved it; new worktrees run the approved version.",
-            "unapproved": "Not approved yet; new worktrees skip it.",
-            "access_changed": "Approved to run write-limited, which isn't possible here now ("
-            + str(data.get("writeLimitLost") or "")
-            + "); new worktrees skip its commands until you approve it again.",
-            "invalid": "The setup file is invalid: "
-            + str((data.get("file") or {}).get("error") or ""),
-        }
-        lines = [f"{data['project']}: {states.get(data['state'], data['state'])}"]
-        effective = (data.get("file") or {}).get("effective") or {}
-        for label, key in (("Runs", "setup"), ("Links", "link"), ("Copies", "copy")):
-            for item in effective.get(key) or []:
-                lines.append(f"  {label}: {item}")
-        return "\n".join(lines)
+        return setup_status_text(data)
 
     finish(current, fetch, text)
 

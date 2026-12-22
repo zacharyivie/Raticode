@@ -265,6 +265,17 @@ private fun kindColor(kind: FileKind) = Color(when (kind) {
 })
 
 /** A file-type tile: the kind's icon and short type on its color, like the desktop's. */
+/** A file type's icon alone on its tint, for a small chip where the type's name wouldn't fit. */
+@Composable
+internal fun KindIcon(name: String, modifier: Modifier = Modifier) {
+    val kind = FileKinds.kind(name)
+    val color = kindColor(kind)
+    Box(modifier.background(color.copy(alpha = .18f)).clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
+        Icon(when (kind) { FileKind.IMAGE -> ThreadIcons.Image; FileKind.VIDEO -> ThreadIcons.Video; else -> ThreadIcons.FileText },
+            null, Modifier.size(15.dp), tint = color)
+    }
+}
+
 @Composable
 internal fun KindBadge(name: String, modifier: Modifier = Modifier, large: Boolean = false) {
     val kind = FileKinds.kind(name)

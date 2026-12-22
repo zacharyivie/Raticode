@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { test } from "node:test";
-import { allowanceMode, allowancePaceLine, autoApproveHint, autoApproveWarning, changeLabel, changePreview, hasAllowanceModes, hasAutoApprove, paceRateWarning, pendingBoard, pendingSelfWork, pendingTickets, selfWorkQuery, saveQueue, selfWorkAccountChange, selfWorkAccountRows, selfWorkToggle } from "./remKanban.js";
-import { assigneeChoices, assignTicket, defaultParticipant, participantFor, ticketRem, activityLine, assignmentLine, formatTokens, selfWorkLimitsLine, dailyAllowanceLine, usageSentence, usageShort, autoPullHint, avatarColor, boardOn, cappedThreads, canDropOn, canUndoMove, moveNotice, checksLine, columnTickets, entryHeadline, entryTone, filterTickets, initials, modeLabel, ownerFilters, participantOf, remProjectChoices, savedSwitchNote, scopeNote, selfWorkLine, selfWorkWindows, selfWorkStop, stopJudgmentLine, lastStopLine, stopPayload, visibleEntries, windowDetail, withProject } from "./remKanban.js";
+import { allowanceMode, hasRetryBlocked, retryBlockedHint, allowancePaceLine, autoApproveHint, autoApproveWarning, changeLabel, changePreview, hasAllowanceModes, hasAutoApprove, paceRateWarning, pendingBoard, pendingSelfWork, pendingTickets, selfWorkQuery, saveQueue, selfWorkAccountChange, selfWorkAccountRows, selfWorkToggle } from "./remKanban.js";
+import { assigneeChoices, assignTicket, defaultParticipant, participantFor, ticketRem, activityLine, assignmentLine, formatTokens, selfWorkLimitsLine, dailyAllowanceLine, usageSentence, usageShort, autoPullHint, avatarColor, boardOn, boardStep, cappedThreads, canDropOn, canUndoMove, moveNotice, checksLine, columnTickets, duplicateTarget, proposalTickets, entryHeadline, entryTone, filterTickets, initials, modeLabel, ownerFilters, participantOf, remProjectChoices, savedSwitchNote, scopeNote, selfWorkLine, selfWorkWindows, selfWorkStop, stopJudgmentLine, lastStopLine, stopPayload, ticketMoves, visibleEntries, windowDetail, withProject } from "./remKanban.js";
 
 const ticket = (fields = {}) => ({ ticket_id: "t", key: "REM-1", title: "Export", scope: "rem", status: "todo", priority: "medium", proposed: false, running: false, created_at: "2026-11-01", ...fields });
 
@@ -16,6 +16,30 @@ test("cancelled tickets stay hidden until closed tickets are shown", () => {
   const tickets = [ticket({ status: "cancelled" })];
   assert.equal(filterTickets(tickets).length, 0);
   assert.equal(filterTickets(tickets, { closed: true }).length, 1);
+});
+
+test("the Proposed view lists open proposals newest first, whatever the filters", () => {
+  const board = { tickets: [
+    ticket({ ticket_id: "old", proposed: true, created_at: "2026-12-01T10:00:00Z" }),
+    ticket({ ticket_id: "new", proposed: true, created_at: "2026-12-03T10:00:00Z", assignee_rem: "cody" }),
+    ticket({ ticket_id: "same-b", proposed: true, created_at: "2026-12-02T10:00:00Z" }),
+    ticket({ ticket_id: "same-a", proposed: true, created_at: "2026-12-02T10:00:00Z" }),
+    ticket({ ticket_id: "declined", proposed: true, status: "cancelled", created_at: "2026-12-04T10:00:00Z" }),
+    ticket({ ticket_id: "plain", created_at: "2026-12-05T10:00:00Z" }),
+  ] };
+  assert.deepEqual(proposalTickets(board).map(t => t.ticket_id), ["new", "same-a", "same-b", "old"]);
+  assert.deepEqual(proposalTickets(null), []);
+});
+
+test("Might duplicate names a board ticket by id or key, or a bare key, and never a bare id", () => {
+  const original = ticket({ ticket_id: "9f1c-original", key: "REM-7", title: "Dark mode" });
+  const board = { tickets: [original] };
+  assert.deepEqual(duplicateTarget(ticket({ duplicate_of: "9f1c-original" }), board), { key: "REM-7", ticket: original });
+  assert.deepEqual(duplicateTarget(ticket({ duplicate_of: "REM-7" }), board), { key: "REM-7", ticket: original });
+  assert.deepEqual(duplicateTarget(ticket({ duplicate_of: "REM-40" }), board), { key: "REM-40", ticket: null });
+  assert.equal(duplicateTarget(ticket({ duplicate_of: "0b7e2f-gone" }), board), null);
+  assert.equal(duplicateTarget(ticket({ duplicate_of: "" }), board), null);
+  assert.equal(duplicateTarget(ticket(), board), null);
 });
 
 test("search matches the title and key", () => {
@@ -163,6 +187,19 @@ test("Rem's project choices list what it can have and keep what it has", () => {
   assert.deepEqual(withProject(["/a"], "/b", true), ["/a", "/b"]);
   assert.deepEqual(withProject(["/a", "/b"], "/a", true), ["/a", "/b"]);
   assert.deepEqual(withProject(["/a", "/b"], "/a", false), ["/b"]);
+});
+
+test("the open ticket's Move buttons follow the selection bar's rule", () => {
+  const buttons = fields => ticketMoves(ticket(fields)).map(move => `${move.column}:${move.label}`);
+  assert.deepEqual(buttons({ status: "todo" }), ["in_progress:Start now", "backlog:Backlog", "done:Mark done", "cancelled:Cancel ticket"]);
+  assert.deepEqual(buttons({ status: "backlog" }), ["todo:To do", "in_progress:Start now", "done:Mark done", "cancelled:Cancel ticket"]);
+  assert.deepEqual(buttons({ status: "done" }), ["todo:To do", "in_progress:Start now", "backlog:Backlog"]);
+  assert.deepEqual(buttons({ status: "cancelled" }), ["backlog:Restore to Backlog"]);
+  // The sheet shows a paused ticket's one move as Resume, in its own section.
+  assert.deepEqual(buttons({ status: "blocked", paused: "priority" }), ["in_progress:Start now"]);
+  assert.deepEqual(buttons({ status: "backlog", proposed: true }), []);
+  assert.deepEqual(buttons({ status: "in_progress", running: true }), []);
+  assert.deepEqual(buttons({ status: "todo", scope: "worker" }), ["in_progress:Start now", "backlog:Backlog"]);
 });
 
 test("a paused ticket can only go back to In progress, which resumes it", () => {
@@ -353,7 +390,7 @@ test("when self-work stops: the condition, the last check and what Save sends", 
     { condition: "REM-1 is done", expected_revision: 4, no_later_than: { time: "23:30", day: "tomorrow" } });
   // An empty time keeps the latest time when one is set, and clears it otherwise.
   assert.deepEqual(stopPayload(stop, { condition: "x", time: "", day: "", keepTime: true }), { condition: "x", expected_revision: 4 });
-  assert.deepEqual(stopPayload({ revision: 0 }, { condition: "x", time: "", day: "", keepTime: false }), { condition: "x", no_later_than: null });
+  assert.deepEqual(stopPayload({ revision: 0 }, { condition: "x", time: "", day: "", keepTime: false }), { condition: "x", expected_revision: 0, no_later_than: null });
 });
 
 test("the side pane's self-work button starts self-work now and stops it, and offers Start now while it waits", () => {
@@ -539,6 +576,106 @@ test("a refused ticket change is named in words", () => {
   assert.equal(changeLabel(ticket, { action: "approve" }), "approve REM-4");
 });
 
+test("several refused changes are named in one message, each reason once", async () => {
+  const { refusedNotice } = await import("./remKanban.js");
+  assert.equal(refusedNotice([{ label: "cancel REM-4", message: "REM-4 changed meanwhile." }]), "Couldn't cancel REM-4, so it's back as it was. REM-4 changed meanwhile.");
+  assert.equal(refusedNotice([{ label: "cancel REM-4", message: "Changed meanwhile." }, { label: "cancel REM-5", message: "Changed meanwhile." }, { label: "cancel REM-6", message: "It's running." }]),
+    "Couldn't cancel REM-4, cancel REM-5 and cancel REM-6, so they're back as they were. Changed meanwhile. It's running.");
+});
+
+// Several tickets at once, from the board's selection bar or a drag of a selected card.
+const backlogA = ticket({ ticket_id: "a", key: "REM-1", status: "backlog" });
+const backlogB = ticket({ ticket_id: "b", key: "REM-2", status: "backlog" });
+const backlogC = ticket({ ticket_id: "c", key: "REM-3", status: "backlog", priority: "high" });
+const running = ticket({ ticket_id: "r", key: "REM-9", status: "in_progress", running: true });
+const proposalA = ticket({ ticket_id: "p", key: "REM-7", status: "backlog", proposed: true });
+const proposalB = ticket({ ticket_id: "q", key: "REM-8", status: "backlog", proposed: true });
+const keys = items => items.map(item => item.ticket.key);
+
+test("a bulk move changes the tickets it can and names the skipped ones with why", async () => {
+  const { bulkNotice, bulkPlan } = await import("./remKanban.js");
+  const toTodo = { kind: "move", column: "todo" };
+  const moved = bulkPlan([backlogA, backlogB, backlogC], toTodo);
+  assert.deepEqual(moved.apply.map(item => item.values), [{ action: "move", column: "todo" }, { action: "move", column: "todo" }, { action: "move", column: "todo" }]);
+  assert.equal(bulkNotice(toTodo, moved.apply.map(item => item.ticket), moved.skipped), "3 tickets moved to To do.");
+  // A running ticket is skipped by Cancel tickets, and the notice names it.
+  const cancel = { kind: "move", column: "cancelled" };
+  const cancelled = bulkPlan([running, backlogA, backlogB], cancel);
+  assert.deepEqual(keys(cancelled.apply), ["REM-1", "REM-2"]);
+  assert.deepEqual(cancelled.skipped.map(item => [item.ticket.key, item.reason]), [["REM-9", "running"]]);
+  assert.equal(bulkNotice(cancel, cancelled.apply.map(item => item.ticket), cancelled.skipped), "2 tickets cancelled. Skipped REM-9 (running).");
+  // Each move skips what its sheet wouldn't offer: a ticket already there, a proposal, a paused
+  // ticket (it only resumes), Done for a ticket of another scope, and Cancel for a Done ticket.
+  const done = ticket({ ticket_id: "d", key: "REM-4", status: "done" });
+  const skips = (list, column) => bulkPlan(list, { kind: "move", column }).skipped.map(item => [item.ticket.key, item.reason]);
+  assert.deepEqual(skips([backlogA, proposalA, ticket({ ticket_id: "z", key: "REM-5", paused: "user" })], "backlog"),
+    [["REM-1", "already in Backlog"], ["REM-7", "waiting for your approval"], ["REM-5", "paused"]]);
+  assert.deepEqual(skips([done], "cancelled"), [["REM-4", "Done"]]);
+  assert.deepEqual(skips([ticket({ key: "STU-1", scope: "other" })], "done"), [["STU-1", "To do"]]);
+  // A cancelled ticket only goes back to Backlog.
+  const gone = ticket({ ticket_id: "g", key: "REM-6", status: "cancelled" });
+  assert.deepEqual(keys(bulkPlan([gone], { kind: "move", column: "backlog" }).apply), ["REM-6"]);
+  assert.deepEqual(keys(bulkPlan([gone], { kind: "move", column: "todo" }).skipped), ["REM-6"]);
+  // One ticket reads as a single move always has; more than four skipped are counted.
+  assert.equal(bulkNotice({ kind: "move", column: "backlog" }, [backlogA]), "REM-1 moved to Backlog.");
+  assert.equal(bulkNotice({ kind: "move", column: "in_progress" }, [backlogA, backlogB]), "2 tickets started.");
+  const many = [1, 2, 3, 4, 5, 6].map(n => ({ ticket: { key: `REM-${n}` }, reason: "running" }));
+  assert.equal(bulkNotice(cancel, [backlogA], many), "REM-1 cancelled. Skipped REM-1 (running), REM-2 (running), REM-3 (running), REM-4 (running) and 2 more.");
+  assert.equal(bulkNotice(cancel, [], [{ ticket: running, reason: "running" }]), "Nothing changed. Skipped REM-9 (running).");
+});
+
+test("approve, decline, priority and assignee apply only where each is allowed", async () => {
+  const { bulkNotice, bulkPlan } = await import("./remKanban.js");
+  const people = [{ participant_id: "rem", kind: "rem", name: "Rem" }, { participant_id: "cody", kind: "rem", name: "Cody" }];
+  const approve = bulkPlan([proposalA, proposalB, backlogA], { kind: "approve" });
+  assert.deepEqual(approve.apply.map(item => item.values), [{ action: "approve" }, { action: "approve" }]);
+  assert.deepEqual(approve.skipped.map(item => item.reason), ["not a proposal"]);
+  assert.equal(bulkNotice({ kind: "approve" }, [proposalA, proposalB]), "2 tickets approved for To do.");
+  assert.equal(bulkNotice({ kind: "decline" }, [proposalA]), "REM-7 declined.");
+  const high = { kind: "priority", value: "high" };
+  const priority = bulkPlan([backlogA, backlogC, running], high);
+  assert.deepEqual(priority.apply.map(item => item.values), [{ action: "edit", priority: "high" }]);
+  assert.deepEqual(priority.skipped.map(item => [item.ticket.key, item.reason]), [["REM-3", "already High"], ["REM-9", "running"]]);
+  assert.equal(bulkNotice(high, [backlogA, backlogB], priority.skipped), "2 tickets set to High priority. Skipped REM-3 (already High) and REM-9 (running).");
+  const toCody = { kind: "assign", value: "cody" };
+  const assign = bulkPlan([backlogA, ticket({ ticket_id: "e", key: "REM-5", assignee_rem: "cody" }), ticket({ ticket_id: "f", key: "REM-6", status: "in_review" })], toCody, people);
+  assert.deepEqual(assign.apply.map(item => item.values), [{ action: "assign", assignee_id: "cody" }]);
+  assert.deepEqual(assign.skipped.map(item => item.reason), ["already Cody's", "In review"]);
+  assert.equal(bulkNotice(toCody, [backlogA, backlogB], [], people), "2 tickets assigned to Cody.");
+});
+
+test("the selection bar offers each move one selected ticket can make, and Approve and Decline only for proposals", async () => {
+  const { bulkActions } = await import("./remKanban.js");
+  const people = [{ participant_id: "rem", kind: "rem", name: "Rem" }, { participant_id: "cody", kind: "rem", name: "Cody" }];
+  const mixed = bulkActions([backlogA, running], people);
+  assert.deepEqual(mixed.moves.map(item => item.label), ["To do", "Mark done", "Cancel tickets"]);
+  assert.equal(mixed.decide, false);
+  assert.equal(mixed.priority, true);
+  assert.equal(mixed.assign, true);
+  assert.deepEqual(mixed.rems, [["rem", "Rem"], ["cody", "Cody"]]);
+  const proposals = bulkActions([proposalA, proposalB], people);
+  assert.deepEqual(proposals.moves, []);
+  assert.equal(proposals.decide, true);
+  // Only cancelled tickets would go to Backlog, so it reads Restore to Backlog.
+  const gone = ticket({ ticket_id: "g", key: "REM-6", status: "cancelled" });
+  assert.deepEqual(bulkActions([gone]).moves.map(item => item.label), ["Restore to Backlog"]);
+  assert.deepEqual(bulkActions([gone, ticket({ ticket_id: "h", status: "todo" })]).moves.map(item => item.label), ["Backlog", "Mark done", "Cancel tickets"]);
+  // One Rem: no Assignee. Only running tickets: nothing to do but clear.
+  assert.equal(bulkActions([backlogA], people.slice(0, 1)).assign, false);
+  assert.deepEqual(bulkActions([running], people), { moves: [], decide: false, rems: [["rem", "Rem"], ["cody", "Cody"]], priority: false, assign: false });
+});
+
+test("Undo's notice says where the tickets went back to, and Shift-click takes a run of a column", async () => {
+  const { bulkUndoNotice, ticketRange } = await import("./remKanban.js");
+  assert.equal(bulkUndoNotice([backlogA]), "REM-1 moved back to Backlog.");
+  assert.equal(bulkUndoNotice([backlogA, backlogB, backlogC]), "3 tickets moved back to Backlog.");
+  assert.equal(bulkUndoNotice([backlogA, ticket({ status: "todo" })]), "2 tickets moved back.");
+  const column = [backlogA, backlogB, backlogC, proposalA];
+  assert.deepEqual(ticketRange(column, "b", "p"), ["b", "c", "p"]);
+  assert.deepEqual(ticketRange(column, "p", "a"), ["a", "b", "c", "p"]);
+  assert.deepEqual(ticketRange(column, "gone", "c"), ["c"]);
+});
+
 test("an added Rem's own self-work is read and changed with its id, never as Rem's", () => {
   assert.equal(selfWorkQuery("cody-f70f"), "?only=self_work&rem_id=cody-f70f");
   assert.equal(selfWorkQuery("a b&c"), "?only=self_work&rem_id=a%20b%26c");
@@ -567,4 +704,38 @@ test("a Rem's settings pane finds that Rem's projects on the board, and its togg
   const off = { settings: { enabled: false, revision: 3 }, state: { mode: "off" } };
   assert.match(selfWorkToggle(off, "Cody").detail, /^Cody starts on its objectives now/);
   assert.match(selfWorkToggle(off).detail, /^Rem starts on its objectives now/);
+});
+
+test("arrow keys, Home and End move focus between the board's tickets", () => {
+  // Backlog a1..a3, an empty To do, In progress b1..b2, Done c1.
+  const columns = [["a1", "a2", "a3"], [], ["b1", "b2"], [], [], ["c1"]];
+  const heights = { a1: 10, a2: 110, a3: 210, b1: 40, b2: 190, c1: 20 };
+  const step = (id, key, ctrl = false) => boardStep(columns, id, key, { ctrl, heightOf: item => heights[item] });
+  assert.equal(step("a1", "ArrowDown"), "a2");
+  assert.equal(step("a3", "ArrowDown"), "a3", "the column's last ticket stays");
+  assert.equal(step("a2", "ArrowUp"), "a1");
+  assert.equal(step("a1", "ArrowUp"), "a1");
+  // Right skips the empty To do and lands at the nearest height.
+  assert.equal(step("a1", "ArrowRight"), "b1");
+  assert.equal(step("a3", "ArrowRight"), "b2");
+  assert.equal(step("b2", "ArrowLeft"), "a3");
+  assert.equal(step("b1", "ArrowRight"), "c1");
+  assert.equal(step("c1", "ArrowRight"), "c1", "the last column's ticket stays");
+  assert.equal(step("a2", "ArrowLeft"), "a2");
+  assert.equal(step("a2", "Home"), "a1");
+  assert.equal(step("a1", "End"), "a3");
+  assert.equal(step("b2", "Home", true), "a1");
+  assert.equal(step("a2", "End", true), "c1");
+  assert.equal(step("a2", "ArrowDown", true), "", "Ctrl with an arrow is left to the page");
+  assert.equal(step("a2", "Enter"), "");
+  assert.equal(step("gone", "ArrowDown"), "");
+  // Equal distances go to the upper ticket.
+  assert.equal(boardStep([["x"], ["y", "z"]], "x", "ArrowRight", { heightOf: item => ({ x: 50, y: 0, z: 100 })[item] }), "y");
+});
+
+test("Retry blocked tasks shows only from a backend that has it, and says what it does", () => {
+  assert.equal(hasRetryBlocked({ settings: {} }), false);
+  assert.equal(hasRetryBlocked({ settings: { retry_blocked: true } }), true);
+  assert.match(retryBlockedHint({ settings: { retry_blocked: true } }, "Ada"), /^Ada picks its own tasks back up when they were blocked in the last 24 hours/);
+  assert.match(retryBlockedHint({ settings: { retry_blocked: false } }), /^Off: Rem leaves its blocked tasks as they are/);
 });

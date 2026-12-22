@@ -1,5 +1,6 @@
 import { pathKey as normalizeWorkspacePath, samePath, pathWithin, displayPath, joinWorkspacePath, parentWorkspacePath, workspaceBasename } from "../lib/workspacePaths.js";
 import { useSourceControl } from "../lib/useSourceControl.js";
+import { useCopied } from "../lib/useCopied.js";
 import SourceControlPanel from "./SourceControlPanel.jsx";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { askRemAboutFiles, copyFilesForPaste } from "../lib/fileAttachments.js";
@@ -24,6 +25,7 @@ import {
   PencilLine,
   Play,
   RefreshCw,
+  SquareTerminal,
   Trash2,
   X,
 } from "lucide-react";
@@ -32,6 +34,7 @@ import { PLUGIN_ICONS } from "./pluginIcons.js";
 import { dropPlacement, enabledPlugins, movePlugin, PLUGIN_DRAG_TYPE, pluginEnabled, pluginHasPane, resolvePluginActivity, stepPlugin } from "../lib/plugins.js";
 import { needsYouText } from "../lib/remHome.js";
 import { railBadgeText, useAppIconBadge, useRemNeedsYou } from "../lib/remNeedsYou.js";
+import { postsNeedYouText, usePostsNeedYou } from "../lib/postsNeedYou.js";
 import ProjectSearch from "./ProjectSearch.jsx";
 const SecondBrainSidebar = lazy(() => import("./SecondBrainSidebar.jsx"));
 const RemHomeSidebar = lazy(() => import("./RemHomeSidebar.jsx"));
@@ -39,8 +42,10 @@ import { Dialog } from "./Dialog.jsx";
 import { useConfirm } from "./ConfirmDialog.jsx";
 import RemActionIcon from "./RemActionIcon.jsx";
 import { hasUnsavedCodeChanges } from "../lib/codeEditorSessions.js";
+import { withSetValue, withoutSetValue } from "../lib/sets.js";
 import { PathNameDialog } from "./PathNameDialog.jsx";
 import { formatKeybinding, DEFAULT_APP_SETTINGS, matchesCommand } from "../lib/settings.js";
+import { openNewTerminal } from "../lib/workspaceLayout.js";
 
 export default function CodeFileExplorer({
   activeFilePath = "",
@@ -116,7 +121,7 @@ export default function CodeFileExplorer({
   const [dropDirectory, setDropDirectory] = useState("");
   const [transferBusy, setTransferBusy] = useState(false);
   const transferBusyRef = useRef(false);
-  const [copiedPath, setCopiedPath] = useState("");
+  const { copied: copiedPath, copy: copyToClipboard } = useCopied({ resetMs: 1400 });
   const [nameRequest, setNameRequest] = useState(null);
   const [error, setError] = useState("");
   const [grantRequired, setGrantRequired] = useState(false);
@@ -130,6 +135,8 @@ export default function CodeFileExplorer({
   // app icon and in the tray. With the Rem plugin off there is nothing to open, so 0.
   const remNeedsYou = useRemNeedsYou();
   useAppIconBadge(railIds.includes("rem") ? remNeedsYou : 0, settings?.general?.appIconBadge !== false);
+  // Posts waiting on the user, on Posts' rail button only; the app icon stays Rem's.
+  const postsNeedYou = usePostsNeedYou(railIds.includes("posts"));
   const pluginsLocked = pluginSettings.locked || !onSettingsChange;
   const railRef = useRef(null);
   const [pluginDrag, setPluginDrag] = useState(null);
@@ -605,13 +612,14 @@ export default function CodeFileExplorer({
     setContextMenu(null);
     const path = entry?.path ?? rootPath;
     if (!path) return;
-    try {
-      await navigator.clipboard.writeText(path);
-      setCopiedPath(path);
-      window.setTimeout(() => setCopiedPath(""), 1400);
-    } catch (copyError) {
-      setError(copyError instanceof Error ? copyError.message : "Unable to copy path");
-    }
+    if (!(await copyToClipboard(path, path))) setError("Unable to copy path");
+  }
+
+  // A new terminal in the folder, or in a file's folder, joins this project's terminals.
+  function openInTerminal(folder) {
+    setContextMenu(null);
+    if (!folder) return;
+    openNewTerminal({ folder, project: rootPath });
   }
 
   async function openInFileExplorer(entry = selectedEntry) {
@@ -729,7 +737,8 @@ export default function CodeFileExplorer({
         <div ref={railRef} role="tablist" aria-label="Project sidebar views" aria-orientation="vertical" className="flex flex-col">
           {railPlugins.map(({ id, label, badge }) => {
             const Icon = PLUGIN_ICONS[id];
-            const needsYou = id === "rem" && remNeedsYou > 0 ? needsYouText(remNeedsYou) : "";
+            const needsYouCount = id === "rem" ? remNeedsYou : id === "posts" ? postsNeedYou : 0;
+            const needsYou = needsYouCount > 0 ? (id === "rem" ? needsYouText : postsNeedYouText)(needsYouCount) : "";
             const description = [badge, needsYou].filter(Boolean).join(", ");
             const dropTarget = pluginDrag && pluginDrag.id !== id && pluginDrag.targetId === id ? pluginDrag.placement : "";
             return (
@@ -787,7 +796,7 @@ export default function CodeFileExplorer({
                 {dropTarget ? <span aria-hidden="true" className={`pointer-events-none absolute inset-x-1.5 h-0.5 rounded-full bg-brand ${dropTarget === "after" ? "bottom-0" : "top-0"}`} /> : null}
                 <Icon aria-hidden="true" size={19} strokeWidth={1.5} />
                 {badge ? <FlaskConical aria-hidden="true" data-plugin-badge={badge} size={10} strokeWidth={2} className="pointer-events-none absolute bottom-1.5 right-1.5 text-amber-600 dark:text-amber-400" /> : null}
-                {needsYou ? <span aria-hidden="true" data-needs-you={remNeedsYou} className="pointer-events-none absolute right-0.5 top-1 min-w-[15px] rounded-full bg-warning px-1 text-center text-[10px] font-semibold leading-[15px] tabular-nums text-surface">{railBadgeText(remNeedsYou)}</span> : null}
+                {needsYou ? <span aria-hidden="true" data-needs-you={needsYouCount} className="pointer-events-none absolute right-0.5 top-1 min-w-[15px] rounded-full bg-warning px-1 text-center text-[10px] font-semibold leading-[15px] tabular-nums text-surface">{railBadgeText(needsYouCount)}</span> : null}
               </button>
             );
           })}
@@ -818,7 +827,7 @@ export default function CodeFileExplorer({
       {remPanelMounted && railIds.includes("rem") ? <Suspense fallback={sidebarView === "rem" ? <section id="sidebar-panel-rem" role="tabpanel" aria-labelledby="sidebar-tab-rem" className="flex-1 p-3 text-xs text-muted">Loading Rem…</section> : null}><RemHomeSidebar active={sidebarView === "rem"} open={remHomeOpen} onOpen={() => onOpenRemHome?.()} projectOptions={remProjectOptions} projectRoot={rootPath} /></Suspense> : null}
       {railIds.includes("kanban") ? <KanbanSidebar active={sidebarView === "kanban"} open={kanbanOpen} onOpen={onOpenKanban} /> : null}
       {sidebarView === "second-brain" ? <Suspense fallback={<section id="sidebar-panel-second-brain" role="tabpanel" aria-labelledby="sidebar-tab-second-brain" className="flex-1 p-3 text-xs text-muted">Loading Second Brain…</section>}><SecondBrainSidebar active open={secondBrainOpen} onOpen={() => onOpenSecondBrain?.()} /></Suspense> : null}
-      {railIds.includes("search") ? <ProjectSearch key={rootPath} rootPath={rootPath} active={sidebarView === "search"} focusRequest={searchFocusRequest} onOpenFile={onOpenFile} disabled={gitBusy} onBusy={setGitBusy} onReplace={() => { void refreshTree(); onFilesystemChange?.({ type: "git", rootPath }); }} /> : null}
+      {railIds.includes("search") ? <ProjectSearch key={rootPath} rootPath={rootPath} settings={settings} active={sidebarView === "search"} focusRequest={searchFocusRequest} onOpenFile={onOpenFile} disabled={gitBusy} onBusy={setGitBusy} onReplace={() => { void refreshTree(); onFilesystemChange?.({ type: "git", rootPath }); }} /> : null}
       <div id="sidebar-panel-files" role="tabpanel" aria-labelledby="sidebar-tab-files" hidden={sidebarView !== "files"} className={`min-h-0 min-w-0 flex-1 flex-col ${sidebarView === "files" ? "flex" : "hidden"}`}>
       <div className="flex h-7 items-center justify-between px-1.5">
         <span className="text-[10px] font-semibold uppercase tracking-[0.12em] text-muted">Explorer</span>
@@ -1070,6 +1079,7 @@ export default function CodeFileExplorer({
           onCreateFolder={() => requestCreate("folder", contextMenu.directory)}
           onDelete={() => deleteEntry(contextMenu.entry)}
           onOpen={() => openInFileExplorer(contextMenu.entry)}
+          onOpenTerminal={() => openInTerminal(contextMenu.directory || rootPath)}
           onPaste={() => pasteEntry(contextMenu.directory)}
           onRefresh={() => loadDirectory(contextMenu.directory || rootPath)}
           onRename={() => requestRename(contextMenu.entry)}
@@ -1212,6 +1222,7 @@ function ExplorerContextMenu({
   onCreateFolder,
   onDelete,
   onOpen,
+  onOpenTerminal,
   onPaste,
   onRefresh,
   onRename,
@@ -1229,6 +1240,7 @@ function ExplorerContextMenu({
       onPointerDown={(event) => event.stopPropagation()}
     >
       <MenuButton icon={FolderOpen} label="Open in file explorer" onClick={onOpen} />
+      <MenuButton icon={SquareTerminal} label="Open in terminal" onClick={onOpenTerminal} />
       <MenuButton icon={pathCopied ? Check : Copy} label={pathCopied ? "Path copied" : "Copy path"} onClick={onCopyPath} />
       {entry ? (
         <>
@@ -1357,7 +1369,8 @@ export function workspaceAncestorPaths(rootPath = "", targetPath = "") {
 
 function explorerMenuPosition(clientX, clientY, viewportWidth = window.innerWidth, viewportHeight = window.innerHeight) {
   const width = 224;
-  const height = 324;
+  // A file's menu with every item: 13 rows of 32 px, 4 dividers and the padding.
+  const height = 462;
   const availableWidth = Number.isFinite(viewportWidth) ? viewportWidth : 1024;
   const availableHeight = Number.isFinite(viewportHeight) ? viewportHeight : 768;
   return {
@@ -1388,18 +1401,6 @@ function workspaceRelativePath(rootPath = "", targetPath = "") {
   return target.slice(root.endsWith("/") ? root.length : root.length + 1);
 }
 
-
-function withSetValue(current, value) {
-  const next = new Set(current);
-  next.add(value);
-  return next;
-}
-
-function withoutSetValue(current, value) {
-  const next = new Set(current);
-  next.delete(value);
-  return next;
-}
 
 function discardDirectoryBranch(setDirectories, branchPath) {
   setDirectories((current) => Object.fromEntries(

@@ -1,0 +1,30 @@
+[
+  {
+    "$schema": "urn:raticode:rattish:schema:diagnostic-1.json",
+    "code": "RATTISH_APPROVAL_ROUTE_IGNORES_ANSWER",
+    "severity": "warning",
+    "phase": "semantic",
+    "message": "Route from approval gate 'approve' to 'publish' has no condition, so it also runs after a rejection or timeout.",
+    "file": "workflow.rattish",
+    "span": {
+      "start": {
+        "offset": 134,
+        "line": 9,
+        "column": 7
+      },
+      "end": {
+        "offset": 141,
+        "line": 9,
+        "column": 14
+      }
+    },
+    "related": [],
+    "details": {
+      "node": "approve",
+      "target": "publish"
+    },
+    "suggestions": [
+      "Write 'publish when node.approve.output.approved' to run it only after an approval."
+    ]
+  }
+]

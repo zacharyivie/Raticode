@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from gofer.rattish.compiler import CompileContext, RattishCompiler
+from gofer.rattish.diagnostics import RattishCompileError
 from gofer.rattish.prompt_templates import (
     PromptTemplateError,
     render_prompt_template,
@@ -61,6 +62,49 @@ def test_value_with_escape_sentinel_text_is_not_turned_into_delimiters() -> None
 def test_authored_unmatched_delimiter_still_fails(template: str) -> None:
     with pytest.raises(PromptTemplateError, match="unmatched placeholder delimiter"):
         render_prompt_template(template, {"name": "Ada"})
+
+
+@pytest.mark.parametrize(
+    ("template", "values"),
+    [
+        ("{{items[²]}}", {"items": [1, 2, 3]}),
+        ("{{items[٣]}}", {"items": [1, 2, 3, 4]}),
+        ("{{items[-1]}}", {"items": [1, 2, 3]}),
+        ("{{items[0}}", {"items": [1, 2, 3]}),
+        ("{{data[1.5]}}", {"data": {"1.5": "x"}}),
+        ("{{data.}}", {"data": {"a": 1}}),
+        ("{{word[0]}}", {"word": "hello"}),
+        ("{{word.length}}", {"word": "hello"}),
+    ],
+)
+def test_bad_selector_is_refused_with_a_template_error(
+    template: str, values: dict[str, Any]
+) -> None:
+    with pytest.raises(PromptTemplateError):
+        render_prompt_template(template, values)
+
+
+def test_non_ascii_digit_index_gives_a_compile_diagnostic(tmp_path: Path) -> None:
+    source = """Rattish: 1
+Workflow:
+  name: prompt index
+Node review:
+  type: prompt-file
+  output-path: rendered.md
+  template: "Review {{ data[²] }}"
+  with:
+    data: ["first", "second", "third"]
+"""
+    compiler = RattishCompiler.from_paths(
+        schema_root=RATTISH_ROOT / "schemas",
+        contract_paths=[RATTISH_ROOT / "contracts" / "prompt-file.json"],
+    )
+
+    with pytest.raises(RattishCompileError) as caught:
+        compiler.compile(source, CompileContext("index", tmp_path))
+
+    codes = {item.code for item in caught.value.diagnostics}
+    assert "RATTISH_PROMPT_TEMPLATE_INVALID" in codes
 
 
 @pytest.mark.anyio

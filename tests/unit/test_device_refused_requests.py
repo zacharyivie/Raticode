@@ -18,12 +18,13 @@ import pytest
 
 from gofer.devices.application import DeviceApplication
 from gofer.devices.registry import DeviceRegistry, PairingError
-from tests.unit.test_device_application import TestSecrets, event, grant
+from tests.helpers.stand_ins import MemorySecrets
+from tests.unit.test_device_application import event, grant
 
 
 @pytest.fixture
 def application(tmp_path):
-    registry = DeviceRegistry(tmp_path, TestSecrets(), initialize=True)
+    registry = DeviceRegistry(tmp_path, MemorySecrets(), initialize=True)
     peer, pin = str(uuid4()), secrets.token_bytes(32)
     registry.propose(peer, pin, "controller", registry.clock() + 300)
     registry.confirm(peer, pin.hex())
@@ -198,8 +199,8 @@ async def test_refused_request_no_longer_blocks_the_real_session(tmp_path):
     from gofer.devices.pairing import Invitations
     from gofer.devices.service import DeviceListener
 
-    source = DeviceRegistry(tmp_path / "a", TestSecrets(), initialize=True)
-    target = DeviceRegistry(tmp_path / "b", TestSecrets(), initialize=True)
+    source = DeviceRegistry(tmp_path / "a", MemorySecrets(), initialize=True)
+    target = DeviceRegistry(tmp_path / "b", MemorySecrets(), initialize=True)
     application = DeviceApplication(target)
     invitations = Invitations(target)
     listener = DeviceListener(target, invitations, application)
@@ -254,7 +255,7 @@ def test_session_end_reason_is_logged_rarely_and_only_for_refusals(tmp_path, cap
     from gofer.devices.pairing import Invitations
     from gofer.devices.service import DeviceListener
 
-    registry = DeviceRegistry(tmp_path, TestSecrets(), initialize=True)
+    registry = DeviceRegistry(tmp_path, MemorySecrets(), initialize=True)
     try:
         listener = DeviceListener(registry, Invitations(registry), DeviceApplication(registry))
         with caplog.at_level(logging.WARNING, logger="gofer.devices.service"):

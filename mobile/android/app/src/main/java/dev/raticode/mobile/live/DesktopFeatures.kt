@@ -65,6 +65,10 @@ data class DesktopFeatures(
     val browser: Boolean = false,
     /** The desktop answers `posts.list` and takes `posts.decide`. */
     val posts: Boolean = false,
+    /** RT Computer Use is on: the desktop answers `computer.status` and takes `computer.control`. */
+    val computerUse: Boolean = false,
+    /** RT Computer Use's live channel: the desktop pushes the card's state and takes `live.*` records (ComputerLive). */
+    val computerLive: Boolean = false,
     /** The desktop answers `computers.list` and takes `computers.set`. */
     val computers: Boolean = false,
     /** The desktop answers `computers.placement` and takes `computers.place`. */
@@ -73,6 +77,12 @@ data class DesktopFeatures(
     val runThere: Boolean = false,
     /** The desktop has several Rems: it answers [Rems.READ] and takes [Rems.CHANGE]. */
     val rems: Boolean = false,
+    /** The desktop takes [RemTaskForm.EDIT] and Done when lines with a new task. */
+    val remTaskEdit: Boolean = false,
+    /** Mark all read can send the displayed conversation threads in one action. */
+    val remConversationReads: Boolean = false,
+    /** Conversation renames can include the name shown when editing started. */
+    val remConversationRenames: Boolean = false,
     /** The desktop has the global board and Rem's self-work. */
     val kanban: Boolean = false,
     /** The board lists its people and the desktop takes `kanban.participant`; needs [kanban]. */
@@ -89,11 +99,13 @@ data class DesktopFeatures(
         Workflows.isWorkflowOp(op) && !workflows -> Workflows.UPDATE_DESKTOP
         op == DesktopBrowser.OPEN && !browser -> DesktopBrowser.UPDATE_DESKTOP
         op in Posts.ACTIONS && !posts -> Posts.UPDATE_DESKTOP
+        op in ComputerRemote.ACTIONS && !computerUse -> ComputerRemote.UPDATE_DESKTOP
         Computers.blocked(op, computers) -> Computers.UPDATE_DESKTOP
         Computers.placementBlocked(op, computerPlacement) -> Computers.UPDATE_PLACEMENT
         RunThere.blocked(op, runThere) -> RunThere.UPDATE_DESKTOP
         (op == RunPause.PAUSE || op == RunPause.RESUME) && !runPause -> RunPause.UPDATE_DESKTOP
         op == RemDecisions.CHANGE && !remDecisions -> RemDecisions.UPDATE_DESKTOP
+        op == RemTaskForm.EDIT && !remTaskEdit -> RemTaskForm.UPDATE_DESKTOP
         (op == Workflows.TRIGGER || op == Workflows.PAUSE) && !workflowTriggers -> Workflows.UPDATE_TRIGGERS
         op == Workflows.APPROVE && !workflowTriggerApproval -> Workflows.UPDATE_APPROVAL
         op in Workflows.TEST_ACTIONS && !workflowTests -> Workflows.UPDATE_TESTS
@@ -135,10 +147,15 @@ data class DesktopFeatures(
             developerLog = overview.developerLog,
             browser = overview.browser,
             posts = overview.posts,
+            computerUse = overview.computerUse,
+            computerLive = overview.computerUse && overview.computerLive,
             computers = overview.computers,
             computerPlacement = overview.computerPlacement,
             runThere = overview.runThere,
             rems = overview.rems,
+            remTaskEdit = overview.remTaskEdit,
+            remConversationReads = overview.remConversationReads,
+            remConversationRenames = overview.remConversationRenames,
             kanban = overview.kanban,
             kanbanParticipants = overview.kanban && overview.kanbanParticipants,
             kanbanComments = overview.kanban && overview.kanbanComments,

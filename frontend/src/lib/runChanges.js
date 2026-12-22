@@ -1,4 +1,5 @@
 import { apiJson } from "./api.js";
+import { plural } from "./numbers.js";
 
 // A workspace: worktree run's changes (backend: gofer/rattish/run_worktrees.py).
 
@@ -18,7 +19,6 @@ export const runChangesApi = {
   discard: (runId, workflowId) => send(runId, "discard", { method: "POST", workflowId }),
 };
 
-const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
 
 // One line about the run's worktree for its Changes tab.
 export function worktreeStateText(worktree) {

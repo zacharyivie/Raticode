@@ -27,6 +27,8 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from gofer.ui import rem_decisions as decision_book
+from gofer.ui.rem_home_landing import RELEASE_BRANCHES
+from gofer.utils.list_text import and_list
 
 SETTING = "landing"
 BRANCH_TOPIC = "branch.integration"
@@ -276,8 +278,9 @@ def _branch_in_repository(project: str, branch: str, tips_of: TipsOf) -> None:
     if not have:
         raise LandingRefused(f"{branch} isn't a branch in {name}. It has no branches yet.")
     named = have[:BRANCHES_NAMED]
-    listed = named[0] if len(named) == 1 else f"{', '.join(named[:-1])} and {named[-1]}"
-    raise LandingRefused(f"{branch} isn't a branch in {name}. Its branches include {listed}.")
+    raise LandingRefused(
+        f"{branch} isn't a branch in {name}. Its branches include {and_list(named)}."
+    )
 
 
 def change(
@@ -376,6 +379,58 @@ def change(
         return "The landing settings already say that; nothing changed."
     store.set_setting(db, SETTING, raw)
     return "Landing settings changed: " + "; ".join(said) + "."
+
+
+def change_from_chat(
+    db: sqlite3.Connection,
+    store: Any,
+    asked: LandingChange,
+    message: str,
+    projects: list[dict[str, Any]],
+    tips_of: TipsOf,
+) -> str:
+    """Apply a landing change the user asked for in chat, in the reply's transaction.
+
+    Only with the user's own words, which Raticode finds in their message, and only for
+    a project open in the window. ``tips_of`` holds the branches read before the
+    transaction (``tips_read_now``). Returns what changed, or why nothing did.
+    """
+    if not decision_book.said_in(asked.said, message):
+        return "I didn't change the landing settings: I couldn't find that request in your message."
+    if asked.branch is not None:
+        # Any ten words of the message would pass said_in, so the quote must name the
+        # branch itself; and a release branch is never set from chat (D-4), only by
+        # the user's own click in Settings, the CLI or the Decisions list.
+        if not quote_names_branch(asked.said, asked.branch):
+            return (
+                "I didn't change the landing settings: the words I found in your "
+                f"message don't name {asked.branch}."
+            )
+        if asked.branch in RELEASE_BRANCHES:
+            return (
+                f"I didn't change the landing settings: {asked.branch} is a release "
+                "branch, so only Settings > Rem > Landing, `Raticode rem landing` or "
+                "the project's landing branch decision can make it a landing branch."
+            )
+    project = None
+    if asked.project:
+        key = decision_book.project_key(asked.project)
+        roots = {decision_book.project_key(p.get("root")) for p in projects}
+        if key not in roots:
+            return (
+                "I didn't change the landing settings: "
+                f"{asked.project} isn't one of the open projects."
+            )
+        project = key
+    payload: dict[str, Any] = {"project": project}
+    if "automatic" in asked.model_fields_set:
+        payload["automatic"] = asked.automatic
+    if asked.branch is not None:
+        payload["branch"] = asked.branch
+    try:
+        return change(db, store, payload, via="chat", tips_of=tips_of)
+    except (LandingRefused, decision_book.DecisionRefused) as exc:
+        return f"I didn't change the landing settings: {exc}"
 
 
 def outcome(run: dict[str, Any]) -> dict[str, Any] | None:

@@ -61,6 +61,8 @@ import {
   trimHistoryForSession,
 } from "../lib/browserUi.js";
 import { ipcErrorMessage } from "../lib/ipcError.js";
+import brandCompat from "../lib/brandCompat.js";
+import { BROWSER_ADDRESS_REFUSAL, browserAddressKind, browserSearchUrl } from "../../electron/browser-address.js";
 
 const HISTORY_SAVE_DELAY_MS = 800;
 
@@ -131,6 +133,7 @@ export default function IntegratedBrowser({
   const suggestionsId = useId();
   const [addressDraft, setAddressDraft] = useState(displayBrowserUrl(initialUrl));
   const [addressFocused, setAddressFocused] = useState(false);
+  const [addressError, setAddressError] = useState("");
   const [suggestions, setSuggestions] = useState([]);
   const [activeSuggestion, setActiveSuggestion] = useState(-1);
   const [pendingSelection, setPendingSelection] = useState(null);
@@ -638,14 +641,22 @@ export default function IntegratedBrowser({
   function go(value) {
     const id = sessionIdRef.current;
     if (!id || !state.ready || !String(value ?? "").trim()) return;
+    let address;
+    try {
+      address = browserAddress(value, searchUrl);
+    } catch (error) {
+      // An address Raticode doesn't open, such as javascript: or mailto:, stays in the
+      // field with the reason under it; the main process would refuse it too.
+      setSuggestions([]);
+      setAddressError(error.message);
+      return;
+    }
     addressRef.current?.blur();
     setSuggestions([]);
+    setAddressError("");
     setState((current) => ({ ...current, error: "", loadError: null }));
-    void bridge.navigate(id, browserAddress(value, searchUrl), { typed: true }).catch((error) => {
-      setState((current) => ({
-        ...current,
-        error: error instanceof Error ? error.message : "Could not open that address",
-      }));
+    void bridge.navigate(id, address, { typed: true }).catch((error) => {
+      setAddressError(error instanceof Error ? error.message : "Could not open that address");
     });
   }
 
@@ -673,6 +684,7 @@ export default function IntegratedBrowser({
     const inputType = event.nativeEvent?.inputType || "";
     setTyped({ text: value, deleting: inputType.startsWith("delete") });
     setAddressDraft(value);
+    setAddressError("");
   }
 
   function handleAddressKeyDown(event) {
@@ -875,6 +887,7 @@ export default function IntegratedBrowser({
           </>
         ) : null}
       </div>
+      {!fullscreen && addressError ? <p role="alert" className="shrink-0 border-b border-line bg-red-50 px-3 py-1.5 text-xs text-red-800">{addressError}</p> : null}
       {historyMenu ? (
         <HistoryMenu
           entries={historyMenu.entries}
@@ -1109,19 +1122,14 @@ function displayBrowserUrl(value) {
   return value === "about:blank" ? "" : String(value ?? "");
 }
 
+// What the address field sends for typed text, by the rules in electron/browser-address.js:
+// the search URL for text, the address as typed otherwise (the main process makes the
+// URL). Throws the refusal for an address Raticode doesn't open, without sending it.
 export function browserAddress(value, searchUrl) {
   const input = String(value ?? "").trim();
-  if (!input || browserInputLooksLikeUrl(input)) return input;
-  const template = String(searchUrl ?? "");
-  if (!template.includes("{query}")) return input;
-  return template.replace("{query}", encodeURIComponent(input));
-}
-
-function browserInputLooksLikeUrl(input) {
-  return /^(?:file\/\/|\/|\\\\)/i.test(input)
-    || /^[a-z][a-z\d+.-]*:/i.test(input)
-    || /^(?:localhost|127\.0\.0\.1|\[?::1\]?)(?::\d+)?(?:[/?#]|$)/i.test(input)
-    || /^[\w.-]+\.[a-z]{2,}(?::\d+)?(?:[/?#]|$)/i.test(input);
+  const kind = browserAddressKind(input, brandCompat.LEGACY_HOME_URLS);
+  if (kind === "refused") throw new Error(BROWSER_ADDRESS_REFUSAL);
+  return kind === "search" ? browserSearchUrl(input, searchUrl) : input;
 }
 
 export function browserSessionEventMatches(sessionId, event) {

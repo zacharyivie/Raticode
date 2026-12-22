@@ -14,6 +14,8 @@ from typing import Any
 import pytest
 import yaml
 
+from tests.helpers.node import typescript_node
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 
@@ -159,22 +161,9 @@ def test_download_check_decides_whether_to_deploy(
         assert lines == [f"deploy={deploy}"]
 
 
-def _node_with_types() -> str | None:
-    node = shutil.which("node")
-    if node is None:
-        return None
-    # Node strips TypeScript types from imported .ts files from 22.18 on.
-    module = (REPO_ROOT / "website" / "data" / "site.ts").as_uri()
-    probe = subprocess.run(
-        [node, "--input-type=module", "-e", f"await import({json.dumps(module)})"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return node if probe.returncode == 0 else None
-
-
-NODE = _node_with_types()
+_TYPESCRIPT_NODE = typescript_node(REPO_ROOT / "website" / "data" / "site.ts")
+NODE = _TYPESCRIPT_NODE.path
+needs_node = _TYPESCRIPT_NODE.needed
 
 
 def _site_location(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -192,7 +181,7 @@ def _site_location(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     )
 
 
-@pytest.mark.skipif(NODE is None, reason="needs Node 22.18 or newer, which runs TypeScript")
+@needs_node
 @pytest.mark.parametrize(
     ("env", "expected"),
     [
@@ -224,7 +213,7 @@ def test_site_location_reads_the_variables(env: dict[str, str], expected: dict[s
     assert json.loads(result.stdout) == expected
 
 
-@pytest.mark.skipif(NODE is None, reason="needs Node 22.18 or newer, which runs TypeScript")
+@needs_node
 @pytest.mark.parametrize(
     "env",
     [
@@ -265,7 +254,7 @@ def _new_address(pathname: str, base: str = "/") -> str | None:
     return value
 
 
-@pytest.mark.skipif(NODE is None, reason="needs Node 22.18 or newer, which runs TypeScript")
+@needs_node
 @pytest.mark.parametrize(
     ("address", "expected"),
     [
@@ -281,7 +270,7 @@ def test_old_raticode_addresses_move_to_the_same_page(address: str, expected: st
     assert _new_address(address) == expected
 
 
-@pytest.mark.skipif(NODE is None, reason="needs Node 22.18 or newer, which runs TypeScript")
+@needs_node
 @pytest.mark.parametrize(
     "address",
     [
@@ -299,6 +288,6 @@ def test_old_address_forwarding_never_leaves_the_site(address: str) -> None:
     assert target is None or (target.startswith("/") and not target.startswith(("//", "/\\")))
 
 
-@pytest.mark.skipif(NODE is None, reason="needs Node 22.18 or newer, which runs TypeScript")
+@needs_node
 def test_old_address_forwarding_is_off_for_another_base() -> None:
     assert _new_address("/Raticode/docs/installation", "/Raticode/") is None

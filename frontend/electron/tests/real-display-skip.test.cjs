@@ -71,3 +71,22 @@ test("gecko-rem-control ends within 30 s and prints the error when its display c
   assert.notEqual(result.status, 0, output);
   assert.match(output, /Xvfb ended \(exit 1\) before giving its display number: Fatal server error: Cannot establish any listening sockets/, output);
 });
+
+// Xvfb's crash report ends with a bare "(EE)" line, after the line that names the cause.
+test("a crashed display names the cause, not Xvfb's closing (EE)", async (t) => {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), "raticode-fake-xvfb-"));
+  t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
+  const xvfb = path.join(bin, "Xvfb");
+  fs.writeFileSync(xvfb, "#!/bin/sh\nprintf '(EE) \\nFatal server error:\\n(EE) Caught signal 11 (Segmentation fault). Server aborting\\n(EE) \\n' >&2\nkill -ABRT $$\n", { mode: 0o755 });
+  const { ready } = startXvfb(":7319", { command: xvfb });
+  await assert.rejects(ready, /Xvfb ended \(exit SIGABRT\) before opening its socket \/tmp\/\.X11-unix\/X7319: Caught signal 11 \(Segmentation fault\)\. Server aborting$/);
+});
+
+test("a test's extra arguments reach Xvfb after the defaults", async (t) => {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), "raticode-fake-xvfb-"));
+  t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
+  const xvfb = path.join(bin, "Xvfb");
+  fs.writeFileSync(xvfb, "#!/bin/sh\necho \"args: $*\" >&2\nexit 1\n", { mode: 0o755 });
+  const { ready } = startXvfb(":7319", { command: xvfb, screen: "640x480x24", args: ["-extension", "GLX"] });
+  await assert.rejects(ready, /: args: :7319 -screen 0 640x480x24 -nolisten tcp -extension GLX$/);
+});

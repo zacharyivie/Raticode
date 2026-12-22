@@ -79,7 +79,20 @@ def _usage_total(usage: dict[str, Any]) -> int:
     return int(usage.get("total_tokens") or 0)
 
 
+def task_numbers(counts: dict[str, int], since: datetime, until: datetime) -> dict[str, Any]:
+    """The numbers available even in reports saved before the rest of the statistics."""
+    tasks = {key: counts[key] for key in ("started", *TASK_OUTCOMES) if key in counts}
+    ended = sum(tasks.get(o, 0) for o in ENDED)
+    return {
+        "duration_seconds": max(0, int((until - since).total_seconds())),
+        "tasks": tasks,
+        "ended_tasks": ended,
+        "success_percent": percent(tasks.get("finished", 0), ended),
+    }
+
+
 def compute(
+    counts: dict[str, int],
     counted: list[dict[str, Any]],
     usage: dict[str, dict[str, Any]],
     since: datetime,
@@ -88,13 +101,11 @@ def compute(
 ) -> dict[str, Any]:
     """The period's statistics from the runs it counts and their usage in the period.
 
-    ``counted`` holds each run the report counts with its ``outcome`` and whether it is
-    ``new`` (started in the period), plus the run's stored fields; ``usage`` is
-    ``usage_ledger.run_usage`` for their ids between ``since`` and ``until``, and
+    ``counted`` holds each run behind ``counts`` with its ``outcome`` and stored fields.
+    ``usage`` is ``usage_ledger.run_usage`` for their ids between ``since`` and ``until``, and
     ``by_account`` ``usage_ledger.run_usage_by_account`` for the same calls: the provider
     and account each token was spent on, the chat's task updates included.
     """
-    tasks = dict.fromkeys(("started", *TASK_OUTCOMES), 0)
     tokens = {"input": 0, "output": 0, "total": 0, "calls": 0, "unknown_calls": 0}
     reported = False
     commits = landed_tasks = unrecorded = 0
@@ -102,11 +113,6 @@ def compute(
     completed: set[str] = set()
     projects: dict[str, dict[str, Any]] = {}
     for run in counted:
-        outcome = str(run.get("outcome") or "")
-        if run.get("new"):
-            tasks["started"] += 1
-        if outcome in tasks:
-            tasks[outcome] += 1
         path = str((run.get("recipe") or {}).get("project_dir") or "")
         project = projects.setdefault(
             path,
@@ -146,21 +152,17 @@ def compute(
             else:
                 commits += landed
                 project["commits"] += landed
-        if outcome == "finished":
+        if run.get("outcome") == "finished":
             completed.update(
                 str(ref["ticket_id"])
                 for ref in run.get("tickets") or []
                 if isinstance(ref, dict) and ref.get("ticket_id") and ref.get("role") == "worked"
             )
-    ended = sum(tasks[o] for o in ENDED)
     listed = sorted(
         projects.values(), key=lambda p: (-p["thread_minutes"], -p["tasks"], p["name"], p["path"])
     )[:MAX_PROJECTS]
     return {
-        "duration_seconds": max(0, int((until - since).total_seconds())),
-        "tasks": tasks,
-        "ended_tasks": ended,
-        "success_percent": percent(tasks["finished"], ended),
+        **task_numbers(counts, since, until),
         "commits_landed": commits,
         "landed_tasks": landed_tasks,
         "landed_unrecorded": unrecorded,
@@ -234,11 +236,13 @@ def _stop_rows(stop: Any, when: Any) -> list[tuple[str, str, str]]:
     return rows
 
 
-def rows(report: dict[str, Any], ended_by_text: str, when: Any = None) -> list[dict[str, Any]]:
+def rows(
+    report: dict[str, Any], ended_by_text: str, when: Any = None, *, allowance_day: str = "today"
+) -> list[dict[str, Any]]:
     """The report's label and value rows, in one fixed order.
 
-    Task counts, the success rate, commits, tokens, thread time and tickets completed always
-    show, zero or not; the rest only when they have something to count. ``when`` formats an
+    Older reports have task counts and a success rate but no figures for commits, tokens,
+    thread time or completed tickets. Leave those rows out when unknown. ``when`` formats an
     instant in a zone for the stop time. Rows in ``CARD_ONLY`` are marked ``card``. No value
     is longer than ``VALUE_MAX``, the length the phone keeps.
     """
@@ -250,30 +254,32 @@ def rows(report: dict[str, Any], ended_by_text: str, when: Any = None) -> list[d
         ("ended", "Ended", ended_by_text[:1].upper() + ended_by_text[1:]),
         ("started", "Tasks started", f"{int(tasks.get('started') or 0):,}"),
         ("finished", "Tasks completed", f"{int(tasks.get('finished') or 0):,}"),
-        ("blocked", "Tasks blocked", f"{int(tasks.get('blocked') or 0):,}"),
-        ("failed", "Tasks failed", f"{int(tasks.get('failed') or 0):,}"),
-        ("stopped", "Tasks stopped", f"{int(tasks.get('stopped') or 0):,}"),
     ]
+    # Before the split, every failed task was counted in the blocked total.
+    blocked_label = "Tasks blocked" if "failed" in tasks else "Tasks blocked or failed"
+    found.append(("blocked", blocked_label, f"{int(tasks.get('blocked') or 0):,}"))
+    if "failed" in tasks:
+        found.append(("failed", "Tasks failed", f"{int(tasks['failed']):,}"))
+    found.append(("stopped", "Tasks stopped", f"{int(tasks.get('stopped') or 0):,}"))
     if tasks.get("paused"):
         found.append(("paused", "Tasks paused", f"{int(tasks['paused']):,}"))
     found.append(("running", "Tasks still running", f"{int(tasks.get('running') or 0):,}"))
     rate = stats.get("success_percent")
     ended = int(stats.get("ended_tasks") or 0)
-    found += [
-        (
-            "success",
-            "Success rate",
-            "No task ended" if rate is None else f"{rate}% ({tasks.get('finished', 0)} of {ended})",
-        ),
-        ("commits", "Commits landed", _commits_value(stats) if stats else "0"),
-        ("tokens", "Tokens", _tokens_value(stats.get("tokens") or {})),
-    ]
+    success = (
+        "No task ended" if rate is None else f"{rate}% ({tasks.get('finished', 0)} of {ended})"
+    )
+    found.append(("success", "Success rate", success))
+    if "commits_landed" in stats:
+        found.append(("commits", "Commits landed", _commits_value(stats)))
+    if "tokens" in stats:
+        found.append(("tokens", "Tokens", _tokens_value(stats["tokens"])))
     if spent := stats.get("accounts"):
         found.append(("tokens_by_account", "Tokens by account", _accounts_value(spent)[:VALUE_MAX]))
-    found += [
-        ("thread_time", "Thread time", duration_text(60 * float(stats.get("thread_minutes") or 0))),
-        ("tickets_completed", "Tickets completed", f"{int(stats.get('tickets_completed') or 0):,}"),
-    ]
+    if "thread_minutes" in stats:
+        found.append(("thread_time", "Thread time", duration_text(60 * stats["thread_minutes"])))
+    if "tickets_completed" in stats:
+        found.append(("tickets_completed", "Tickets completed", f"{stats['tickets_completed']:,}"))
     for key, label in (
         ("tickets_moved", "Tickets moved"),
         ("tickets_created", "Tickets created"),
@@ -298,7 +304,9 @@ def rows(report: dict[str, Any], ended_by_text: str, when: Any = None) -> list[d
         )
     allowance = report.get("allowance")
     if isinstance(allowance, dict) and allowance.get("value"):
-        found.append(("allowance", "Allowance used today", str(allowance["value"])[:VALUE_MAX]))
+        found.append(
+            ("allowance", f"Allowance used {allowance_day}", str(allowance["value"])[:VALUE_MAX])
+        )
     found += _stop_rows(report.get("stop"), when)
     listed = [
         {

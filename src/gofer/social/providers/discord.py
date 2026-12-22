@@ -24,6 +24,7 @@ from gofer.social.providers.base import (
     json_body,
     multipart,
     send,
+    text_with_link,
 )
 
 LABEL = "Discord"
@@ -37,7 +38,7 @@ class DiscordAdapter(NoNativeScheduling):
 
     def validate(self, request: PublishRequest) -> list[str]:
         problems = []
-        text = _content(request)
+        text = text_with_link(request)
         if not text.strip() and not request.media:
             problems.append("Discord needs text or a file.")
         if len(text) > self.capabilities.text_limit:
@@ -68,7 +69,7 @@ class DiscordAdapter(NoNativeScheduling):
             if item in {"users", "roles", "everyone"}
         ]
         payload: dict[str, Any] = {
-            "content": _content(request),
+            "content": text_with_link(request),
             "allowed_mentions": {"parse": parse},
         }
         url = f"{webhook}?{urlencode(query)}"
@@ -123,10 +124,3 @@ class DiscordAdapter(NoNativeScheduling):
             raise classify(response, LABEL)
         data = json_body(response)
         return {"name": str(data.get("name") or "Discord webhook")}
-
-
-def _content(request: PublishRequest) -> str:
-    text = request.text
-    if request.link and request.link not in text:
-        text = f"{text}\n{request.link}" if text else request.link
-    return text

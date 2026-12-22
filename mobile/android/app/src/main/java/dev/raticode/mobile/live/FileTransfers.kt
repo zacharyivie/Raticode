@@ -6,8 +6,16 @@ import org.json.JSONObject
 import java.util.Base64
 import java.util.UUID
 
+/** Where [FileTransfers] keeps file bytes: [DeviceStore] encrypts them on the phone. Each call takes and returns its own copy. */
+interface TransferBlobs {
+    fun writeBlob(name: String, plain: ByteArray)
+    fun readBlob(name: String): ByteArray
+    /** Deletes [removed] files with their chunks, and only the chunks of [completed] ones. */
+    fun cleanupTransfers(removed: Set<String>, completed: Set<String>)
+}
+
 /** Metadata and offsets commit with the inbox cursor; chunks are encrypted before that commit. */
-class FileTransfers(private val store: DeviceStore) {
+class FileTransfers(private val store: TransferBlobs) {
     fun offer(state: JSONObject, thread: String, name: String, bytes: ByteArray, id: String = UUID.randomUUID().toString()): JSONObject {
         if (bytes.size > MAX_FILE) throw LiveStorageLimit("Files must be 10 MiB or smaller.")
         val files = state.optJSONObject("files") ?: JSONObject()

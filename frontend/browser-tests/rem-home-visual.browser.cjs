@@ -244,6 +244,18 @@ if (scene === "attachments") {
     const payload = url.endsWith("/conversation") ? { conversation: { id: "rem", turn_state: "idle" }, messages } : url.endsWith("/tasks") ? { tasks: [] } : {};
     return new Response(JSON.stringify(payload), { headers: { "Content-Type": "application/json" } });
   };
+} else if (scene === "cached" || scene === "cached-offline") {
+  // A new window opens on the chat as it was last time (Rem's copy on this computer) while
+  // the first read is still out, or with no backend to answer at all.
+  const last = remHomeScene("busy");
+  localStorage.setItem(store.REM_HOME_CACHE_KEY, JSON.stringify({ version: 1, conversation: last.conversation, messages: last.messages, earlier: 0, tasks: last.tasks, rems: last.rems }));
+  window.fetch = async (input, options = {}) => {
+    const url = String(input);
+    if (!url.includes("/api/rem/")) return nativeFetch(input, options);
+    if (scene === "cached") return new Promise(() => {});
+    return new Response(JSON.stringify({ detail: "Not Found" }), { status: 404, headers: { "Content-Type": "application/json" } });
+  };
+  store.restoreRemHomeCache();
 } else {
   // Self-work's switch for the side pane's Start/Stop button: working in the busy scenes, off
   // in the empty one, and on but waiting for quiet minutes in the waiting one. A PUT flips it,
@@ -361,7 +373,7 @@ async function main() {
       inside: r.left >= side.left && r.right <= side.right + .5, height: Math.round(r.height),
       placed: Boolean(heading.compareDocumentPosition(box) & Node.DOCUMENT_POSITION_FOLLOWING) && Boolean(box.compareDocumentPosition(scroll) & Node.DOCUMENT_POSITION_FOLLOWING) };
   })()`;
-  const scenes = (process.env.CAPTURE_SCENES || "busy,rems,running,blocked,new,menu,empty,offline,replying,history,reply,tickets,waiting,report,gallery").split(",");
+  const scenes = (process.env.CAPTURE_SCENES || "busy,archive,rems,running,blocked,new,menu,empty,offline,cached,cached-offline,replying,history,reply,tickets,waiting,report,gallery").split(",");
   // The chat header's pictures: each Rem's count, its ring's colour and whether the ring moves.
   const headerPictures = `[...document.querySelectorAll('.rem-home-header .rem-strip-item')].map(item => {
     const ring = getComputedStyle(item.querySelector('.rem-strip-picture'), '::before');
@@ -436,6 +448,30 @@ async function main() {
           await sleep(300);
           assert.deepEqual(await evaluate("window.__selfWorkSaves"), [{ enabled: false, expected_revision: 5 }]);
           assert.equal((await evaluate(selfWorkButton)).label, "Start self-work", `Stopped self-work in ${tag}`);
+        }
+        if (scene === "archive") {
+          // Done holds this week's finished task; Archived tasks only counts the older ones
+          // until it opens, then lists them newest first.
+          const headings = "[...document.querySelectorAll('.rem-side-group-heading')].map(b => b.textContent)";
+          const archivedRows = "[...document.querySelectorAll('.rem-side-group[aria-label=\"Archived tasks\"] .rem-task-open strong')].map(el => el.textContent)";
+          assert.deepEqual((await evaluate(headings)).slice(-2), ["Done1", "Archived tasks4"], `Done and Archived tasks in ${tag}`);
+          assert.deepEqual(await evaluate(archivedRows), [], "Archived tasks start closed");
+          await click("Archived tasks4", ".rem-side-group-heading");
+          await sleep(200);
+          assert.deepEqual(await evaluate(archivedRows), ["Draft the 0.4 changelog", "Speed up the CI cache", "Read up on SQLite WAL limits", "Tidy the onboarding steps"], `Archived rows in ${tag}`);
+          await evaluate("document.querySelector('.rem-side-group[aria-label=\"Archived tasks\"]').scrollIntoView({ block: 'end' })");
+          await shot(tag);
+          // Archive all empties Done at once and offers Undo beside Archived tasks.
+          await click("Archive all: 1 task in Done");
+          await sleep(200);
+          assert.deepEqual((await evaluate(headings)).slice(-1), ["Archived tasks5"], `Done emptied in ${tag}`);
+          assert.equal((await evaluate(archivedRows))[0], "Vector search for Second Brain", "The archived task leads Archived tasks");
+          assert.equal(await evaluate("Boolean(document.querySelector('.rem-side-group-action[aria-label^=\"Undo\"]'))"), true, `Undo in ${tag}`);
+          await evaluate("document.querySelector('.rem-side-group[aria-label=\"Archived tasks\"]').scrollIntoView({ block: 'end' })");
+          await shot(`${tag}-archived`);
+          await click("Undo: move 1 archived task back to Done");
+          await sleep(200);
+          assert.deepEqual((await evaluate(headings)).slice(-2), ["Done1", "Archived tasks4"], `Undo in ${tag}`);
         }
         if (scene === "rems") {
           // No rat head and no status words: every Rem's picture, each working one ringed in its own colour with its count.
@@ -628,6 +664,32 @@ async function main() {
           await shot(tag);
         }
         if (scene === "replying") { await shot(tag); }
+        if (scene === "cached") {
+          // Last time's messages show at once, marked as updating, and the box takes a message.
+          assert.equal(await evaluate("__rem.getState().status"), "loading");
+          assert.ok(await evaluate("document.querySelectorAll('.rem-stream [data-message-id]').length") > 3, "last time's messages show");
+          assert.equal(await evaluate("Boolean(document.querySelector('.rem-welcome'))"), false);
+          assert.equal(await evaluate("document.querySelector('.rem-updating')?.textContent"), "Updating…");
+          // The marker sits in the header, so it never covers a message.
+          assert.equal(await evaluate("(() => { const box = document.querySelector('.rem-updating').getBoundingClientRect(), header = document.querySelector('.rem-home-header').getBoundingClientRect(), stream = document.querySelector('.rem-stream').getBoundingClientRect(); return box.top >= header.top && box.bottom <= header.bottom && box.bottom <= stream.top && box.width > 40; })()"), true);
+          assert.equal(await evaluate("document.querySelector('.rem-composer textarea').disabled"), false);
+          await shot(tag);
+          await evaluate(`(() => { const box = document.querySelector('.rem-composer textarea'); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(box, 'Is the sync fix merged?'); box.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+          await sleep(200);
+          await click("Send");
+          // The message shows as sending and waits for the first read to answer.
+          assert.equal(await evaluate("__rem.getState().messages.at(-1).body"), "Is the sync fix merged?");
+          assert.equal(await evaluate("__rem.getState().messages.at(-1).pending"), true);
+          await shot(`${tag}-sent`);
+        }
+        if (scene === "cached-offline") {
+          await sleep(400);
+          assert.equal(await evaluate("__rem.getState().status"), "offline");
+          assert.ok(await evaluate("document.querySelectorAll('.rem-stream [data-message-id]').length") > 3, "last time's messages stay");
+          assert.equal(await evaluate("Boolean(document.querySelector('.rem-updating'))"), false);
+          assert.equal(await evaluate("document.querySelector('.rem-home-notice[data-cached]')?.textContent"), "Rem isn't connected. This is the chat as it was last time.");
+          await shot(tag);
+        }
         if (scene === "reply") {
           const inMessage = (id, code) => evaluate(`(() => { const el = document.querySelector('[data-message-id=${JSON.stringify(id)}]'); return ${code}; })()`);
           // Any message can be replied to, Rem's and your own; the message box says which.
@@ -712,6 +774,36 @@ async function main() {
           await evaluate("__rem.refreshRemHome()"); await sleep(300);
           assert.equal(await evaluate("Boolean(document.querySelector('[data-message-id=u-cancel]') || document.querySelector('[data-message-id=reply-u-cancel]'))"), false, "The edit took the cancelled message's place");
           assert.equal(await inMessage(edit.request_id, "el.textContent.includes('Summarize the frontend')"), true);
+          // With more than 5 replies, open replies show the newest 5 under "View 3 older replies".
+          await evaluate(`window.__chat.push(...["Ship it today?", "Yes, after the phone check.", "Did the phone check pass?", "It passed on both emulators."].map((body, index) =>
+            ({ id: "more-" + index, role: index % 2 ? "rem" : "user", body, refers_to: index ? "more-" + (index - 1) : "rem-thread-2", created_at: new Date().toISOString() }))); __rem.refreshRemHome()`); await sleep(400);
+          await evaluate("document.querySelector('[data-root=queued-audit] .rem-reply-toggle').click()"); await sleep(300);
+          const openReplies = "[...document.querySelectorAll('[data-root=queued-audit] .rem-replies > [data-message-id]')].map(el => el.dataset.messageId)";
+          assert.deepEqual(await evaluate(openReplies), ["rem-thread-2", "more-0", "more-1", "more-2", "more-3"]);
+          assert.equal(await evaluate("document.querySelector('[data-root=queued-audit] .rem-reply-older').textContent"), "View 3 older replies");
+          await evaluate("document.querySelector('[data-message-id=queued-audit]').scrollIntoView({ block: 'start' })"); await sleep(250);
+          await shot(`${tag}-newest-replies`);
+          await evaluate("document.querySelector('[data-root=queued-audit] .rem-reply-older').click()"); await sleep(250);
+          assert.equal((await evaluate(openReplies)).length, 8);
+          // Clicking the first message's words opens the whole conversation at its newest message,
+          // with Back at the top left, and the message box writes in it.
+          await evaluate("(() => { const text = document.querySelector('[data-message-id=queued-audit] .rem-markdown'); text.scrollIntoView({ block: 'center' }); text.click(); })()"); await sleep(600);
+          const view = await evaluate(`(() => { const v = document.querySelector('.rem-conversation-view'); if (!v) return null; const s = v.querySelector('.rem-stream'), back = v.querySelector('.rem-conversation-back').getBoundingClientRect(), box = v.getBoundingClientRect();
+            return { label: v.getAttribute('aria-label'), ids: [...s.querySelectorAll('[data-message-id]')].map(el => el.dataset.messageId).length, atEnd: s.scrollHeight - s.scrollTop - s.clientHeight <= 1,
+              backTopLeft: back.left - box.left < 24 && back.top - box.top < 24, focused: document.activeElement === v.querySelector('.rem-conversation-back') }; })()`);
+          assert.deepEqual(view, { label: "Conversation: I'll have a worker audit the CLI and fix what it finds.", ids: 9, atEnd: true, backTopLeft: true, focused: true });
+          assert.equal(await evaluate("document.querySelector('.rem-composer textarea').getAttribute('aria-label')"), "Message this conversation");
+          await shot(`${tag}-conversation`);
+          await evaluate("document.querySelector('.rem-composer textarea').focus()");
+          await win.webContents.insertText("Also check the release notes");
+          await click("Send"); await sleep(600);
+          assert.deepEqual(await evaluate("[window.__posted.at(-1).body, window.__posted.at(-1).refers_to]"), ["Also check the release notes", "queued-audit"]);
+          await evaluate("__rem.refreshRemHome()"); await sleep(400);
+          assert.equal(await evaluate("(() => { const s = document.querySelector('.rem-conversation-view .rem-stream'); return [...s.querySelectorAll('[data-message-id]')].at(-1).textContent.includes('Also check the release notes') && s.scrollHeight - s.scrollTop - s.clientHeight <= 1; })()"), true, "The new message shows at the end, in view");
+          await shot(`${tag}-conversation-sent`);
+          await click("Back to all conversations"); await sleep(300);
+          assert.equal(await evaluate("Boolean(document.querySelector('.rem-conversation-view'))"), false);
+          assert.equal(await evaluate("document.activeElement.dataset.messageId"), "queued-audit", "Back returns to the chat, on the conversation");
         }
         if (scene === "tickets") {
           const pills = "[...document.querySelectorAll('[data-message-id=answer] .ticket-pill')].map(el => [el.tagName, el.textContent, el.getAttribute('aria-label')])";
@@ -1004,6 +1096,24 @@ async function main() {
         await click("Back to all tasks");
         assert.equal(await evaluate("document.querySelectorAll('.rem-task-row').length > 0 && !document.querySelector('.rem-sheet')"), true, `${tag}: back returns to every task`);
       }
+      // Every Rem's Start/Stop self-work button in the narrow sidebar: its words, state and Rem's badge
+      // stay inside the button, each on one line. "Stop self-work" used to break word by word past the
+      // button's bottom edge beside "Waiting" and the Rem's badge.
+      win.setSize(1200, 900);
+      await win.loadURL(`${base}?scene=rems&side=${width}`); await sleep(900);
+      await evaluate(`document.documentElement.classList.toggle('dark', ${theme === "dark"})`); await sleep(200);
+      const toggles = await evaluate(`[...document.querySelectorAll('#sidebar-panel-rem .rem-self-work-toggle')].map(button => {
+        const box = button.getBoundingClientRect();
+        const parts = [...button.children].filter(part => part.getClientRects().length);
+        return { label: button.textContent, parts: parts.length,
+          spilled: parts.filter(part => { const r = part.getBoundingClientRect(); return r.top < box.top - .5 || r.bottom > box.bottom + .5 || r.left < box.left - .5 || r.right > box.right + .5; }).map(part => part.textContent),
+          wrapped: parts.filter(part => part.getClientRects().length > 1 || part.getBoundingClientRect().height > 20).map(part => part.textContent) };
+      })`);
+      assert.ok(toggles.length >= 2, `side-${theme}-${width}-rems: every Rem has its self-work button: ${JSON.stringify(toggles)}`);
+      for (const toggle of toggles) {
+        assert.deepEqual({ spilled: toggle.spilled, wrapped: toggle.wrapped }, { spilled: [], wrapped: [] }, `side-${theme}-${width}-rems: "${toggle.label}" stays inside its button, each part on one line`);
+      }
+      fs.writeFileSync(path.join(out, `side-${theme}-${width}-rems-self-work.png`), (await win.webContents.capturePage()).toPNG());
     }
   }
   // Rem in a side pane never scrolls sideways: every scene at the narrowest

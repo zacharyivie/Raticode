@@ -130,13 +130,6 @@ def python_on_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("PATH", f"{folder}{os.pathsep}{os.environ.get('PATH', '')}")
 
 
-@pytest.fixture
-def data_dir(tmp_path: Path) -> Path:
-    path = tmp_path / "data"
-    path.mkdir()
-    return path
-
-
 def _project(tmp_path: Path, workflow: str, files: dict[str, str]) -> Path:
     root = tmp_path / "project"
     for relative, text in {"workflow.rattish": workflow, **files}.items():

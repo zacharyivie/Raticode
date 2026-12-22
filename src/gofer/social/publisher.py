@@ -59,6 +59,9 @@ ACTIVE_POST_STATES = (
 # missed, held, needs_reconnect, outcome_unknown) keeps its own message.
 RETRIED_VARIANT_STATES = frozenset({"approved", "scheduled", "due"})
 POST_ERROR_PREFIX = "Raticode hit an error with this post ("
+# Called with "due" or "problem" and {"post": ID, "variant": ID}; a problem with the whole
+# post (its own error, or a platform copy it stopped deleting) names no variant.
+# gofer.social.notices turns each into a desktop notice and a phone alert.
 Notify = Callable[[str, Mapping[str, Any]], None]
 OLD_COPY_MESSAGE = (
     "Waiting for the earlier copy on {platform} to be deleted, so two copies can't go out."
@@ -267,7 +270,7 @@ class Publisher:
                 message="Raticode stopped while sending this, so it may have posted. "
                 "Check the platform, then choose It posted or Send again.",
             )
-            self.notify("problem", {"post": post_id})
+            self.notify("problem", {"post": post_id, "variant": variant_id})
             return
         if state == "held_by_platform":
             if when is not None and now >= when:
@@ -307,7 +310,7 @@ class Publisher:
             )
             final = "failed" if variant.get("attempts", 0) and state != "due" else "missed"
             self._set(post_id, variant_id, final, state=final, message=message)
-            self.notify("problem", {"post": post_id})
+            self.notify("problem", {"post": post_id, "variant": variant_id})
             return
         if variant["delivery"] == "tap_to_publish" and not tapped:
             if state != "due":
@@ -381,12 +384,14 @@ class Publisher:
             self._set(
                 post_id, variant_id, "failed", state="failed", message="The account was removed."
             )
+            self.notify("problem", {"post": post_id, "variant": variant_id})
             return
         status = AccountStore.status(account, now)
         if status == "disabled":
             self._set(
                 post_id, variant_id, "held", state="held", message=f"{account['name']} is off."
             )
+            self.notify("problem", {"post": post_id, "variant": variant_id})
             return
         if status == "needs_reconnect":
             self._set(
@@ -396,6 +401,7 @@ class Publisher:
                 state="needs_reconnect",
                 message=f"Reconnect {account['name']} to send this.",
             )
+            self.notify("problem", {"post": post_id, "variant": variant_id})
             return
         if publish_at is None:
             day = self.service.sends_since(account["id"], now - timedelta(days=1))
@@ -408,13 +414,14 @@ class Publisher:
                     state="held",
                     message=f"{account['name']} reached its daily or monthly post limit.",
                 )
-                self.notify("problem", {"post": post_id})
+                self.notify("problem", {"post": post_id, "variant": variant_id})
                 return
         try:
             secrets = self.service.accounts.read_secrets(account["id"])
             request = request_for(self.service, post, variant, account, publish_at)
         except (SocialAccountError, PublishError) as exc:
             self._set(post_id, variant_id, "failed", state="failed", message=str(exc))
+            self.notify("problem", {"post": post_id, "variant": variant_id})
             return
         trigger = "user_tap" if variant.get("publish_tap") else "schedule"
         self._in_flight.add(variant_id)
@@ -449,6 +456,7 @@ class Publisher:
                     state="outcome_unknown",
                     message="Something went wrong while sending, so it may have posted.",
                 )
+                self.notify("problem", {"post": post_id, "variant": variant_id})
                 return
             self.service.record_attempt_end(attempt, status=200, error_class=None, message="")
             held = publish_at is not None
@@ -521,7 +529,7 @@ class Publisher:
             self._set(post_id, variant_id, "failed", state="failed", message=error.message)
         else:
             self._set(post_id, variant_id, "failed", state="failed", message=error.message)
-        self.notify("problem", {"post": post_id})
+        self.notify("problem", {"post": post_id, "variant": variant_id})
 
     def _cancel_held(self, post: Mapping[str, Any], now: datetime) -> None:
         """Delete copies a platform holds for an edited or cancelled post.

@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from gofer.devices.desktop_control import DesktopControl
+from gofer.ui import rem_home_tasks as task_commands
 from gofer.ui.rem_home import RemHome, Superseded
 from gofer.ui.rem_home_store import progress_step
 from tests.unit.test_rem_home import home as home
@@ -153,14 +154,14 @@ def test_an_edit_waiting_to_start_never_overrides_a_stop(home: RemHome, tmp_path
     home._update(run["id"], state="executing", pending_recipe=dict(task))
     home.store.mutate_run(run["id"], {"request_id": "stop"}, "cancel")
 
-    home._requeue_edited(run["id"])
+    task_commands.requeue_edited(home, run["id"])
 
     with home.store.read() as db:
         assert home.store.get(db, "runs", run["id"])["state"] == "cancelling"
     # Without the stop, the edit is queued to run.
     other = home.create_task({"request_id": "other", **recipe(tmp_path, title="Other")})["task"]
     home._update(other["active_run"]["id"], state="executing", pending_recipe=dict(other))
-    home._requeue_edited(other["active_run"]["id"])
+    task_commands.requeue_edited(home, other["active_run"]["id"])
     with home.store.read() as db:
         assert home.store.get(db, "runs", other["active_run"]["id"])["state"] == "queued"
 

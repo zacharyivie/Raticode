@@ -28,8 +28,8 @@ Your provider's version, account and policies decide which models you get. A too
 
 1. Open **Settings > Providers**. Each app Raticode found has a row with its status, such as **Ready** or **Needs sign-in**.
 2. Turn on your provider's **Enabled** switch. Choose **Sign in** on its row if it needs sign-in.
-3. Open the provider's details with the arrow next to its name and check the executable path. If the desktop app's PATH differs from your terminal's, select the binary yourself with **Choose executable...**. An app Raticode didn't find is under **Not installed** at the end of the list.
-4. Refresh discovery after you install or sign in.
+3. Open the provider's details with the arrow next to its name and check the executable path. If the desktop app's PATH differs from your terminal's, select the binary yourself with **Choose executable...**. An app Raticode didn't find is under **Not installed** at the end of the list. *(new in Raticode 0.8.0)* Its row names the command Raticode looks for on PATH, such as `claude`, and its **Setup guide** link opens the app's page from the table above. When Raticode finds no coding app at all, Settings says so and opens **Not installed**.
+4. Refresh discovery with **Refresh providers** after you install or sign in.
 5. Optionally pick a default model and effort in the details, from the list the provider returns.
 
 ::: warning Keep the provider's own config folder
@@ -88,6 +88,18 @@ Raticode provider profile check ollama
 - **On another computer**, Raticode still asks for a key and shows a warning: prompts, any file text in them and the model's replies travel over the network. In Settings the key goes into the system keychain as a [workflow secret](./workflows/inputs.md#secrets); on the command line, save it with `Raticode rattish secrets set NAME` and pass `--api-key-secret NAME`, or name an environment variable with `--api-key-env`. Use HTTPS or a network you trust.
 - Raticode's network rules normally block local and private addresses. A local model server profile lets Raticode reach the one host it names, and nothing else.
 
+**Removing a server** *(new in Raticode 0.8.0)*. **Remove** on a server asks first. The question names the profile and its address and says that agent nodes with that `profile:` stop passing their pre-run check until you add the server again. For a server with a saved key, it adds that the key stays in **Settings > Secrets**. **Keep as is** changes nothing.
+
+**Using a saved key** *(new in Raticode 0.8.0)*. Settings generates a secret name from the profile name. For example, `gpu-box` uses `GPU_BOX_API_KEY`. Removing the profile leaves the key saved. The key also stays saved if Raticode saves it and then rejects the server address.
+
+When you add the server again or correct its address, choose **Use saved key** to keep the existing value. To change it, choose **Replace saved key** and enter the new key. Then choose **Add server**. Replacing the key affects every workflow and server that uses that secret.
+
+When you choose a key in Settings, Raticode reads it only from the system keychain before saving the profile and each time it checks the server. If the keychain is locked, unlock it and try again. Passing the same secret name to `Raticode provider profile edit` or changing another setting such as the timeout keeps this restriction.
+
+Choosing a **different secret name** on the command line restores normal lookup for the new name. For example, after `Raticode provider profile edit gpu-box --api-key-secret ALT_NAME`, Raticode looks for `ALT_NAME` in the keychain, then the secrets folder, then the environment. Even if the keychain is locked, Raticode can send the server a key from the folder or the environment.
+
+If the key is in the keychain but missing from the [saved names list](./workflows/inputs.md#save-a-secret), Raticode leaves it unchanged. Restore `workflow-secrets.json` from a backup in the Raticode data folder and reopen Settings to use the saved key. To save a separate key, choose a profile name that generates a different secret name.
+
 In a workflow, an [agent node](./nodes/agent.md) uses the `openai-api` provider, the profile, and a model ID exactly as the server lists it:
 
 ```rattish
@@ -105,7 +117,7 @@ Node summarize:
   prompt: Summarize in one sentence why local models keep data on this computer.
 ```
 
-Always set `model`. Without it the node uses the `openai-api` default, `gpt-5-mini`, which a local server doesn't have.
+Always set `model`. Without it the node uses the `openai-api` default, `gpt-6.1-terra`, which a local server doesn't have.
 
 What to expect:
 

@@ -13,7 +13,8 @@ import org.json.JSONObject
  */
 data class RemNotice(val id: String, val kind: String, val body: String, val createdAt: String, val title: String, val needsUser: Boolean, val reason: String = "",
                      val workflowId: String = "", val runId: String = "", val workflowName: String = "", val moreFromRun: Int = 0,
-                     val decisionId: String = "", val question: String = "", val projectName: String = "", val recommended: String = "")
+                     val decisionId: String = "", val question: String = "", val projectName: String = "", val recommended: String = "",
+                     val source: String = "")
 
 /**
  * The desktop's `rem.notices` answer. [cursor] is the last message position it read; [more] means read again at once.
@@ -77,7 +78,8 @@ object RemNoticeText {
                 if (workflow) it.optString("workflow_name").take(160) else "",
                 if (workflow) it.optInt("more_from_run").coerceIn(0, COUNT_MAX) else 0,
                 decisionId, if (asks) decision!!.optString("question").take(500) else "",
-                if (asks) it.optString("project_name").take(160) else "", if (asks) decision!!.optString("recommended").take(300) else "")
+                if (asks) it.optString("project_name").take(160) else "", if (asks) decision!!.optString("recommended").take(300) else "",
+                if (workflow) it.optString("source").take(40) else "")
         }
         // An opaque position can't be shortened, so one that is too long counts as none.
         val mark = (json.opt("mark") as? String)?.takeIf { it.length <= MARK_MAX }.orEmpty()

@@ -203,7 +203,7 @@ def _index() -> dict[tuple[str, str], ModelPrice]:
 
 def model_key(model: str) -> str:
     """A model name as the table spells it: lower case, without [1m], dates or effort."""
-    name = model.strip().lower()
+    name = model.strip().lower().removesuffix("@fast").removesuffix("@ultrafast")
     while True:
         trimmed = _SUFFIX.sub("", name)
         if trimmed == name:

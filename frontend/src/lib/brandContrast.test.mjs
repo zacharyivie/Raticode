@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import * as espree from "espree";
+import { contrastRatio } from "./colorContrast.js";
 
 // The brand color has two jobs. As text (text-brand, links, tabs) it sits on the dark
 // surfaces, so in the dark theme it is a lighter indigo. As a fill under white text it
@@ -79,19 +80,6 @@ function themeVariables(css, selector) {
   return vars;
 }
 
-function luminance(rgb) {
-  const [r, g, b] = rgb.map(channel => {
-    const c = channel / 255;
-    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-  });
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-}
-
-function contrast(a, b) {
-  const [light, dark] = [luminance(a), luminance(b)].sort((x, y) => y - x);
-  return (light + 0.05) / (dark + 0.05);
-}
-
 const WHITE = [255, 255, 255];
 
 test("the finder catches white text on a brand fill with other classes between", () => {
@@ -120,12 +108,12 @@ for (const [theme, selector] of [["dark", ".dark"], ["light", ":root"]]) {
       assert.ok(vars[name], `${selector} sets --${name}`);
     }
     for (const background of ["color-surface", "color-raised"]) {
-      const ratio = contrast(vars["color-brand"], vars[background]);
+      const ratio = contrastRatio(vars["color-brand"], vars[background]);
       assert.ok(ratio >= AA_TEXT, `${theme} --color-brand on --${background} is ${ratio.toFixed(2)}:1`);
     }
-    const onBrand = contrast(vars["color-on-brand"], vars["color-brand-solid"]);
+    const onBrand = contrastRatio(vars["color-on-brand"], vars["color-brand-solid"]);
     assert.ok(onBrand >= AA_TEXT, `${theme} on-brand on --color-brand-solid is ${onBrand.toFixed(2)}:1`);
-    const white = contrast(WHITE, vars["color-brand-solid"]);
+    const white = contrastRatio(WHITE, vars["color-brand-solid"]);
     assert.ok(white >= AA_TEXT, `${theme} white on --color-brand-solid is ${white.toFixed(2)}:1`);
   });
 }

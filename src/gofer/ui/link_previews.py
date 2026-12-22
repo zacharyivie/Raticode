@@ -1,29 +1,25 @@
 """Previews for web pages Rem found: title, summary and a small thumbnail.
 
 The backend fetches pages so the renderer never loads arbitrary sites. Each
-request pins one validated public address, so a page can't redirect the fetch
-to this computer or the local network. No cookies are sent.
+request goes through ``public_fetch``, which pins one validated public address,
+so a page can't redirect the fetch to this computer or the local network. No
+cookies are sent.
 """
 
 from __future__ import annotations
 
 import base64
-import http.client
-import ipaddress
 import json
 import re
 import socket
-import ssl
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Iterable
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import parse_qs, quote, urljoin, urlparse
 
-from gofer.core.network_policy import allowlist_match, is_global_address
-from gofer.utils.http_read import read_before, response_before
+from gofer.core import public_fetch
 from gofer.utils.images import sniff_image_type
 
 PAGE_LIMIT = 512 * 1024
@@ -31,6 +27,8 @@ IMAGE_LIMIT = 400 * 1024
 TIMEOUT_SECONDS = 6
 # A slow site can't hold a preview open longer than this, redirects included.
 FETCH_DEADLINE_SECONDS = 20
+MAX_REDIRECTS = 4
+STANDARD_PORTS = (80, 443)
 CACHE_SECONDS = 6 * 60 * 60
 CACHE_SIZE = 300
 IMAGE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp", "image/avif"}
@@ -68,78 +66,27 @@ class PrivateAddressError(PreviewError):
         self.address = address
 
 
-def public_address(
-    host: str, port: int, resolver: Resolver, *, allowlist: Iterable[str] = ()
-) -> str:
-    """One address to connect to, after checking every address the host resolves to.
-
-    Every address must be public unless ``allowlist`` (network-allowlist entries: host
-    names, ``*.domain`` patterns, addresses or networks) admits the host or that address.
-    """
-    try:
-        records = resolver(host, port, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise PreviewError("The site could not be found") from exc
-    addresses = [str(record[4][0]) for record in records if record[4]]
-    if not addresses:
-        raise PreviewError("The site could not be found")
-    entries = tuple(allowlist)
-    for address in addresses:
-        if is_global_address(ipaddress.ip_address(address)):
-            continue
-        if entries and allowlist_match(host, address, entries) is not None:
-            continue
-        raise PrivateAddressError(address)
-    return addresses[0]
+# What a preview says for each way the shared fetch can fail. A timeout, a refused
+# connection or a failed certificate check is a site that didn't answer.
+_FETCH_MESSAGES = {
+    public_fetch.BAD_URL: "Previews need a public http or https link",
+    public_fetch.NOT_FOUND: "The site could not be found",
+    public_fetch.TOO_MANY_REDIRECTS: "Too many redirects",
+    public_fetch.NO_LOCATION: "The site redirected without a destination",
+}
 
 
 def fetch(
-    url: str,
-    accept: str,
-    limit: int,
-    *,
-    resolver: Resolver = socket.getaddrinfo,
-    redirects: int = 0,
-    deadline: float | None = None,
+    url: str, accept: str, limit: int, *, resolver: Resolver = socket.getaddrinfo
 ) -> tuple[str, str, bytes, bool]:
     """GET a public URL. Returns final URL, MIME type, body and whether it was cut short.
 
     The whole fetch, redirects included, ends after FETCH_DEADLINE_SECONDS: every
     connect and socket read, status line and headers too, waits only for the time left.
     """
-    if redirects > 4:
-        raise PreviewError("Too many redirects")
-    if deadline is None:
-        deadline = time.monotonic() + FETCH_DEADLINE_SECONDS
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise PreviewError("The site did not answer") from TimeoutError(
-            "The site took too long to answer"
-        )
-    parsed = urlparse(url)
-    if (
-        parsed.scheme not in {"https", "http"}
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-    ):
-        raise PreviewError("Previews need a public http or https link")
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    if port not in {80, 443}:
-        raise PreviewError("Previews only use standard web ports")
-    address = public_address(parsed.hostname, port, resolver)
-    connection = http.client.HTTPConnection(parsed.hostname, port=port, timeout=TIMEOUT_SECONDS)
-    connection.response_class = response_before(deadline, TIMEOUT_SECONDS)
     try:
-        # A refused connection or a failed certificate check is a site that didn't answer.
-        sock = socket.create_connection((address, port), timeout=min(TIMEOUT_SECONDS, remaining))
-        if parsed.scheme == "https":
-            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=parsed.hostname)
-        connection.sock = sock
-        path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-        connection.request(
-            "GET",
-            path,
+        page = public_fetch.fetch(
+            url,
             headers={
                 # Many sites only serve Open Graph tags to link-preview crawlers.
                 "User-Agent": "Mozilla/5.0 (compatible; RaticodeLinkPreview/1.0)",
@@ -147,29 +94,24 @@ def fetch(
                 "Accept-Encoding": "identity",
                 "Accept-Language": "en;q=0.9, *;q=0.5",
             },
+            limit=limit,
+            deadline_seconds=FETCH_DEADLINE_SECONDS,
+            idle_seconds=TIMEOUT_SECONDS,
+            max_redirects=MAX_REDIRECTS,
+            resolver=resolver,
+            ports=STANDARD_PORTS,
+            statuses=(200,),
         )
-        response = connection.getresponse()
-        if response.status in {301, 302, 303, 307, 308}:
-            location = response.getheader("Location") or ""
-            if not location:
-                raise PreviewError("The site redirected without a destination")
-            return fetch(
-                urljoin(url, location),
-                accept,
-                limit,
-                resolver=resolver,
-                redirects=redirects + 1,
-                deadline=deadline,
-            )
-        if response.status != 200:
-            raise PreviewError(f"The site returned HTTP {response.status}")
-        content_type = response.getheader("Content-Type", "")
-        body = read_before(response, limit + 1, deadline, sock)
-        return url, content_type.split(";")[0].strip().lower(), body[:limit], len(body) > limit
-    except (OSError, http.client.HTTPException) as exc:
-        raise PreviewError("The site did not answer") from exc
-    finally:
-        connection.close()
+    except public_fetch.PublicFetchError as exc:
+        if exc.code == public_fetch.PRIVATE_ADDRESS:
+            raise PrivateAddressError(exc.address) from None
+        if exc.code == public_fetch.BAD_URL and exc.reason == "port":
+            raise PreviewError("Previews only use standard web ports") from None
+        if exc.code == public_fetch.HTTP_STATUS:
+            raise PreviewError(f"The site returned HTTP {exc.status}") from None
+        message = _FETCH_MESSAGES.get(exc.code, "The site did not answer")
+        raise PreviewError(message) from exc.__cause__
+    return page.url, page.mime, page.body, page.truncated
 
 
 class _MetaParser(HTMLParser):
@@ -225,15 +167,6 @@ def page_metadata(html: str, base_url: str) -> dict[str, str]:
 def _clean(value: str, limit: int) -> str:
     text = re.sub(r"\s+", " ", value).strip()
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
-
-
-def _decode(body: bytes) -> str:
-    charset = re.search(rb"<meta[^>]+charset=[\"']?([\w-]+)", body[:4096], re.IGNORECASE)
-    encoding = charset.group(1).decode("ascii", "ignore") if charset else "utf-8"
-    try:
-        return body.decode(encoding, errors="replace")
-    except LookupError:
-        return body.decode("utf-8", errors="replace")
 
 
 def thumbnail(url: str, *, resolver: Resolver = socket.getaddrinfo) -> str:
@@ -292,7 +225,7 @@ def build_preview(url: str, *, resolver: Resolver = socket.getaddrinfo) -> dict[
         }
     if mime not in {"text/html", "application/xhtml+xml"}:
         raise PreviewError("Only web pages have previews")
-    meta = page_metadata(_decode(body), final)
+    meta = page_metadata(public_fetch.decode_text(body), final)
     return {
         "url": final,
         "kind": "video" if meta["type"].startswith("video") else "page",

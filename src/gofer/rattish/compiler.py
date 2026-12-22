@@ -7,7 +7,7 @@ import json
 import math
 import re
 import urllib.parse
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from dataclasses import replace as dataclass_replace
@@ -28,14 +28,16 @@ from gofer.rattish.diagnostics import (
     RattishCompileError,
     RattishDiagnostic,
     RelatedDiagnostic,
-    SourcePosition,
     SourceSpan,
     did_you_mean,
     replacement_details,
 )
 from gofer.rattish.ir_validation import (
+    OPPOSITE_OUTCOME,
+    ROUTE_STATUS_WORDS,
     InvalidRattishIrError,
     ValidatedRattishIR,
+    status_comparison_holds,
     validate_ir_invariants,
 )
 from gofer.rattish.lexer import StrictJsonError, strict_json_loads
@@ -118,6 +120,18 @@ _CASE_SENSITIVE_MAP_FIELDS: dict[str, dict[str, _CaseSensitiveMapField]] = {
         )
     },
 }
+
+
+def _has_placeholder(value: Any) -> bool:
+    """Whether text holds a {{name}} placeholder, which a run fills, often from a secret.
+
+    Such text isn't a credential written in the source.
+    """
+    return isinstance(value, str) and "{{" in value and "}}" in value
+
+
+# The request fields an http-request secret-fields entry may name.
+_SECRET_FIELD_ENTRY = re.compile(r"url|json|body|(?:headers|params)\..+", re.DOTALL)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1732,7 +1746,7 @@ class RattishCompiler:
                         phase="semantic",
                         message=f"Jev node {node_id!r} has no criteria for yes and no.",
                         file=context.entrypoint,
-                        span=self._span(declaration["name"]["span"]),
+                        span=SourceSpan.from_json(declaration["name"]["span"]),
                         details={"node": node_id},
                         suggestions=(
                             "Add criteria with yes and no. Jev answers more reliably when "
@@ -1962,7 +1976,7 @@ class RattishCompiler:
                             "its iterations queue behind each other."
                         ),
                         file=context.entrypoint,
-                        span=self._span(drafts[node_id].declaration["name"]["span"]),
+                        span=SourceSpan.from_json(drafts[node_id].declaration["name"]["span"]),
                         details={
                             "loop": loop_id,
                             "node": node_id,
@@ -2013,7 +2027,7 @@ class RattishCompiler:
                         f"starts, not only after {', '.join(repr(item) for item in upstream)}."
                     ),
                     file=context.entrypoint,
-                    span=self._span(draft.declaration["name"]["span"]),
+                    span=SourceSpan.from_json(draft.declaration["name"]["span"]),
                     details={"node": node_id, "route_sources": upstream},
                     suggestions=(
                         f"Add needs: {upstream[0]} to run it only after that node, or "
@@ -2225,7 +2239,7 @@ class RattishCompiler:
             route_modes.setdefault(target, set()).add(route["mode"])
             if (
                 route["mode"] == "when"
-                and self._predicate_can_match_failure(route["predicate"])
+                and self._predicate_can_match_failure(route["predicate"], draft.node_id)
                 and not allow_fail
             ):
                 diagnostics.append(
@@ -2464,6 +2478,8 @@ class RattishCompiler:
             self._lower_route(route, draft, drafts, context, diagnostics)
             for route in draft.routes_ast
         ]
+        if draft.contract.node_type == "approval-gate":
+            self._approval_route_warnings(draft, routes, context, diagnostics)
         routes.sort(
             key=lambda item: (
                 item["target"],
@@ -2706,7 +2722,7 @@ class RattishCompiler:
                             "Part of it is not a valid selector."
                         ),
                         file=context.entrypoint,
-                        span=self._span(source_ast["span"]),
+                        span=SourceSpan.from_json(source_ast["span"]),
                         details={"node": consumer.node_id, "binding": name},
                         suggestions=(
                             'Use bracket notation such as node.step.output["field"] for '
@@ -2845,16 +2861,7 @@ class RattishCompiler:
             channel = selectors[1]["canonical"]
             producer = drafts.get(symbol)
             if producer is not None and channel == "output":
-                schema = producer.output_schema
-                for selector in selectors[2:]:
-                    if selector["kind"] == "member":
-                        value = selector["source"]
-                        path.append({"kind": "member", "value": value, "case_sensitive": True})
-                        schema = self._member_schema(schema, value)
-                    else:
-                        value = selector["value"]
-                        path.append({"kind": "index", "value": value})
-                        schema = self._item_schema(schema)
+                schema, path = self._walk_selectors(producer.output_schema, selectors[2:])
                 self._lowercase_http_header_name(producer, path)
                 optional = symbol not in consumer.guaranteed_sources or self._draft_allow_fail(
                     producer
@@ -2863,42 +2870,17 @@ class RattishCompiler:
                 schema = {"$schema": JSON_SCHEMA_ID, "enum": ["success", "failure", "cancelled"]}
                 optional = symbol not in consumer.guaranteed_sources
             elif channel == "error":
-                schema = {
-                    "$schema": JSON_SCHEMA_ID,
-                    "type": "object",
-                    "properties": {
-                        "kind": {"type": "string"},
-                        "code": {"type": "string"},
-                        "message": {"type": "string"},
-                        "details": {},
-                    },
-                    "required": ["kind", "code", "message"],
-                    "additionalProperties": False,
-                }
                 # Members such as node.x.error.kind follow the error schema like output paths.
-                for selector in selectors[2:]:
-                    if selector["kind"] == "member":
-                        value = selector["source"]
-                        path.append({"kind": "member", "value": value, "case_sensitive": True})
-                        schema = self._member_schema(schema, value)
-                    else:
-                        path.append({"kind": "index", "value": selector["value"]})
-                        schema = self._item_schema(schema)
+                schema, path = self._walk_selectors(self._error_schema(), selectors[2:])
                 # Completion does not guarantee an error document. A successful producer
                 # has no error channel, even when its activation is guaranteed.
                 optional = True
         elif root == "input" and selectors:
             first = selectors[0]
             symbol = first.get("canonical") or first.get("source")
-            schema = consumer.workflow_inputs.get(symbol, {"$schema": JSON_SCHEMA_ID})
-            for selector in selectors[1:]:
-                if selector["kind"] == "member":
-                    value = selector["source"]
-                    path.append({"kind": "member", "value": value, "case_sensitive": True})
-                    schema = self._member_schema(schema, value)
-                else:
-                    path.append({"kind": "index", "value": selector["value"]})
-                    schema = self._item_schema(schema)
+            schema, path = self._walk_selectors(
+                consumer.workflow_inputs.get(symbol, {"$schema": JSON_SCHEMA_ID}), selectors[1:]
+            )
         elif root == "trigger" and selectors:
             first = selectors[0]
             symbol = first.get("canonical") or first.get("source")
@@ -2908,14 +2890,7 @@ class RattishCompiler:
                     "type": "array",
                     "items": {"type": "object"},
                 }
-            for selector in selectors[1:]:
-                if selector["kind"] == "member":
-                    value = selector["source"]
-                    path.append({"kind": "member", "value": value, "case_sensitive": True})
-                    schema = self._member_schema(schema, value)
-                else:
-                    path.append({"kind": "index", "value": selector["value"]})
-                    schema = self._item_schema(schema)
+            schema, path = self._walk_selectors(schema, selectors[1:])
         elif root == "secret" and selectors:
             symbol = selectors[0]["source"]
             schema = {"$schema": JSON_SCHEMA_ID, "type": "string"}
@@ -3254,6 +3229,86 @@ class RattishCompiler:
                 )
             )
 
+    @classmethod
+    def _predicate_reads_output_of(cls, predicate: Mapping[str, Any], node_id: str) -> bool:
+        """Whether a lowered predicate reads anything from node.<node_id>.output."""
+        kind = predicate.get("kind")
+        if kind == "logical":
+            return cls._predicate_reads_output_of(
+                predicate["left"], node_id
+            ) or cls._predicate_reads_output_of(predicate["right"], node_id)
+        if kind == "not":
+            return cls._predicate_reads_output_of(predicate["operand"], node_id)
+        if kind == "comparison":
+            references = [
+                operand["reference"]
+                for operand in (predicate["left"], predicate["right"])
+                if operand.get("kind") == "reference"
+            ]
+        elif "reference" in predicate:
+            references = [predicate["reference"]]
+        else:
+            return False
+        return any(
+            reference.get("root") == "node"
+            and reference.get("symbol") == node_id
+            and reference.get("channel") == "output"
+            for reference in references
+        )
+
+    def _approval_route_warnings(
+        self,
+        draft: _NodeDraft,
+        routes: Sequence[Mapping[str, Any]],
+        context: CompileContext,
+        diagnostics: list[RattishDiagnostic],
+    ) -> None:
+        """Warn about routes from an approval gate that also run after a rejection.
+
+        A rejection or timeout is a successful gate run, so a route without a condition, or one
+        whose condition never reads the gate's own output, goes ahead whatever the answer was.
+        An otherwise after a route that reads the answer is the rejection branch, and a
+        `when failed` route can't run on an answer at all.
+        """
+        gate = draft.node_id
+        reads_answer = [
+            route["mode"] == "conditional"
+            and self._predicate_reads_output_of(route["predicate"], gate)
+            for route in routes
+        ]
+        for route_ast, route, guarded in zip(draft.routes_ast, routes, reads_answer, strict=True):
+            mode = route["mode"]
+            if guarded or (mode == "otherwise" and any(reads_answer)):
+                continue
+            if mode == "conditional" and route["predicate"] == {
+                "kind": "status",
+                "value": "failed",
+            }:
+                continue
+            target = route["target"]
+            if mode == "unconditional":
+                why = "has no condition"
+            elif mode == "otherwise":
+                why = "is an otherwise with no route before it that checks the answer"
+            else:
+                why = f"has a condition that doesn't read node.{gate}.output"
+            diagnostics.append(
+                self._diagnostic(
+                    "RATTISH_APPROVAL_ROUTE_IGNORES_ANSWER",
+                    "semantic",
+                    f"Route from approval gate {gate!r} to {target!r} {why}, so it also runs "
+                    "after a rejection or timeout.",
+                    route_ast["span"],
+                    context,
+                    details={"node": gate, "target": target},
+                    severity="warning",
+                    suggestions=(
+                        f"Write '{target} when node.{gate}.output.approved' to run it only "
+                        "after an approval.",
+                    ),
+                )
+            )
+
     def _lower_route(
         self,
         route: Mapping[str, Any],
@@ -3479,6 +3534,23 @@ class RattishCompiler:
             name["kind"] == "member" and isinstance(name["value"], str)
         ):
             name["value"] = name["value"].lower()
+
+    @classmethod
+    def _walk_selectors(
+        cls, schema: Mapping[str, Any], selectors: Sequence[Mapping[str, Any]]
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Follow member and index selectors through a schema, returning the
+        reached schema and the lowered path."""
+        path: list[dict[str, Any]] = []
+        for selector in selectors:
+            if selector["kind"] == "member":
+                value = selector["source"]
+                path.append({"kind": "member", "value": value, "case_sensitive": True})
+                schema = cls._member_schema(schema, value)
+            else:
+                path.append({"kind": "index", "value": selector["value"]})
+                schema = cls._item_schema(schema)
+        return cast(dict[str, Any], schema), path
 
     @staticmethod
     def _member_schema(schema: Mapping[str, Any], member: str) -> dict[str, Any]:
@@ -3876,7 +3948,7 @@ class RattishCompiler:
                             f"{rule.reader} matches names exactly."
                         ),
                         file=context.entrypoint,
-                        span=self._span(key["span"]),
+                        span=SourceSpan.from_json(key["span"]),
                         details={
                             "node": node_id,
                             "field": field_name,
@@ -3933,11 +4005,11 @@ class RattishCompiler:
                             "value would be kept."
                         ),
                         file=context.entrypoint,
-                        span=self._span(key["span"]),
+                        span=SourceSpan.from_json(key["span"]),
                         related=(
                             RelatedDiagnostic(
                                 file=context.entrypoint,
-                                span=self._span(first["span"]),
+                                span=SourceSpan.from_json(first["span"]),
                                 message=f"First entry for {name!r}.",
                             ),
                         ),
@@ -4004,7 +4076,7 @@ class RattishCompiler:
                     phase="semantic",
                     message=f"Fields {present[0]!r} and {present[1]!r} are mutually exclusive.",
                     file=context.entrypoint,
-                    span=self._span(second["name"]["span"]),
+                    span=SourceSpan.from_json(second["name"]["span"]),
                     details={"node": node_id, "fields": present[:2]},
                 )
             )
@@ -4017,6 +4089,10 @@ class RattishCompiler:
             }
             self._plaintext_secret_warnings(
                 declaration, node_id, secret_fields, context, diagnostics
+            )
+        if contract.document["node_type"] == "http-request" and "secret_fields" in declared_fields:
+            self._unknown_secret_field_errors(
+                declared_fields["secret_fields"]["value"], node_id, context, diagnostics
             )
         for field_name, rule in _CASE_SENSITIVE_MAP_FIELDS.get(
             contract.document["node_type"], {}
@@ -4053,7 +4129,7 @@ class RattishCompiler:
                         "any host."
                     ),
                     file=context.entrypoint,
-                    span=self._span(declared_fields["sandbox"]["name"]["span"]),
+                    span=SourceSpan.from_json(declared_fields["sandbox"]["name"]["span"]),
                     details={"node": node_id, "field": "sandbox"},
                     suggestions=(
                         "Remove sandbox: off and list the hosts the step needs in network, "
@@ -4073,12 +4149,56 @@ class RattishCompiler:
                     phase="semantic",
                     message=f"Agent {node_id!r} has no inline prompt or prompt path.",
                     file=context.entrypoint,
-                    span=self._span(declaration["name"]["span"]),
+                    span=SourceSpan.from_json(declaration["name"]["span"]),
                     details={"node": node_id},
                     suggestions=(
                         "Add prompt or prompt-path if the Agent does not receive its task "
                         "another way.",
                     ),
+                )
+            )
+
+    def _unknown_secret_field_errors(
+        self,
+        value: Mapping[str, Any],
+        node_id: str,
+        context: CompileContext,
+        diagnostics: list[RattishDiagnostic],
+    ) -> None:
+        """Refuse an http-request secret-fields entry that names no request field.
+
+        The runtime redacts only headers.NAME, params.NAME, url, json and body, so any
+        other entry would look like protection while redacting nothing.
+        """
+        if value.get("kind") == "list":
+            items = [
+                (item.get("value"), item["span"])
+                for item in value.get("items") or []
+                if item.get("kind") == "string"
+            ]
+        elif value.get("kind") == "json" and isinstance(value.get("value"), list):
+            items = [(item, value["span"]) for item in value["value"]]
+        else:
+            return
+        for entry, span in items:
+            if not isinstance(entry, str) or _SECRET_FIELD_ENTRY.fullmatch(entry):
+                continue
+            suggestion = "Name a request field: headers.NAME, params.NAME, url, json or body."
+            if entry and "." not in entry:
+                suggestion = f"Write headers.{entry} or params.{entry}. " + suggestion
+            diagnostics.append(
+                RattishDiagnostic(
+                    code="RATTISH_INVALID_FIELD_VALUE",
+                    severity="error",
+                    phase="semantic",
+                    message=(
+                        f"secret-fields entry {entry!r} of node {node_id!r} names no "
+                        "request field, so nothing would be redacted."
+                    ),
+                    file=context.entrypoint,
+                    span=SourceSpan.from_json(span),
+                    details={"node": node_id, "field": "secret-fields", "entry": entry},
+                    suggestions=(suggestion,),
                 )
             )
 
@@ -4110,7 +4230,7 @@ class RattishCompiler:
                                 f"Environment entry {key!r} looks like a plaintext credential."
                             ),
                             file=context.entrypoint,
-                            span=self._span(entry["value"]["span"]),
+                            span=SourceSpan.from_json(entry["value"]["span"]),
                             details={"field": f"env.{key}"},
                             suggestions=(
                                 "Use a secret reference when the runtime should supply this value.",
@@ -4129,8 +4249,8 @@ class RattishCompiler:
                     query = ""
                 sensitive_paths.extend(
                     f"url.{key}"
-                    for key, _ in urllib.parse.parse_qsl(query, keep_blank_values=True)
-                    if _SENSITIVE_NAME.search(key)
+                    for key, item in urllib.parse.parse_qsl(query, keep_blank_values=True)
+                    if _SENSITIVE_NAME.search(key) and not _has_placeholder(item)
                 )
             for path in sorted(set(sensitive_paths)):
                 diagnostics.append(
@@ -4140,7 +4260,7 @@ class RattishCompiler:
                         phase="semantic",
                         message=f"Field {path!r} looks like a plaintext credential.",
                         file=context.entrypoint,
-                        span=self._span(field["value"]["span"]),
+                        span=SourceSpan.from_json(field["value"]["span"]),
                         details={"node": node_id, "field": path},
                         suggestions=(
                             "Use a secret reference when the runtime should supply this value.",
@@ -4150,10 +4270,14 @@ class RattishCompiler:
 
     @classmethod
     def _sensitive_value_paths(cls, value: Any, path: str) -> list[str]:
+        if _has_placeholder(value):
+            return []
         if isinstance(value, Mapping):
             paths: list[str] = []
             for key, item in value.items():
                 child = f"{path}.{key}"
+                if _has_placeholder(item):
+                    continue
                 if _SENSITIVE_NAME.search(str(key)):
                     paths.append(child)
                 else:
@@ -4439,34 +4563,63 @@ class RattishCompiler:
         return value
 
     @staticmethod
-    def _predicate_can_match_failure(predicate: Mapping[str, Any]) -> bool:
-        kind = predicate["kind"]
-        if kind == "status":
-            return bool(predicate["value"] == "failed")
-        if kind == "logical":
-            return RattishCompiler._predicate_can_match_failure(
-                predicate["left"]
-            ) or RattishCompiler._predicate_can_match_failure(predicate["right"])
-        if kind == "group":
-            return RattishCompiler._predicate_can_match_failure(predicate["operand"])
-        if kind == "not":
-            return RattishCompiler._predicate_can_match_success(predicate["operand"])
-        return False
+    def _predicate_can_match_failure(predicate: Mapping[str, Any], source_id: str) -> bool:
+        return RattishCompiler._predicate_can_match(predicate, source_id, "failure")
 
     @staticmethod
-    def _predicate_can_match_success(predicate: Mapping[str, Any]) -> bool:
+    def _predicate_can_match(predicate: Mapping[str, Any], source_id: str, outcome: str) -> bool:
+        """Whether a route predicate from ``source_id`` may hold after that node's ``outcome``.
+
+        ``when failed`` and a comparison of the node's own status channel, such as
+        ``node.a.status == "failure"``, are judged exactly; under ``not``, any other
+        predicate is judged against the opposite outcome.
+        """
         kind = predicate["kind"]
         if kind == "status":
-            return bool(predicate["value"] == "succeeded")
+            return bool(predicate["value"] == ROUTE_STATUS_WORDS[outcome])
         if kind == "logical":
-            return RattishCompiler._predicate_can_match_success(
-                predicate["left"]
-            ) or RattishCompiler._predicate_can_match_success(predicate["right"])
+            return RattishCompiler._predicate_can_match(
+                predicate["left"], source_id, outcome
+            ) or RattishCompiler._predicate_can_match(predicate["right"], source_id, outcome)
         if kind == "group":
-            return RattishCompiler._predicate_can_match_success(predicate["operand"])
+            return RattishCompiler._predicate_can_match(predicate["operand"], source_id, outcome)
         if kind == "not":
-            return RattishCompiler._predicate_can_match_failure(predicate["operand"])
-        return False
+            operand = predicate["operand"]
+            while operand["kind"] == "group":
+                operand = operand["operand"]
+            held = RattishCompiler._own_status_comparison(operand, source_id, outcome)
+            if held is not None:
+                return not held
+            return RattishCompiler._predicate_can_match(
+                operand, source_id, OPPOSITE_OUTCOME[outcome]
+            )
+        return RattishCompiler._own_status_comparison(predicate, source_id, outcome) is True
+
+    @staticmethod
+    def _own_status_comparison(
+        predicate: Mapping[str, Any], source_id: str, outcome: str
+    ) -> bool | None:
+        """Whether a comparison of ``node.<source_id>.status`` with a literal holds; None if not."""
+        if predicate["kind"] != "comparison":
+            return None
+        for status_side, literal_side in (("left", "right"), ("right", "left")):
+            operand, literal = predicate[status_side], predicate[literal_side]
+            if operand["kind"] != "reference" or literal["kind"] == "reference":
+                continue
+            selectors = operand["selectors"]
+            if (
+                operand["root"]["canonical"] == "node"
+                and len(selectors) == 2
+                and selectors[0]["canonical"] == source_id
+                and selectors[1]["canonical"] == "status"
+            ):
+                return status_comparison_holds(
+                    predicate["operator"],
+                    outcome,
+                    RattishCompiler._value(literal),
+                    status_on_left=status_side == "left",
+                )
+        return None
 
     @staticmethod
     def _predicate_references(predicate: Mapping[str, Any]) -> list[Mapping[str, Any]]:
@@ -4545,13 +4698,6 @@ class RattishCompiler:
             )
         return schema
 
-    @staticmethod
-    def _span(value: Mapping[str, Any]) -> SourceSpan:
-        return SourceSpan(
-            SourcePosition(**value["start"]),
-            SourcePosition(**value["end"]),
-        )
-
     def _diagnostic(
         self,
         code: str,
@@ -4566,7 +4712,7 @@ class RattishCompiler:
         misspelled: tuple[str, Iterable[str]] | None = None,
     ) -> RattishDiagnostic:
         """``misspelled`` is the unknown name and the names it may be a typo of."""
-        source_span = self._span(span)
+        source_span = SourceSpan.from_json(span)
         details = dict(details or {})
         if misspelled is not None:
             details.update(replacement_details(context.source_bytes, source_span, *misspelled))

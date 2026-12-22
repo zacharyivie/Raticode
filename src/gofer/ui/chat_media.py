@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 import wave
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -40,6 +40,8 @@ CHAT_ATTACHMENT_MAX_TOTAL_BYTES = 40 * 1024 * 1024
 CHAT_AUDIO_MAX_BYTES = 25 * 1024 * 1024
 CHAT_AUDIO_CHUNK_MAX_BYTES = 1024 * 1024
 CHAT_TRANSCRIPTION_MAX_SESSIONS = 8
+# The start request's "purpose" for RT Computer Use's wake word checks.
+WAKE_PURPOSE = "wake"
 CHAT_TRANSCRIPTION_SESSION_TTL_SECONDS = 15 * 60
 # NVIDIA's Nemotron 3.5 ASR Streaming 0.6B (int8, 560 ms chunks), as exported for
 # sherpa-onnx. It is multilingual and detects the spoken language itself. Pinned from the
@@ -131,6 +133,11 @@ _offline_engine_path: Path | None = None
 _offline_engine_used = 0.0
 _offline_engine_lock = threading.Lock()
 _offline_engine_timer: threading.Timer | None = None
+# Until when RT Computer Use asked to keep the model loaded (prepare_chat_transcription).
+_offline_engine_kept_until = 0.0
+# Each model folder whose files were hashed and found good, with the files' sizes and
+# change times then: loading it again skips the hash while they stay the same.
+_verified_models: dict[Path, tuple[tuple[str, int, int, int], ...]] = {}
 _legacy_cleaned: set[Path] = set()
 _legacy_cleaned_lock = threading.Lock()
 _transcription_sessions: dict[str, _TranscriptionSession] = {}
@@ -152,6 +159,11 @@ class _TranscriptionSession:
     started_at: float = field(default_factory=time.monotonic)
     audio_bytes: int = 0
     chunks: int = 0
+    # A wake word check (RT Computer Use), not a dictation: it starts each time someone
+    # nearby speaks, so its start and end go to the debug log only.
+    wake: bool = False
+    # Words the offline model listens for (start_chat_transcription's listen_for).
+    listen_for: tuple[str, ...] = ()
 
 
 class ChatMediaError(ValueError):
@@ -371,6 +383,8 @@ def start_chat_transcription(
     data_dir: Path,
     engine: str = SYSTEM_ENGINE,
     engine_chosen: bool = True,
+    purpose: str = "",
+    listen_for: Sequence[str] = (),
 ) -> dict[str, str]:
     """Starts a dictation with the OS recognizer, or Raticode's offline model.
 
@@ -379,7 +393,19 @@ def start_chat_transcription(
     falls back to the offline model, saying why. On Windows, unless the user chose the
     Windows recognizer, the offline model is used once it is downloaded: it is far more
     accurate than System.Speech, which stays for PCs without the download.
+
+    ``purpose`` "wake" marks RT Computer Use's wake word checks, which start whenever
+    someone nearby speaks; their routine log lines go to the debug log, not the app log.
+    ``listen_for``: words the offline model is told to listen for, such as the wake word
+    (``offline_speech.word_hotwords``). The OS recognizers don't take them.
     """
+    wake = purpose == WAKE_PURPOSE
+    routine = log.debug if wake else log.info
+    words = tuple(
+        word
+        for word in list(listen_for)[: offline_speech.LISTEN_FOR_MAX_WORDS]
+        if isinstance(word, str) and word.strip()
+    )
     clean_legacy_speech_models(data_dir)
     speech: system_speech.SystemSpeechSession | None = None
     notice = ""
@@ -388,7 +414,7 @@ def start_chat_transcription(
     if engine != OFFLINE_ENGINE:
         found = system_speech.system_engine()
         if prefers_offline_model(found.id, engine_chosen=engine_chosen, data_dir=data_dir):
-            log.info(
+            routine(
                 "Dictation uses %s instead of %s, because it is downloaded",
                 OFFLINE_ENGINE_NAME,
                 found.name,
@@ -404,18 +430,20 @@ def start_chat_transcription(
         if skipped:
             notice = _offline_notice(skipped)
     else:
-        log.info("Dictation uses %s, as chosen in Settings", OFFLINE_ENGINE_NAME)
+        routine("Dictation uses %s, as chosen in Settings", OFFLINE_ENGINE_NAME)
     if speech is not None:
         session = _TranscriptionSession(
             recognizer=None,
             speech=speech,
             data_dir=data_dir,
             engine=speech.engine.id,
+            wake=wake,
+            listen_for=words,
         )
         name = speech.engine.name
     else:
         try:
-            recognizer = _new_offline_recognizer(data_dir)
+            recognizer = _new_offline_recognizer(data_dir, words)
         except ChatMediaError as exc:
             log.warning("Dictation couldn't start %s: %s", OFFLINE_ENGINE_NAME, exc)
             # Both recognizers failed; the first reason is usually the one to fix.
@@ -424,6 +452,8 @@ def start_chat_transcription(
             recognizer=recognizer,
             data_dir=data_dir,
             notice=notice,
+            wake=wake,
+            listen_for=words,
         )
         name = OFFLINE_ENGINE_NAME
     session_id = uuid.uuid4().hex
@@ -437,14 +467,17 @@ def start_chat_transcription(
             _close_session(_transcription_sessions.pop(oldest_id, None))
         _transcription_sessions[session_id] = session
         open_sessions = len(_transcription_sessions)
-    log.info("Dictation started with %s (%d open)", name, open_sessions)
+    if wake:
+        log.debug("Wake word check started with %s (%d open)", name, open_sessions)
+    else:
+        log.info("Dictation started with %s (%d open)", name, open_sessions)
     result = {"sessionId": session_id, "engine": session.engine, "engineName": name}
     if notice:
         result["notice"] = notice
     return result
 
 
-def stream_chat_transcription(payload: dict[str, Any]) -> dict[str, str]:
+def stream_chat_transcription(payload: dict[str, Any]) -> dict[str, str | bool]:
     session = _get_transcription_session(payload)
     pcm = _decode_audio_payload(payload, maximum=CHAT_AUDIO_CHUNK_MAX_BYTES)
     if len(pcm) % 2:
@@ -453,6 +486,20 @@ def stream_chat_transcription(payload: dict[str, Any]) -> dict[str, str]:
         session.updated_at = time.monotonic()
         session.audio_bytes += len(pcm)
         session.chunks += 1
+        if payload.get("liveVoice") is True:
+            # Live voice reconciles the growing partial with the finished phrase.
+            if session.recognizer is None:
+                raise ChatMediaError("Live voice needs the offline speech model.")
+            discard = payload.get("discardPhrase") is True
+            # Rem waits on the user's answer: a short phrase ends after a shorter pause.
+            answering = payload.get("answering") is True
+            finals, partial = session.recognizer.accept(
+                pcm, discard_on_endpoint=discard, live_voice=True, answering=answering
+            )
+            phrase = _combined_transcription(finals)
+            if discard and finals:
+                return {"text": partial, "phrase": phrase, "endpoint": True}
+            return {"text": partial, "phrase": phrase}
         speech = session.speech
         if speech is not None and not speech.failure:
             speech.push(pcm)
@@ -461,7 +508,7 @@ def stream_chat_transcription(payload: dict[str, Any]) -> dict[str, str]:
         if switched:
             _fall_back_to_offline(session)
         text = _accept_offline_audio(session, pcm)
-        result = {"text": text}
+        result: dict[str, str | bool] = {"text": text}
         if switched:
             result.update({"engine": session.engine, "notice": session.notice})
         return result
@@ -541,10 +588,40 @@ def cancel_chat_transcription(payload: dict[str, Any]) -> dict[str, bool]:
     session_id = _transcription_session_id(payload)
     with _transcription_sessions_lock:
         session = _transcription_sessions.pop(session_id, None)
-    if session is not None:
+    if session is not None and session.wake:
+        log.debug("Wake word check ended (%s)", _session_summary(session))
+    elif session is not None:
         log.info("Dictation cancelled (%s)", _session_summary(session))
     _close_session(session)
     return {"cancelled": session is not None}
+
+
+def prepare_chat_transcription(*, data_dir: Path, keep_seconds: float) -> dict[str, Any]:
+    """Loads the offline model now and keeps it loaded for ``keep_seconds``.
+
+    RT Computer Use's live voice and wake word need the offline model, and loading it
+    takes seconds. The window asks again before the time runs out while RT Computer
+    Use is on, so the microphone is ready the moment it is clicked. A model that isn't
+    downloaded is left alone: this never starts a download.
+    """
+    global _offline_engine_kept_until
+    if not _offline_model_present(data_dir):
+        return {"ready": False, "engine": OFFLINE_ENGINE}
+    started = time.monotonic()
+    try:
+        _load_offline_model(data_dir)
+    except ChatMediaError as exc:
+        return {"ready": False, "engine": OFFLINE_ENGINE, "error": str(exc)}
+    with _offline_engine_lock:
+        _offline_engine_kept_until = max(
+            _offline_engine_kept_until, time.monotonic() + max(0.0, keep_seconds)
+        )
+    _schedule_offline_unload()
+    return {
+        "ready": True,
+        "engine": OFFLINE_ENGINE,
+        "loadMs": round((time.monotonic() - started) * 1000),
+    }
 
 
 def transcription_engines(
@@ -780,7 +857,7 @@ def _fall_back_to_offline(session: _TranscriptionSession) -> None:
         log.warning("%s isn't installed, so dictation can't carry on", OFFLINE_ENGINE_NAME)
         raise ChatMediaError(f"{reason} {OFFLINE_SWITCH}")
     try:
-        session.recognizer = _new_offline_recognizer(data_dir)
+        session.recognizer = _new_offline_recognizer(data_dir, session.listen_for)
     except ChatMediaError as exc:
         log.warning("%s couldn't take over: %s", OFFLINE_ENGINE_NAME, exc)
         raise ChatMediaError(f"{reason} {exc}") from exc
@@ -840,8 +917,16 @@ def _transcribe_wav_locally(audio: bytes, data_dir: Path) -> str:
     return " ".join(part for part in parts if part).strip()
 
 
-def _new_offline_recognizer(data_dir: Path) -> offline_speech.OfflineRecognizer:
-    return offline_speech.OfflineRecognizer(_load_offline_model(data_dir))
+def _new_offline_recognizer(
+    data_dir: Path, listen_for: Sequence[str] = ()
+) -> offline_speech.OfflineRecognizer:
+    engine = _load_offline_model(data_dir)
+    model_dir = _offline_model_dir(data_dir)
+    # Live voice's spoken controls, spelled in this model's tokens.
+    commands = offline_speech.command_hotwords(model_dir)
+    # The wake word: said alone, the model heard nothing for about a third of "computer"s.
+    words = offline_speech.word_hotwords(model_dir, listen_for) if listen_for else ""
+    return offline_speech.OfflineRecognizer(engine, commands=commands, listen_for=words)
 
 
 def _load_offline_model(data_dir: Path) -> Any:
@@ -893,6 +978,13 @@ def _unload_idle_offline_model(idle: float) -> bool:
         _offline_engine_timer = None
         if _offline_engine is None or in_use:
             return False
+        kept = _offline_engine_kept_until - time.monotonic()
+        if kept > 0:
+            timer = threading.Timer(kept, _unload_idle_offline_model, kwargs={"idle": idle})
+            timer.daemon = True
+            _offline_engine_timer = timer
+            timer.start()
+            return False
         if time.monotonic() - _offline_engine_used < idle:
             return False
         # Dictations still holding it keep it alive until they end.
@@ -932,12 +1024,29 @@ def _valid_offline_model(model_path: Path) -> bool:
     return True
 
 
+def _model_signature(model_path: Path) -> tuple[tuple[str, int, int, int], ...] | None:
+    """The model files' sizes, change times and inodes; None when one can't be read."""
+    try:
+        return tuple(
+            (name, info.st_size, info.st_mtime_ns, info.st_ino)
+            for name in sorted(OFFLINE_MODEL_FILES)
+            for info in [(model_path / name).lstat()]
+        )
+    except OSError:
+        return None
+
+
 def _require_offline_model(model_path: Path) -> None:
     """The model must already be installed: a dictation never starts a 475 MB download.
 
     Settings > Devices downloads it, with progress (start_offline_model_download).
     """
+    signature = _model_signature(model_path)
+    if signature is not None and _verified_models.get(model_path) == signature:
+        return
     if _valid_offline_model(model_path):
+        if signature is not None:
+            _verified_models[model_path] = signature
         return
     job = _download_for(model_path)
     if job is not None and job.active:

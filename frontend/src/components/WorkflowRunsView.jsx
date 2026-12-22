@@ -8,16 +8,76 @@ import { usageLimitWaitText } from "../lib/workflowRuns.js";
 import { dateTime, timeAgo } from "../lib/timeText.js";
 import { switchedProvider } from "../lib/providerFallback.js";
 import { startPolling } from "../lib/refresh.js";
-import { budgetSummary, parseDailyLimit, pauseSummary, triggersApi } from "../lib/rattishTriggers.js";
+import { START_AT_LOGIN_HINT, budgetSummary, needsYouHeading, needsYouItems, parseDailyLimit, pauseSummary, schedulerSummary, triggersApi } from "../lib/rattishTriggers.js";
 
 const PAGE = 200;
 // The most runs the backend returns in one list.
 const MAX_SHOWN = 1000;
 const SELECT = "rounded-md border border-line bg-surface px-2 py-1 text-xs text-ink";
 
+// Triggers that are on but don't start, each with why and Open, which shows it in the
+// workflow's settings. Empty while every trigger is paused.
+function TriggersNeedingYou({ items, onOpen }) {
+  if (!items.length) return null;
+  return <section aria-label="Triggers that aren't starting" className="min-w-0 space-y-1 text-[11px] leading-4" data-testid="triggers-needing-you">
+    <h2 className="font-semibold text-amber-700 dark:text-amber-300">{needsYouHeading(items.length)}</h2>
+    <ul className="max-h-40 min-w-0 space-y-1 overflow-y-auto">
+      {items.map(item => <li key={item.triggerId} className="flex min-w-0 items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 px-2 py-1">
+        <div className="min-w-0 flex-1">
+          <p className="truncate"><span className="font-medium text-ink">{item.workflowName}</span><span className="text-muted"> · {item.trigger}</span></p>
+          <p className="text-muted" title={item.since ? `Since ${dateTime(item.since, { weekday: true })}` : undefined}>{item.text}</p>
+        </div>
+        {onOpen ? <button type="button" aria-label={`Open ${item.trigger} on ${item.workflowName}`} className="shrink-0 rounded-md border border-line px-2 py-0.5 font-medium text-ink hover:bg-slate-100 focus-visible:outline dark:hover:bg-zinc-800" onClick={() => onOpen(item)}>Open</button> : null}
+      </li>)}
+    </ul>
+  </section>;
+}
+
+// A small on/off switch drawn over a visually hidden checkbox. `onClass` colours the
+// track while it is on.
+function Switch({ label, describedBy, checked, disabled, onClass, onChange }) {
+  return <label className="flex shrink-0 cursor-pointer items-center gap-2 text-xs font-medium text-ink">
+    <input type="checkbox" role="switch" aria-label={label} aria-describedby={describedBy} className="peer sr-only" checked={checked} disabled={disabled} onChange={event => onChange(event.target.checked)} />
+    <span aria-hidden="true" className={`relative h-[18px] w-8 shrink-0 rounded-full border transition-[background-color,border-color] duration-150 peer-focus-visible:ring-2 peer-focus-visible:ring-brand/40 peer-disabled:opacity-50 ${checked ? onClass : "border-line bg-slate-100"}`}>
+      <span className={`absolute left-0.5 top-0.5 h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform duration-150 ease-out motion-reduce:transition-none ${checked ? "translate-x-3.5" : "translate-x-0"}`} />
+    </span>
+    {label}
+  </label>;
+}
+
+// Whether Raticode or the background scheduler is running triggers. The pause has its
+// own line above, so this one always says who runs them.
+function SchedulerLine({ scheduler }) {
+  const summary = schedulerSummary({ ...scheduler, paused: false });
+  return <p className={`flex min-w-0 items-start gap-1.5 text-[11px] leading-4 ${summary.running ? "text-muted" : "text-amber-700 dark:text-amber-300"}`} data-testid="trigger-scheduler">
+    <span aria-hidden="true" className={`mt-[5px] h-1.5 w-1.5 shrink-0 rounded-full ${summary.running ? "bg-emerald-500" : "bg-amber-500"}`} />
+    <span className="min-w-0">{summary.text}</span>
+  </p>;
+}
+
+// Start at login, the same switch each workflow's Triggers section has. A refusal, such
+// as a data folder path Windows can't use, shows under it.
+function StartAtLoginSwitch({ login, setLogin, api }) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const toggle = async (next) => {
+    setSaving(true); setError("");
+    try { setLogin((await api.setStartAtLogin(next)).login); } catch (saveError) { setError(saveError instanceof Error ? saveError.message : "Unable to change Start at login"); }
+    finally { setSaving(false); }
+  };
+  return <div className="min-w-0 space-y-0.5" data-testid="trigger-start-at-login">
+    <div className="flex min-w-0 items-start gap-2">
+      <Switch label="Start at login" describedBy="trigger-login-hint" checked={Boolean(login?.enabled)} disabled={!login || saving} onClass="border-brand-solid bg-brand-solid" onChange={next => void toggle(next)} />
+      <span id="trigger-login-hint" className="min-w-0 text-[11px] leading-4 text-muted">{START_AT_LOGIN_HINT}</span>
+    </div>
+    {error ? <p role="alert" className="text-[11px] leading-4 text-red-700 dark:text-red-300">{error}</p> : null}
+  </div>;
+}
+
 // One switch over every trigger on this computer. Pausing keeps each trigger's own
 // on/off setting, so turning it off again brings back exactly the ones that were on.
-function TriggerPauseSwitch({ api = triggersApi, poll = startPolling }) {
+// Beside it: who runs triggers, Start at login and the computer-wide daily limit.
+function TriggerPauseSwitch({ api = triggersApi, poll = startPolling, onOpenTrigger }) {
   const [state, setState] = useState(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -34,20 +94,17 @@ function TriggerPauseSwitch({ api = triggersApi, poll = startPolling }) {
   };
   return <div className="flex min-w-0 max-w-md flex-col gap-1">
     <div className="flex min-w-0 items-start gap-2" data-testid="trigger-pause">
-    <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-ink">
-      <input type="checkbox" role="switch" aria-label="Pause all triggers" aria-describedby="trigger-pause-summary" className="peer sr-only" checked={paused} disabled={!state || saving} onChange={event => void toggle(event.target.checked)} />
-      <span aria-hidden="true" className={`relative h-[18px] w-8 shrink-0 rounded-full border transition-[background-color,border-color] duration-150 peer-focus-visible:ring-2 peer-focus-visible:ring-brand/40 peer-disabled:opacity-50 ${paused ? "border-amber-500 bg-amber-500" : "border-line bg-slate-100"}`}>
-        <span className={`absolute left-0.5 top-0.5 h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform duration-150 ease-out motion-reduce:transition-none ${paused ? "translate-x-3.5" : "translate-x-0"}`} />
-      </span>
-      Pause all triggers
-    </label>
-    <span id="trigger-pause-summary" role={error ? "alert" : "status"} className={`min-w-0 text-[11px] leading-4 ${error ? "text-red-700 dark:text-red-300" : paused ? "text-amber-700 dark:text-amber-300" : "text-muted"}`}>{error || pauseSummary(state)}</span>
+      <Switch label="Pause all triggers" describedBy="trigger-pause-summary" checked={paused} disabled={!state || saving} onClass="border-amber-500 bg-amber-500" onChange={next => void toggle(next)} />
+      <span id="trigger-pause-summary" role={error ? "alert" : "status"} className={`min-w-0 text-[11px] leading-4 ${error ? "text-red-700 dark:text-red-300" : paused ? "text-amber-700 dark:text-amber-300" : "text-muted"}`}>{error || pauseSummary(state)}</span>
     </div>
+    {state ? <SchedulerLine scheduler={state.scheduler} /> : null}
+    {state && api.setStartAtLogin ? <StartAtLoginSwitch api={api} login={state.login} setLogin={login => setState(current => (current ? { ...current, login } : current))} /> : null}
     {state && api.setBudget ? <TriggerDailyLimit dailyBudget={state.dailyBudget} save={async (budget) => {
       const saved = await api.setBudget(budget);
       setState(await api.pauseState());
       return saved;
     }} /> : null}
+    <TriggersNeedingYou items={needsYouItems(state)} onOpen={onOpenTrigger} />
   </div>;
 }
 
@@ -103,7 +160,7 @@ function TriggerDailyLimit({ dailyBudget, save }) {
 // Every registered workflow's runs in one list, newest first. Selecting a run opens it
 // in the Studio. `request` carries filters from whoever opened the view, such as Rem's
 // "While you were away" card with the moment the user left.
-export default function WorkflowRunsView({ request = null, onAskRem, onOpenRun, onClose, poll = startPolling, load = fetchAllWorkflowRuns, triggers = triggersApi }) {
+export default function WorkflowRunsView({ request = null, onAskRem, onOpenRun, onOpenTrigger, onClose, poll = startPolling, load = fetchAllWorkflowRuns, triggers = triggersApi }) {
   const [filters, setFilters] = useState(() => ({ status: "", workflow: "", since: "24h", ...(request || {}) }));
   const [limit, setLimit] = useState(PAGE);
   const [state, setState] = useState({ loading: true, error: "", data: null });
@@ -134,12 +191,12 @@ export default function WorkflowRunsView({ request = null, onAskRem, onOpenRun, 
   const custom = filters.since && !TIME_RANGES.some(([value]) => value === filters.since);
 
   return <section aria-label="Workflow runs" className="flex min-h-0 flex-1 flex-col bg-surface text-ink" data-testid="workflow-runs-view">
-    <header className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-line px-4 py-3">
+    <header className="flex flex-wrap items-start gap-x-4 gap-y-2 border-b border-line px-4 py-3">
       <div className="min-w-0">
         <h1 className="text-base font-semibold">Workflow runs</h1>
         <p role="status" className="text-xs text-muted" data-testid="workflow-runs-summary">{state.loading && !data ? "Loading runs…" : data?.totals?.summary || "No workflow runs"}</p>
       </div>
-      <TriggerPauseSwitch api={triggers} poll={poll} />
+      <TriggerPauseSwitch api={triggers} poll={poll} onOpenTrigger={onOpenTrigger} />
       <div className="ml-auto flex flex-wrap items-center gap-2">
         <select aria-label="Filter by status" className={SELECT} value={filters.status} onChange={event => change("status", event.target.value)}>
           {STATUS_FILTERS.map(([value, label]) => <option key={value || "any"} value={value}>{label}</option>)}

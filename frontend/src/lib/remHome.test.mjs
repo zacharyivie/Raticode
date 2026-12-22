@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { changesActiveWork, needsYouCount, needsYouText, checkGroups, dismissibleUpdates, criteriaSummary, finishedRunNotifications, latestWorkMessageIds, taskResultMessageIds, describeSchedule, draftTitle, draftToRequest, formatClock, relativeWhen, groupTasks, messageStamp, newTaskDraft, repliesLabel, replyGroups, replyRows, replySummary, rowsByDay, taskMessageId, plainMarkdown, taskActivity, taskMessages, taskRecap, taskToDraft, validateDraft, workStatus, prerequisites, afterChoices, afterEditable, startsWhen, runSleep, sleepBudget, canRetryPrerequisite, selfWorkReportItems, selfWorkReportStats, usdText, workflowDraftSummary, reviewNotes, workingCounts } from "./remHome.js";
+import { changesActiveWork, needsYouCount, needsYouText, checkGroups, dismissibleUpdates, criteriaSummary, finishedRunNotifications, latestWorkMessageIds, taskResultMessageIds, describeSchedule, draftTitle, draftToRequest, formatClock, relativeWhen, groupTasks, messageStamp, newTaskDraft, olderRepliesLabel, recentReplies, repliesLabel, replyGroups, replyPreview, replyRows, replySummary, moreTasksLabel, moreFilesLabel, rowsByDay, taskMessageId, plainMarkdown, taskActivity, taskMessages, taskRecap, taskToDraft, validateDraft, workStatus, prerequisites, afterChoices, afterEditable, startsWhen, runSleep, sleepBudget, canRetryPrerequisite, selfWorkReportItems, selfWorkReportStats, usdText, workflowDraftSummary, reviewNotes, workingCounts } from "./remHome.js";
 import { remReplyNotices } from "./backgroundNotices.js";
 
 const NOW = new Date(2026, 9, 7, 10, 0); // Wednesday, 7 October 2026, 10:00 local
@@ -108,6 +108,21 @@ test("replies fold under their root, and the group stands where its newest messa
   assert.equal(repliesLabel(2), "2 replies");
 });
 
+test("open replies show the newest 5, with the count of older ones above them", () => {
+  const replies = Array.from({ length: 8 }, (_, index) => ({ id: `r${index + 1}` }));
+  const recent = recentReplies(replies);
+  assert.equal(recent.older, 3);
+  assert.deepEqual(recent.shown.map(reply => reply.id), ["r4", "r5", "r6", "r7", "r8"]);
+  // View older replies shows every one.
+  assert.deepEqual(recentReplies(replies, true), { older: 0, shown: replies });
+  // Five or fewer show whole, with nothing above them.
+  assert.deepEqual(recentReplies(replies.slice(0, 5)), { older: 0, shown: replies.slice(0, 5) });
+  assert.deepEqual(recentReplies(replies.slice(0, 6)).shown.map(reply => reply.id), ["r2", "r3", "r4", "r5", "r6"]);
+  assert.deepEqual(recentReplies(), { older: 0, shown: [] });
+  assert.equal(olderRepliesLabel(1), "View 1 older reply");
+  assert.equal(olderRepliesLabel(3), "View 3 older replies");
+});
+
 test("a group's root and older replies come from the extras, and an unsent reply joins its group", () => {
   const extras = [
     { id: "root", role: "rem", body: "Audit done", replies: { count: 2, ids: ["old", "reply-new"] } },
@@ -139,6 +154,37 @@ test("a root sums up the other tasks its replies carry and their files", () => {
   };
   assert.deepEqual(replySummary(root), { tasks: [{ task_id: "t2", state: "executing" }], files: [{ name: "a.png", path: "/a.png" }] });
   assert.deepEqual(replySummary({ id: "x" }), { tasks: [], files: [] });
+});
+
+test("a root lists the 3 tasks heard from most recently and only their messages' files", () => {
+  // The desktop lists the tasks with the one heard from last at the end.
+  const work = Array.from({ length: 7 }, (_, index) => ({ task_id: `t${index + 1}`, state: index === 0 ? "executing" : "succeeded" }));
+  const file = (name, taskIds) => ({ name, path: `/${name}`, task_ids: taskIds });
+  const files = [
+    file("old.png", ["t1"]), file("shared.png", ["t2", "t6"]), file("t5.log", ["t5"]),
+    file("t6-a.png", ["t6"]), file("t7.png", ["t7"]), file("answer.html", []), file("own.png", ["own"]),
+  ];
+  const preview = replyPreview({ id: "root", work: { task_id: "own" }, replies: { tasks: [{ task_id: "own", state: "executing" }, ...work], files } });
+  // The newest first; the root's own task is its card, not a row.
+  assert.deepEqual(preview.tasks.map(item => item.task_id), ["t7", "t6", "t5"]);
+  assert.equal(preview.moreTasks, 4);
+  // Files of those 3 tasks, of the root's own task and of Rem's own answers; a file an older
+  // task showed too still counts when a shown task's message shows it.
+  assert.deepEqual(preview.files.map(item => item.name), ["shared.png", "t5.log", "t6-a.png", "t7.png", "answer.html", "own.png"]);
+  assert.equal(preview.moreFiles, 1);
+  // At most the newest 6 of those files.
+  const many = Array.from({ length: 9 }, (_, index) => file(`f${index + 1}.png`, ["t7"]));
+  const capped = replyPreview({ id: "x", replies: { tasks: work, files: many } });
+  assert.deepEqual(capped.files.map(item => item.name), ["f4.png", "f5.png", "f6.png", "f7.png", "f8.png", "f9.png"]);
+  assert.equal(capped.moreFiles, 3);
+  // A desktop that doesn't name a file's tasks lists the newest files, as before.
+  assert.equal(replyPreview({ id: "x", replies: { tasks: work, files: [{ name: "a", path: "/a" }] } }).files.length, 1);
+  // Few enough shows every one, with nothing more.
+  assert.deepEqual(replyPreview({ id: "x", replies: { tasks: work.slice(0, 2), files: files.slice(0, 1) } }), { tasks: [work[1], work[0]], moreTasks: 0, files: files.slice(0, 1), moreFiles: 0 });
+  assert.equal(moreTasksLabel(7), "7 more tasks");
+  assert.equal(moreTasksLabel(1), "1 more task");
+  assert.equal(moreFilesLabel(4), "4 more files");
+  assert.equal(moreFilesLabel(1), "1 more file");
 });
 
 test("a task in the side pane leads to the message that started its newest run", () => {
@@ -236,7 +282,7 @@ test("work cards follow the live run and keep their thread link", () => {
   tasks[0].last_run.phase_label = "Reading the reply";
   assert.equal(workStatus({ task_id: "t", run_id: "r1" }, tasks).label, "Done");
   const gone = workStatus({ task_id: "deleted", run_id: "r9", thread_id: "th9", title: "Old task", state: "cancelled" }, tasks);
-  assert.deepEqual([gone.deleted, gone.threadId, gone.label], [true, "th9", "Stopped"]);
+  assert.deepEqual([gone.task, gone.taskId, gone.threadId, gone.label], [undefined, "deleted", "th9", "Stopped"]);
 });
 
 test("drafts validate the essentials and become minimal edits", () => {
@@ -262,6 +308,20 @@ test("drafts validate the essentials and become minimal edits", () => {
   assert.equal(changesActiveWork(patch), false);
   assert.equal(changesActiveWork(draftToRequest({ ...taskToDraft(task), prompt: "Keep docs and examples building." }, task)), true);
   assert.equal(draftTitle({ title: "", prompt: "x".repeat(80) }).length, 58);
+});
+
+test("picking another Rem as a task's owner is an edit of rem_id alone, and the default Rem is rem", () => {
+  const task = { id: "t", type: "maintain", title: "Docs", prompt: "Keep docs building.", project_dir: "/p", schedule: { kind: "daily", local_time: "08:00", timezone: "UTC" }, acceptance_criteria: [], rem_id: "cody-1a2b" };
+  assert.equal(taskToDraft(task).rem_id, "cody-1a2b");
+  assert.deepEqual(draftToRequest(taskToDraft(task), task), {});
+  assert.deepEqual(draftToRequest({ ...taskToDraft(task), rem_id: "rem" }, task), { rem_id: "rem" });
+  // A task without rem_id is the default Rem's; giving it to Cody sends Cody's id.
+  const mine = { ...task, rem_id: undefined };
+  assert.equal(taskToDraft(mine).rem_id, "rem");
+  assert.deepEqual(draftToRequest({ ...taskToDraft(mine), rem_id: "cody-1a2b" }, mine), { rem_id: "cody-1a2b" });
+  assert.equal(changesActiveWork({ rem_id: "cody-1a2b" }), false);
+  // A new task leaves the owner to the Rem that makes it.
+  assert.equal("rem_id" in draftToRequest({ ...taskToDraft(mine), rem_id: "cody-1a2b" }), false);
 });
 
 test("queued work explains why it is waiting", () => {
@@ -610,6 +670,7 @@ test("a self-work report lists each task with how it went and opens the task, or
   ]);
   assert.deepEqual(selfWorkReportItems({ ...message, kind: "task_update" }), []);
   assert.deepEqual(selfWorkReportItems({ ...message, self_work_report: undefined }), []);
+  assert.equal(selfWorkReportItems(message, [])[0].threadId, "th1", "the last task was removed");
 });
 
 test("a self-work report's numbers come as the desktop laid them out, projects apart, and older reports have none", () => {

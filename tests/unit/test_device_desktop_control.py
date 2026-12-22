@@ -14,6 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -23,10 +24,12 @@ from gofer.devices import wake
 from gofer.devices.control import DeviceControl
 from gofer.devices.registry import PairingError
 from gofer.ui.rem_kanban import add_report, new_ticket, put_ticket, read_tickets
-from tests.unit.test_device_application import TestSecrets, event
+from tests.helpers.stand_ins import MemorySecrets
 from tests.unit.test_device_application import application as application
+from tests.unit.test_device_application import event
 from tests.unit.test_device_parity import parity
 from tests.unit.test_rem_home import home as home
+from tests.unit.test_rem_home_api import api as api
 
 
 class RemStore:
@@ -474,6 +477,13 @@ def test_a_repeated_action_event_runs_once(phone):
             {"action": "create", "scope": "organization", "organization_id": "a1", "title": "x"},
         ),
         ("desktop.read", "kanban.timeline", {"ticket_id": "t1", "scope": "organization"}),
+        # An organization ticket named by its organization alone, with no scope.
+        ("desktop.read", "kanban.timeline", {"ticket_id": "t1", "organization_id": "a1"}),
+        (
+            "desktop.action",
+            "kanban.ticket",
+            {"action": "move", "ticket_id": "t1", "organization_id": "a1", "column": "done"},
+        ),
     ],
 )
 def test_an_older_phones_organizations_requests_say_organizations_was_removed(
@@ -665,6 +675,27 @@ def test_phone_self_work_report_rows_keep_the_desktops_full_length():
         }
     )
     assert item["self_work_report"]["rows"][0]["value"] == value
+
+
+def test_phone_gets_a_self_work_threads_key_and_name_on_its_first_message():
+    """The phone draws "Self-work · <objective>" above a self-work thread's first message."""
+    from gofer.devices.desktop_control import DesktopControl
+
+    root = {
+        "id": "sw",
+        "role": "assistant",
+        "body": "Started Tidy the chat.",
+        "self_work_thread": "objective:abc",
+        "thread_title": "Improve UX quality across Raticode",
+    }
+    item = DesktopControl._rem_message(root)
+    assert item["self_work_thread"] == "objective:abc"
+    assert item["thread_title"] == "Improve UX quality across Raticode"
+    plain = DesktopControl._rem_message({"id": "p", "role": "assistant", "body": "Hi"})
+    assert "self_work_thread" not in plain and "thread_title" not in plain
+    # Only Rem's messages start self-work threads.
+    mine = DesktopControl._rem_message({**root, "role": "user"})
+    assert "self_work_thread" not in mine
 
 
 def test_phone_usage_asks_for_its_period_and_gets_the_token_chart(phone, tmp_path):
@@ -1477,6 +1508,20 @@ def test_finished_one_time_tasks_leave_the_list_but_their_links_still_open(phone
         }
     )
 
+    rem.store.messages.append(
+        {
+            "id": "m5",
+            "role": "rem",
+            "kind": "self_work_report",
+            "self_work_report": {
+                "items": [
+                    {"task_id": "task2", "thread_id": "thread2"},
+                    {"task_id": "gone", "thread_id": "thread1"},
+                    {"task_id": "gone", "thread_id": "gone-thread"},
+                ]
+            },
+        }
+    )
     assert send("desktop.read", "overview")["value"]["task_retention"] is True
     home = send("desktop.read", "rem.home")["value"]
     assert home["task_retention"] is True
@@ -1489,6 +1534,12 @@ def test_finished_one_time_tasks_leave_the_list_but_their_links_still_open(phone
     assert links["m3"]["thread_id"] == "thread2"
     assert not links["m4"]["task_available"] and not links["m4"]["thread_available"]
     assert links["m4"]["title"] == "Old"
+    report = next(m["self_work_report"] for m in home["messages"] if m["id"] == "m5")
+    assert [(i["task_id"], i["thread_id"]) for i in report["items"]] == [
+        ("task2", "thread2"),
+        ("", "thread1"),
+        ("", ""),
+    ]
 
     task = send("desktop.read", "rem.task", {"task_id": "task2"})["value"]
     assert task["title"] == "One-off report" and task["listed"] is False
@@ -1566,6 +1617,44 @@ def test_rem_home_carries_rich_results_and_live_progress(phone):
     assert run["checks"] == {"passed": 1, "failed": 0, "total": 2}
     assert run["verification_thread_id"] == "review1"
     assert send("desktop.read", "overview")["value"]["rich_results"] is True
+
+
+def test_rem_messages_tell_the_phone_whether_web_images_load_on_sight(phone):
+    """Only a reply that used web tools loads its pictures on sight, as the desktop chat does."""
+    app, peer, _, send = phone
+    app.desktop.enable(peer, True)
+    picture = "![chart](https://example.com/chart.png)"
+    source = {"url": "https://example.com/a", "title": "A", "kind": "cited"}
+    app.desktop.rem.store.messages = [
+        {"id": "ask", "role": "user", "body": picture, "created_at": "t1", "sources": [source]},
+        {"id": "plain", "role": "rem", "body": picture, "created_at": "t2"},
+        {"id": "empty", "role": "rem", "body": picture, "created_at": "t3", "sources": []},
+        {"id": "own", "role": "rem", "body": picture, "created_at": "t4", "sources": [source]},
+        {
+            "id": "card",
+            "role": "rem",
+            "body": picture,
+            "created_at": "t5",
+            "result": {"title": "Research", "sources": [source]},
+        },
+        {
+            "id": "bare-card",
+            "role": "rem",
+            "body": picture,
+            "created_at": "t6",
+            "result": {"title": "Fix", "sources": []},
+        },
+    ]
+    shown = {m["id"]: m for m in send("desktop.read", "rem.home")["value"]["messages"]}
+    assert {key: shown[key]["load_web_images"] for key in shown if key != "ask"} == {
+        "plain": False,
+        "empty": False,
+        "own": True,
+        "card": True,
+        "bare-card": False,
+    }
+    # The user's own messages carry no mark.
+    assert "load_web_images" not in shown["ask"]
 
 
 def test_rem_task_lists_each_check_of_the_newest_run_with_its_reason(phone):
@@ -1886,11 +1975,14 @@ def test_phone_typing_never_waits_for_a_slow_write_to_rem_s_database(phone, home
     with home.store.read() as db:
         before = home.store.setting(db, "conversation")
     assert before.get("turn_state") == "idle"
-    with write_held(home):
+    # Let the request join this device transaction. Its disk flush can take longer
+    # than the timeout on a busy host, even when Rem only reads a snapshot.
+    with write_held(home), app.registry.transaction():
         started = time.monotonic()
         typed = send("desktop.action", "rem.typing", {"dictating": True})
         assert time.monotonic() - started < 0.5
     assert typed["ok"], typed
+    assert home.typed_at > 0
     assert typed["value"]["typing"] is True and typed["value"]["dictating"] is True
     with home.store.read() as db:
         assert home.store.setting(db, "conversation") == before
@@ -1978,6 +2070,78 @@ def test_phone_reads_and_changes_rem_memories_like_the_desktop_panel(phone, home
     assert shown["memory"]["undone"] is True
 
 
+def test_phone_memory_conflicts_and_repeated_forget(phone, home):
+    app, peer, _, send = phone
+    app.desktop.enable(peer, True)
+    app.desktop.rem = home
+    home.add_memory({"text": "Send a weekly digest."})
+    (shown,) = send("desktop.read", "rem.memories")["value"]["memories"]
+    original = {"memory_id": shown["id"], "expected_revision": shown["revision"]}
+    home.edit_memory(shown["id"], {"until": "2099-07-04"})
+    for change in ({"text": "Send a daily digest."}, {"until": None}, {"until": "2099-01-01"}):
+        assert (
+            send("desktop.action", "rem.memory.edit", {**original, **change})["code"] == "conflict"
+        )
+    assert send("desktop.action", "rem.memory.forget", original)["code"] == "conflict"
+    (latest,) = send("desktop.read", "rem.memories")["value"]["memories"]
+    assert latest["text"] == shown["text"] and latest["until"].startswith("2099-07-04")
+    reviewed = {**original, "expected_revision": latest["revision"]}
+    edited = send("desktop.action", "rem.memory.edit", {**reviewed, "text": "Send a daily digest."})
+    (saved,) = edited["value"]["memories"]
+    assert saved["text"] == "Send a daily digest." and saved["until"] == latest["until"]
+    forget = {**reviewed, "expected_revision": saved["revision"]}
+    for _ in range(2):
+        assert send("desktop.action", "rem.memory.forget", forget)["value"]["memories"] == []
+
+
+def test_phone_memory_pages_fit_encoded_response_and_reach_every_entry(phone, home):
+    app, peer, _, send = phone
+    app.desktop.enable(peer, True)
+    app.desktop.rem = home
+    saved = {str(i): {"text": f"{i:04d}" + "é" * 1996} for i in range(100)}
+    with home.store.connect() as db:
+        home.store.set_setting(db, "memories", saved)
+    expected = [(item["id"], item["text"]) for item in home.memories()["memories"]]
+    params: dict[str, str] = {}
+    received: list[tuple[str, str]] = []
+    while True:
+        reply = send("desktop.read", "rem.memories", params)
+        assert reply["ok"], reply
+        page = reply["value"]
+        assert len(json.dumps(page, separators=(",", ":"))) <= module.CHUNK * module.MAX_PARTS
+        assert page["total"] == 100 and page["memories"]
+        received.extend((item["id"], item["text"]) for item in page["memories"])
+        assert received == expected[: len(received)]
+        if not page.get("next_cursor"):
+            break
+        params = {"cursor": page["next_cursor"]}
+    assert params and received == expected
+    # Changes answer with the first page too, even when the full list is too large.
+    paused = send("desktop.action", "rem.memory.mode", {"mode": "paused"})["value"]
+    assert paused["mode"] == "paused" and paused["total"] == 100 and paused["next_cursor"]
+
+
+def test_phone_memory_cursor_detects_changes_beyond_the_first_page(phone, home):
+    app, peer, _, send = phone
+    app.desktop.enable(peer, True)
+    app.desktop.rem = home
+    with home.store.connect() as db:
+        home.store.set_setting(db, "memories", {str(i): {"text": f"Fact {i}"} for i in range(501)})
+    first = send("desktop.read", "rem.memories")["value"]
+    assert first["total"] == 501 and len(first["memories"]) == 500
+    params = {"cursor": first["next_cursor"]}
+    last = send("desktop.read", "rem.memories", params)["value"]
+    assert not last.get("next_cursor")
+    all_items = first["memories"] + last["memories"]
+    assert [item["id"] for item in all_items] == [m["id"] for m in home.memories()["memories"]]
+    home.edit_memory(all_items[-1]["id"], {"text": "Edited elsewhere"})
+    assert send("desktop.read", "rem.memories", params)["code"] == "conflict"
+    fresh = send("desktop.read", "rem.memories", {"known": first["digest"]})["value"]
+    assert fresh["next_cursor"] != first["next_cursor"]
+    for invalid in (True, -1, "", "bogus"):
+        assert not send("desktop.read", "rem.memories", {"cursor": invalid})["ok"]
+
+
 def test_phone_memory_list_tags_project_memories_by_name(phone, home, tmp_path):
     app, peer, _, send = phone
     app.desktop.enable(peer, True)
@@ -2001,6 +2165,35 @@ def test_phone_memory_list_tags_project_memories_by_name(phone, home, tmp_path):
     assert {item["text"]: item["project"] for item in edited}["Deploys from tags"] == "Site"
 
 
+def test_phone_memory_list_and_reply_use_the_computers_time_zone(phone, home, monkeypatch):
+    from gofer.ui import rem_self_work_windows
+
+    monkeypatch.setattr(rem_self_work_windows, "default_zone", lambda: "America/Los_Angeles")
+    app, peer, _, send = phone
+    app.desktop.enable(peer, True)
+    app.desktop.rem = home
+    home.generate = lambda p, c, e: {
+        "reply": "Noted.",
+        "memories": [{"text": "In New York", "until": "2099-12-15"}],
+    }
+    home.submit_message({"request_id": "m1", "body": "I'm in New York through December 15"})
+    home._reply()
+    listed = send("desktop.read", "rem.memories")["value"]
+    (item,) = listed["memories"]
+    note = next(
+        m["memory"]
+        for m in send("desktop.read", "rem.home")["value"]["messages"]
+        if m["id"] == "reply-m1"
+    )
+    assert listed["timezone"] == note["timezone"] == "America/Los_Angeles"
+    assert item["until"] == note["saved"][0]["until"] == "2099-12-15T23:59:59-08:00"
+    changed = send(
+        "desktop.action", "rem.memory.edit", {"memory_id": item["id"], "until": "2099-07-04"}
+    )["value"]
+    assert changed["timezone"] == listed["timezone"]
+    assert changed["memories"][0]["until"] == "2099-07-04T23:59:59-07:00"
+
+
 def test_phone_sets_an_end_date_and_keeps_an_ended_memory(phone, home):
     app, peer, _, send = phone
     app.desktop.enable(peer, True)
@@ -2020,7 +2213,12 @@ def test_phone_sets_an_end_date_and_keeps_an_ended_memory(phone, home):
         home.store.set_setting(db, "memories", saved)
     assert send("desktop.read", "rem.memories")["value"]["memories"][0]["ended"] is True
     kept = send("desktop.action", "rem.memory.edit", {"memory_id": item["id"], "until": None})
-    assert kept["value"]["memories"][0] == {**dated, "until": "", "ended": False}
+    assert kept["value"]["memories"][0] == {
+        **dated,
+        "revision": dated["revision"] + 1,
+        "until": "",
+        "ended": False,
+    }
     # A past day is refused, as on the desktop.
     refused = send(
         "desktop.action", "rem.memory.edit", {"memory_id": item["id"], "until": "2020-01-01"}
@@ -3634,7 +3832,7 @@ def settings_api(tmp_path, monkeypatch):
         "RATICODE_DEVICE_PORT",
     ):
         monkeypatch.delenv(name, raising=False)
-    control = DeviceControl(tmp_path, store=TestSecrets())
+    control = DeviceControl(tmp_path, store=MemorySecrets())
     control.action({"action": "enable"})
     yield control
     control.close()
@@ -3952,13 +4150,14 @@ def test_phone_rem_reads_skip_building_tasks_while_nothing_changed(phone, home, 
     assert built[3:] == [ids[1]] and summarized[3:] == [ids[1]]
     assert send("desktop.read", "rem.task", {"task_id": "gone"})["code"] == "not_found"
 
-    # A write to a task is counted, so the next poll builds the list again.
+    # A write to a task is counted, so the next poll builds that task's view again (only
+    # it) and the phone's summaries of the new list.
     with home.store.connect() as db:
         task = home.store.get(db, "tasks", ids[0])
         home.store.put(db, "tasks", {**task, "title": "Remind sooner"})
     again = send("desktop.read", "rem.home")["value"]
     assert "Remind sooner" in {t["title"] for t in again["tasks"]}
-    assert len(built) == 4 + 3 and len(summarized) == 4 + 3
+    assert built[4:] == [ids[0]] and len(summarized) == 4 + 3
 
 
 def test_plan_questions_reach_the_phone_grouped_by_plan_without_folders(phone):
@@ -4087,6 +4286,8 @@ def test_a_phone_gets_whole_groups_of_replies_with_their_root_summed_up(phone, h
         ("t1", "succeeded", "queued-r1")
     ]
     assert [(f["name"], f["href"]) for f in replies["files"]] == [("evidence.html", str(report))]
+    # Each file names the tasks whose messages show it, so the phone lists the newest tasks' files.
+    assert replies["files"][0]["task_ids"] == ["t1"]
     # Paging back brings the same group from the other side.
     page = send("desktop.read", "rem.history", {"before": view["messages"][0]["id"]})["value"]
     [again] = [m for m in page["messages"] if m["id"] == "queued-r1"]
@@ -4125,6 +4326,177 @@ def test_a_phone_lists_conversation_threads_and_pins_one(phone, home):
     assert (refused["ok"], refused["code"]) == (False, "not_found")
 
 
+def test_conversation_renames_preserve_the_first_save_from_either_device(phone, api):
+    request, service = api
+    app, peer, _, send = phone
+    app.desktop.enable(peer, True)
+    app.desktop.rem = service
+    store = service.store
+    with store.connect() as db:
+        store.message(db, "Plan the trip", identity="plan")
+        store.message(db, "When?", identity="reply", reply_root="plan")
+
+    def desktop(**change: Any) -> Any:
+        return request("POST", "/api/rem/conversation-threads/plan", body=change)
+
+    def mobile(**change: Any) -> dict[str, Any]:
+        return dict(
+            send("desktop.action", "rem.conversation_thread", {"root_id": "plan", **change})
+        )
+
+    def current() -> dict[str, Any]:
+        return dict(request("GET", "/api/rem/conversation").json()["conversation_threads"][0])
+
+    assert desktop(pinned=True, read=True).status == 200
+    original = current()["title"]
+    assert desktop(title="Train times", expected_title=original).status == 200
+    assert mobile(title=original, expected_title=original)["ok"]
+    assert current()["title"] == "Train times"
+    refused = mobile(title="Hotels", expected_title=original, pinned=False, read=False)
+    assert refused["code"] == "conflict" and "Train times" in refused["detail"]
+    assert current()["title"] == "Train times"
+
+    assert mobile(title="Hotels", expected_title="Train times")["ok"]
+    assert desktop(title=" Train   times ", expected_title="Train times").status == 200
+    assert current()["title"] == "Hotels"
+    conflict = desktop(title="", expected_title="Train times", pinned=False, read=False)
+    assert conflict.status == 409 and "Hotels" in conflict.json()["error"]
+    assert current()["title"] == "Hotels"
+    # A lost receipt can be retried. Clearing the name keeps the pin and read mark.
+    assert mobile(title="Hotels", expected_title="Train times")["ok"]
+    assert mobile(title="", expected_title="Hotels")["ok"]
+    assert desktop(title="", expected_title="Hotels").status == 200
+    reset = current()
+    assert reset["title"] == original and not reset["renamed"]
+    assert reset["pinned"] and not reset["unread"]
+
+    assert desktop(title="Invalid", expected_title=None).status == 400
+    assert send("desktop.read", "overview")["value"]["rem_conversation_renames"]
+    # Older phones and desktop clients omit the comparison.
+    assert mobile(title="From an older phone")["ok"]
+    assert current()["title"] == "From an older phone"
+    assert desktop(title="").json()["thread"]["title"] == original
+
+
+def test_phone_and_desktop_share_current_conversation_summaries(phone, api):
+    request, service = api
+    app, peer, _, send = phone
+    app.desktop.enable(peer, True)
+    app.desktop.rem = service
+    store = service.store
+
+    def listed() -> list[dict[str, Any]]:
+        response = request("GET", "/api/rem/conversation")
+        desktop: list[dict[str, Any]] = response.json()["conversation_threads"]
+        mobile = send("desktop.read", "rem.home")["value"]["conversation_threads"]
+        # The phone uses started_by and rems, omitting the desktop's root rem_id.
+        for item in desktop:
+            item.pop("rem_id")
+        assert mobile == desktop
+        return desktop
+
+    with store.connect() as db:
+        store.message(db, "Plan", identity="plan")
+        store.message(db, "First", identity="first", reply_root="plan", rem_id="cody")
+        store.message(db, "Second", identity="second", reply_root="plan", rem_id="ava")
+    [thread] = listed()
+    assert thread["rems"] == ["rem", "cody", "ava"]
+    assert thread["unread"] and not thread["involved"] and not thread["for_you"]
+
+    # Edit an earlier reply without changing the count or the latest sequence.
+    with store.connect() as db:
+        db.execute(
+            "UPDATE messages SET body=json_set(body, '$.role', 'user', '$.work', "
+            "json_object('task_id', 't')) WHERE id='first'"
+        )
+    [edited] = listed()
+    assert edited["seq"] == thread["seq"] and edited["replies"] == 2
+    assert edited["rems"] == ["rem", "ava"]
+    assert edited["involved"] and edited["unread"] and edited["for_you"]
+    assert not edited["running"]
+
+    with store.connect() as db:
+        db.execute("INSERT INTO runs VALUES('r', 't', 'manual:r', 'executing', '{}')")
+    store.change_conversation_thread("plan", {"title": "Release plan", "read": True})
+    [read] = listed()
+    assert read["running"] and read["renamed"] and read["title"] == "Release plan"
+    assert not read["unread"] and not read["for_you"]
+    with store.connect() as db:
+        store.message(db, "Third", reply_root="plan", rem_id="cody")
+        store.message(db, "Fourth", reply_root="plan", rem_id="ava")
+    [updated] = listed()
+    assert updated["replies"] == 4 and updated["rems"] == ["rem", "ava", "cody"]
+    assert updated["unread"] and updated["for_you"]
+    with store.connect() as db:
+        db.execute("DELETE FROM messages WHERE id='first'")
+    [removed] = listed()
+    assert removed["replies"] == 3 and not removed["running"]
+    assert removed["unread"] and not removed["involved"] and not removed["for_you"]
+
+    with store.connect() as db:
+        for i in range(60):
+            store.message(db, "Task", identity=f"task-{i}", work={"task_id": str(i)})
+    newest = listed()
+    assert len(newest) == 60 and all(item["id"] != "plan" for item in newest)
+    store.change_conversation_thread("plan", {"pinned": True})
+    assert listed() == [*newest, {**removed, "pinned": True}]
+    store.change_conversation_thread("plan", {"pinned": False})
+    assert listed() == newest
+
+
+def test_a_phone_reads_only_through_the_conversation_it_saw(phone, home):
+    app, peer, _, send = phone
+    app.desktop.enable(peer, True)
+    app.desktop.rem = home
+    with home.store.connect() as db:
+        home.store.message(db, "Any news?", identity="ask", role="user")
+        home.store.message(db, "Checking.", identity="reply-ask")
+    [shown] = send("desktop.read", "rem.home")["value"]["conversation_threads"]
+    assert shown["latest_id"] == "reply-ask"
+    with home.store.connect() as db:
+        home.store.message(db, "Done.", identity="done", refers_to="reply-ask")
+
+    def change(**params: Any) -> dict[str, Any]:
+        result = send("desktop.action", "rem.conversation_thread", {"root_id": "ask", **params})
+        return dict(result["value"]["conversation_threads"][0])
+
+    latest = change(read=True, read_seq=shown["seq"])
+    assert latest["latest_id"] == "done"
+    assert latest["seq"] > shown["seq"] and latest["unread"]
+    # Older phones send just read. A delayed read from another phone cannot undo it.
+    assert not change(read=True)["unread"]
+    assert not change(read=True, read_seq=shown["seq"])["unread"]
+    assert change(read=False)["unread"]
+    assert not change(read=True, read_seq=latest["seq"])["unread"]
+
+
+def test_a_phone_marks_60_conversations_in_one_action_and_gets_one_updated_list(phone, home):
+    from gofer.ui import rem_chat_replies
+
+    app, peer, _, send = phone
+    app.desktop.enable(peer, True)
+    app.desktop.rem = home
+    assert send("desktop.read", "overview")["value"]["rem_conversation_reads"] is True
+    with home.store.connect() as db:
+        for i in range(60):
+            home.store.message(db, "Task", identity=f"task-{i}", work={"task_id": str(i)})
+    shown = send("desktop.read", "rem.home")["value"]["conversation_threads"]
+    reads = [{"root_id": t["id"], "read_seq": t["seq"]} for t in shown]
+    assert len(reads) == 60
+    with home.store.connect() as db:
+        home.store.message(db, "Late reply", reply_root="task-1")
+
+    with patch.object(
+        rem_chat_replies, "conversation_threads", wraps=rem_chat_replies.conversation_threads
+    ) as build:
+        result = send("desktop.action", "rem.conversation_threads.read", {"reads": reads})
+    assert result["ok"], result
+    build.assert_called_once()
+    listed = result["value"]["conversation_threads"]
+    assert len(listed) == 60
+    assert [t["id"] for t in listed if t["unread"]] == ["task-1"]
+
+
 def test_a_phone_keeps_old_pinned_conversation_threads_past_its_limit():
     """The desktop lists every pinned thread; the phone's shorter list drops unpinned ones first."""
     from gofer.devices.desktop_control import REPLY_THREADS_MAX, _conversation_threads
@@ -4136,3 +4508,129 @@ def test_a_phone_keeps_old_pinned_conversation_threads_past_its_limit():
     assert len(ids) == REPLY_THREADS_MAX
     assert ids[-3:] == ["pin0", "pin1", "pin2"]
     assert ids[:-3] == [f"t{n}" for n in range(REPLY_THREADS_MAX - 3)]
+
+
+def test_phone_edits_a_rem_task_like_the_desktop_and_a_stale_edit_is_refused(phone, home):
+    app, peer, context, send = phone
+    app.desktop.enable(peer, True)
+    app.desktop.rem = home
+    # Phones send rem.task.edit only to desktops that say so.
+    assert send("desktop.read", "overview")["value"]["rem_task_edit"] is True
+    cody = str(home.change_rems("add", {"name": "Cody"})["added"]["id"])
+    created = home.create_task(
+        {
+            "request_id": "make",
+            "title": "Weekly check",
+            "type": "research",
+            "prompt": "Look for failed builds",
+            "schedule": {"kind": "daily", "local_time": "09:00", "timezone": "UTC"},
+            "acceptance_criteria": [
+                {"id": "kept", "description": "Failures listed", "authored_by": "rem_recommended"},
+                {"id": "gone", "description": "Old line"},
+            ],
+        }
+    )["task"]
+    shown = send("desktop.read", "rem.task", {"task_id": created["id"]})["value"]
+    code = next(p for p in context["projects"] if p["name"] == "Code")
+    edit = {
+        "task_id": created["id"],
+        "expected_revision": shown["revision"],
+        "prompt": "Look for failed builds and flaky tests",
+        "criteria": ["Failures listed", "  Flaky tests named  ", ""],
+        "rem_id": cody,
+        "project_id": code["id"],
+    }
+    answer = send("desktop.action", "rem.task.edit", edit)
+    assert answer["ok"], answer
+    page = answer["value"]
+    # The answer is the task's page, at its new revision, with what the phone changed.
+    assert page["task_id"] == created["id"] and page["revision"] == shown["revision"] + 1
+    assert page["prompt"] == "Look for failed builds and flaky tests"
+    assert page["criteria"] == ["Failures listed", "Flaky tests named"]
+    assert page["rem_id"] == cody and page["project_id"] == code["id"]
+    saved = home.store.task_detail(created["id"])
+    assert saved["rem_id"] == cody and saved["project_dir"] == code["root"]
+    # A line sent back as shown keeps its ID and author; a new one is the user's.
+    assert [(c.get("id"), c["authored_by"]) for c in saved["acceptance_criteria"]][0] == (
+        "kept",
+        "rem_recommended",
+    )
+    assert saved["acceptance_criteria"][1]["authored_by"] == "user"
+    # What the phone left out stays as it was.
+    assert saved["title"] == "Weekly check" and saved["schedule"]["kind"] == "daily"
+
+    # The phone still shows the revision before that edit: refused, and nothing changes.
+    stale = send("desktop.action", "rem.task.edit", {**edit, "prompt": "Something else"})
+    assert stale == {"ok": False, "code": "conflict", "detail": module.TASK_CHANGED}
+    assert home.store.task_detail(created["id"])["revision"] == page["revision"]
+    assert send("desktop.read", "rem.task", {"task_id": created["id"]})["value"]["prompt"] == (
+        "Look for failed builds and flaky tests"
+    )
+    # Fields outside the contract never reach Rem.
+    outside = send(
+        "desktop.action",
+        "rem.task.edit",
+        {"task_id": created["id"], "expected_revision": page["revision"], "project_dir": "/etc"},
+    )
+    assert outside["ok"] is False
+    assert home.store.task_detail(created["id"])["project_dir"] == code["root"]
+
+
+def test_phone_title_edit_preserves_checks_with_identical_visible_text(phone, home):
+    app, peer, _, send = phone
+    app.desktop.enable(peer, True)
+    app.desktop.rem = home
+    prefix = "📋" * 600
+    checks = [
+        {"id": "first", "description": prefix + " failures", "authored_by": "rem_recommended"},
+        {"id": "second", "description": prefix + " warnings", "authored_by": "user"},
+        {"id": "third", "description": "Report saved", "authored_by": "user"},
+    ]
+    task = home.create_task(
+        {
+            "request_id": "make",
+            "title": "Build report",
+            "type": "research",
+            "prompt": "Look for failed builds",
+            "schedule": {"kind": "daily", "local_time": "09:00", "timezone": "UTC"},
+            "acceptance_criteria": checks,
+        }
+    )["task"]
+    shown = send("desktop.read", "rem.task", {"task_id": task["id"]})["value"]
+    assert shown["criteria"] == [prefix, prefix, "Report saved"]
+    answer = send(
+        "desktop.action",
+        "rem.task.edit",
+        {"task_id": task["id"], "expected_revision": shown["revision"], "title": "Daily report"},
+    )
+    assert answer["ok"], answer
+    saved = home.store.task_detail(task["id"])
+    assert saved["title"] == "Daily report"
+    assert saved["acceptance_criteria"] == checks
+
+
+def test_phone_new_task_sends_done_when_lines_as_the_users_criteria(phone, home):
+    app, peer, _, send = phone
+    app.desktop.enable(peer, True)
+    app.desktop.rem = home
+    send(
+        "desktop.action",
+        "rem.task.create",
+        {
+            "title": "Notes",
+            "type": "research",
+            "prompt": "Sum up the notes",
+            "schedule": {"kind": "daily", "local_time": "09:00", "timezone": "UTC"},
+            "criteria": ["A summary in Second Brain", " "],
+        },
+    )
+    [task] = [t for t in home.store.tasks() if t["title"] == "Notes"]
+    assert [(c["description"], c["authored_by"]) for c in task["acceptance_criteria"]] == [
+        ("A summary in Second Brain", "user")
+    ]
+    refused = send(
+        "desktop.action",
+        "rem.task.create",
+        {"title": "x", "type": "research", "prompt": "x", "criteria": "Not a list"},
+    )
+    assert refused["ok"] is False

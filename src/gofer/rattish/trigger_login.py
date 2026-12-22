@@ -111,7 +111,16 @@ def _launch_agent(command: list[str], label: str) -> bytes:
     )
 
 
-def _startup_script(command: list[str]) -> bytes:
+def _startup_script(command: list[str], data_dir: Path) -> bytes:
+    # WshShell.Run expands %NAME% in its command and VBS can't escape it, so a
+    # path holding % would run something other than this command.
+    if any("%" in item for item in command):
+        base = str(Path(data_dir).expanduser().resolve())
+        folder = base if "%" in base else next(item for item in command if "%" in item)
+        raise LoginEntryError(
+            "Couldn't turn on Start at login: Windows can't start Raticode from "
+            f"{folder} because its path contains %. Move it to a folder without %."
+        )
     # Running through WScript keeps a console window from opening at every login.
     line = subprocess.list2cmdline(command).replace('"', '""')
     return f'CreateObject("WScript.Shell").Run "{line}", 0, False\r\n'.encode()
@@ -120,7 +129,7 @@ def _startup_script(command: list[str]) -> bytes:
 def _render_entry(data_dir: Path) -> bytes:
     command = scheduler_command(data_dir)
     if sys.platform == "win32":
-        return _startup_script(command)
+        return _startup_script(command, data_dir)
     if sys.platform == "darwin":
         return _launch_agent(command, f"com.raticode.triggers.{_entry_id(data_dir)}")
     return _desktop_entry(command)
@@ -135,9 +144,10 @@ def set_login_enabled(data_dir: Path, enabled: bool) -> dict[str, Any]:
     path = login_entry_path(data_dir)
     try:
         if enabled:
+            content = _render_entry(data_dir)
             path.parent.mkdir(parents=True, exist_ok=True)
             with atomic_binary_output(path) as output:
-                output.write(_render_entry(data_dir))
+                output.write(content)
             if sys.platform != "win32":
                 path.chmod(0o600)
         else:

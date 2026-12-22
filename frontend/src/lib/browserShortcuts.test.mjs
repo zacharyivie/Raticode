@@ -6,7 +6,7 @@ import { BROWSER_KEYS } from "../../electron/browser-keys.js";
 import { browserChromeShortcutAction } from "./browserShortcuts.js";
 
 const require = createRequire(import.meta.url);
-const { browserShortcutAction } = require("../../electron/browser-utils.cjs");
+const { browserSessionShortcutAction, browserShortcutAction } = require("../../electron/browser-utils.cjs");
 
 const PLATFORMS = ["linux", "win32", "darwin"];
 const SHARED_ACTIONS = [
@@ -33,6 +33,36 @@ function pageInput(press) {
 function toolbarEvent(press) {
   return { key: press.key, ctrlKey: press.ctrl, metaKey: press.meta, altKey: press.alt, shiftKey: press.shift };
 }
+
+test("Browser shortcuts sharing Ctrl+K use the second key in either binding order", (t) => {
+  const entries = [
+    ["settings.open", "Ctrl+KeyK Ctrl+KeyS"],
+    ["project.open", "Mod+KeyK Mod+KeyO"],
+  ];
+  let now = 0;
+  t.mock.method(Date, "now", () => now);
+  for (const order of [entries, entries.toReversed()]) {
+    const session = { applicationKeybindings: { "file.open": "Mod+KeyO", ...Object.fromEntries(order) } };
+    const press = key => browserSessionShortcutAction(session, pageInput({ key, ctrl: true }), "linux");
+    assert.equal(press("k"), "chord-pending");
+    assert.equal(press("s"), "command:settings.open");
+    assert.equal(press("k"), "chord-pending");
+    now += 1499;
+    assert.equal(press("o"), "command:project.open");
+    assert.equal(press("k"), "chord-pending");
+    assert.equal(press("Control"), "");
+    assert.equal(press("s"), "command:settings.open");
+    assert.equal(press("k"), "chord-pending");
+    now += 1500;
+    assert.equal(press("o"), "command:file.open");
+    assert.equal(press("k"), "chord-pending");
+    assert.equal(press("x"), "");
+    assert.equal(press("o"), "command:file.open");
+    assert.equal(press("k"), "chord-pending");
+    assert.equal(press("l"), "focus-location");
+    assert.equal(press("o"), "command:file.open");
+  }
+});
 
 test("Alt+Left and Alt+Right go back and forward in a focused web page", () => {
   // Electron's input.key is KeyboardEvent.key, so arrows arrive as "ArrowLeft", not "left".

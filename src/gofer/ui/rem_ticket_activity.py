@@ -50,8 +50,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS kanban_comments_dedupe
 """
 
 
-def _clip(text: Any, limit: int) -> str:
-    value = str(text or "").strip()
+def clip(text: Any, limit: int, *, strip: bool = True) -> str:
+    """``text`` cut to ``limit`` characters, ending in an ellipsis when it was longer.
+
+    Surrounding white space is trimmed first unless ``strip`` is False.
+    """
+    value = str(text or "")
+    if strip:
+        value = value.strip()
     return value if len(value) <= limit else value[: limit - 1].rstrip() + "…"
 
 
@@ -60,7 +66,7 @@ def split_text(text: Any) -> tuple[str, str]:
     value = str(text or "").strip()
     if len(value) <= BODY_CHARS:
         return value, ""
-    return completion_recap(value), _clip(value, DETAIL_CHARS)
+    return completion_recap(value), clip(value, DETAIL_CHARS)
 
 
 # Rem's tickets -------------------------------------------------------------------------------
@@ -92,11 +98,11 @@ def add_comment(
         "at": now(),
         "author": author,
         "kind": kind,
-        "title": _clip(title, 200),
-        "body": _clip(body, COMMENT_CHARS if kind == "comment" else BODY_CHARS),
+        "title": clip(title, 200),
+        "body": clip(body, COMMENT_CHARS if kind == "comment" else BODY_CHARS),
         "from": status_from,
         "to": status_to,
-        "details": _clip(details, DETAIL_CHARS),
+        "details": clip(details, DETAIL_CHARS),
         "checks": (checks or [])[:30],
         **{k: str(v) for k, v in (links or {}).items() if v},
     }
@@ -157,7 +163,7 @@ def run_checks(run: dict[str, Any] | None) -> list[dict[str, Any]]:
     for criterion in run.get("criteria") or []:
         name = names.get(criterion.get("id"))
         if name:
-            checks.append({"name": _clip(name, 300), "result": str(criterion.get("result") or "")})
+            checks.append({"name": clip(name, 300), "result": str(criterion.get("result") or "")})
     return checks
 
 
@@ -297,7 +303,7 @@ def block_reason(run: dict[str, Any] | None, at: datetime | None = None) -> tupl
         body = "The review left these checks unresolved: " + "; ".join(failed[:6])
         if len(failed) > 6:
             body += f"; and {len(failed) - 6} more"
-        return "Review checks failed", body, _clip(run.get("review_feedback"), DETAIL_CHARS)
+        return "Review checks failed", body, clip(run.get("review_feedback"), DETAIL_CHARS)
     stop = str(run.get("stop_reason") or "")
     if stop:
         return "Task stopped", stop, ""
@@ -338,7 +344,7 @@ def transition_entry(
             return {
                 "title": "Moved back to In progress: changes requested",
                 "body": body,
-                "details": _clip((run or {}).get("review_feedback"), DETAIL_CHARS),
+                "details": clip((run or {}).get("review_feedback"), DETAIL_CHARS),
                 "checks": run_checks(run),
             }
         same_run = run is not None and run.get("id") == ticket.get("run_id")

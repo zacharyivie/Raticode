@@ -19,9 +19,12 @@ import pytest
 from gofer.core.usage_ledger import record_rem_call
 from gofer.ui import rem_research_start as research_start
 from gofer.ui.rem_home import RemHome
+from gofer.ui.rem_home_models import Recipe
+from gofer.ui.rem_home_store import RemHomeStore, with_internals
 from gofer.ui.rem_kanban import read_tickets
 from gofer.ui.rem_worker_background import CONTEXT_USAGE_FILE, run_folder
 from tests.helpers.git import git
+from tests.unit.test_rem_home import recipe
 from tests.unit.test_rem_kanban import add, tick, wait_for
 from tests.unit.test_rem_kanban import board as board
 from tests.unit.test_rem_self_work_windows import Clock
@@ -45,7 +48,10 @@ def research(home: RemHome, title: str) -> list[dict[str, Any]]:
             "AND json_extract(t.body, '$.title')=? ORDER BY json_extract(r.body, '$.created_at')",
             (title,),
         ).fetchall()
-    return [{**json.loads(run), "task": json.loads(task)} for run, task in rows]
+        # Whole runs: traces and config are kept beside each body.
+        return [
+            {**with_internals(db, json.loads(run)), "task": json.loads(task)} for run, task in rows
+        ]
 
 
 def save_report(home: RemHome, run_id: str, path: Path) -> None:
@@ -174,6 +180,62 @@ def test_a_project_without_dev_records_head_and_one_outside_git_records_nothing(
     plain = tmp_path / "plain"
     plain.mkdir()
     assert research_start.project_commit(str(plain)) == ("", "")
+
+
+def test_the_last_report_is_the_newest_finished_run_of_the_same_project_and_angle(tmp_path):
+    store = RemHomeStore(tmp_path / "data")
+    target = str(tmp_path / "project")
+    reports = {name: tmp_path / f"{name}.html" for name in ("old", "last", "angle", "running")}
+    for path in reports.values():
+        path.write_text("<html><body>Findings</body></html>")
+    item = Recipe.model_validate(recipe(tmp_path, title="Features", type="research"))
+
+    def stored(db: Any, n: int, angle: Any, report: str | None, **fields: Any) -> None:
+        run = store.add_run(db, task, f"research:{n}", {}, announce=False)
+        started = {"kind": "research", "target": target, "commit": f"commit-{n}"}
+        run.update(
+            {
+                "state": "succeeded",
+                "self_work": {**started, **({"angle": angle} if angle is not None else {})},
+                "created_at": f"2026-11-{n:02d}T10:00:00+00:00",
+                "started_at": f"2026-11-{n:02d}T10:05:00+00:00",
+                "artifacts": [{"path": str(reports[report]), "superseded": False}]
+                if report
+                else [],
+                "worker_traces": [{"id": "t", "output": "x" * 1000}],
+                **fields,
+            }
+        )
+        store.put(db, "runs", run)
+
+    with store.connect() as db:
+        task = store.add_task(db, item)
+        # From before angles were recorded: it matches on its title.
+        stored(db, 1, None, "old", recipe=item.model_dump())
+        stored(db, 2, 0, "last")
+        stored(db, 3, 1, "angle")
+        # Newer, but still running, or its report was replaced, or it saved none.
+        stored(db, 4, 0, "running", state="executing")
+        stored(db, 5, 0, "running", state="paused")
+        stored(db, 6, 0, None)
+        superseded = {"path": str(reports["running"]), "superseded": True}
+        stored(db, 7, 0, None, artifacts=[superseded])
+    with store.read() as db:
+        last = research_start.last_report(db, target, 0, "Features")
+        angle = research_start.last_report(db, target, 1, "Features")
+        legacy = research_start.last_report(db, target, 2, "Features")
+        elsewhere = research_start.last_report(db, f"{target}-other", 0, "Features")
+    assert last == {
+        "report": str(reports["last"]),
+        "commit": "commit-2",
+        "started_at": "2026-11-02T10:05:00+00:00",
+    }
+    assert angle is not None and angle["report"] == str(reports["angle"])
+    assert legacy is not None and legacy["report"] == str(reports["old"])
+    assert legacy["commit"] == "commit-1"
+    assert elsewhere is None
+    text = research_start.brief("commit-9", last, [], "dev")
+    assert f"the last report, {reports['last']}, and the commits on dev after commit-2" in text
 
 
 def ticket(number: int, status: str, days: float, **fields: Any) -> dict[str, Any]:

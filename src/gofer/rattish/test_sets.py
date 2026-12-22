@@ -58,6 +58,7 @@ from gofer.rattish.run_service import (
     process_start_token,
     run_rattish_file,
 )
+from gofer.rattish.run_usage import format_usd
 from gofer.rattish.runtime import NodeHandlerRegistry
 from gofer.rattish.storage import registered_source_root
 from gofer.subscriptions.base import Subscription
@@ -645,14 +646,6 @@ def estimate_sentence(totals: Mapping[str, Any], cases: Sequence[Mapping[str, An
         f"{count} {noun} make {call_text}{rem_text}. The dollar cost is unknown until a test "
         "run reports it; subscription CLIs such as Codex don't report dollars."
     )
-
-
-def format_usd(value: float) -> str:
-    if value == 0:
-        return "$0"
-    if value < 0.01:
-        return f"${value:.4f}"
-    return f"${value:.2f}"
 
 
 def _selected_cases(

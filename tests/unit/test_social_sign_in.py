@@ -35,20 +35,7 @@ from gofer.social.signin import (
     sign_in_info,
 )
 from gofer.ui.headless import agent_request_refusal
-
-
-class FakeSecrets:
-    def __init__(self) -> None:
-        self.values: dict[str, str] = {}
-
-    def get(self, account: str) -> str | None:
-        return self.values.get(account)
-
-    def put(self, account: str, value: str) -> None:
-        self.values[account] = value
-
-    def delete(self, account: str) -> None:
-        self.values.pop(account, None)
+from tests.helpers.stand_ins import MemorySecrets, free_port
 
 
 class FakeHttp:
@@ -85,12 +72,12 @@ class Browser:
 
 
 @pytest.fixture
-def secrets() -> FakeSecrets:
-    return FakeSecrets()
+def secrets() -> MemorySecrets:
+    return MemorySecrets()
 
 
 @pytest.fixture
-def service(tmp_path: Path, secrets: FakeSecrets) -> SocialService:
+def service(tmp_path: Path, secrets: MemorySecrets) -> SocialService:
     return SocialService(tmp_path / "data", secrets=secrets)
 
 
@@ -110,12 +97,6 @@ def manager(service: SocialService, http: FakeHttp, browser: Browser) -> Iterato
     service._sign_ins = manager
     yield manager
     manager.cancel_all()
-
-
-def free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
 
 
 def port_of(session: dict[str, Any]) -> int:

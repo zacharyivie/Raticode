@@ -1,12 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiUrl } from "./api";
+import { CLI_PROVIDER_IDS, PROVIDER_NAMES } from "./providerNames.js";
 
-// Names only: availability, preferences and model catalogs come from the host.
-const PROVIDERS = [
-  ["codex", "Codex"], ["claude_code", "Claude Code"], ["cursor", "Cursor"],
-  ["copilot", "GitHub Copilot"], ["opencode", "OpenCode"],
-  ["antigravity", "Antigravity"], ["grok", "Grok"],
-];
 const snapshots = new WeakMap();
 // Matches the host's CAPABILITY_CACHE_SECONDS: younger catalogs are reused as is.
 const PROVIDER_CACHE_MS = 5 * 60 * 1000;
@@ -27,12 +22,21 @@ export function providersCheckedAt(providers) {
 function cachedProviders() {
   const cached = snapshots.get(window);
   if (cached?.host === apiUrl("/")) return cached.providers;
-  return PROVIDERS.map(([id, displayName]) => ({
-    id, displayName, models: [], discoveryStatus: "pending", settingsPending: true,
+  // Names only until the host answers: availability, preferences and model catalogs come from it.
+  return CLI_PROVIDER_IDS.map((id) => ({
+    id, displayName: PROVIDER_NAMES[id], models: [], discoveryStatus: "pending", settingsPending: true,
   }));
 }
 
-export function useProviderSettingsCapabilities(open) {
+// Pickers wait only for this host's first snapshot. The Settings refresh button
+// stays busy until the individual checks finish, even with a usable catalog.
+export function providerPickerState({ capabilities = [], error, refresh }) {
+  const pending = capabilities.some(item => item.settingsPending);
+  return { capabilities: pending ? [] : capabilities, loading: pending && !error, error, refresh };
+}
+
+// reloadKey reads the snapshot again when it changes, such as a thread chat's project.
+export function useProviderSettingsCapabilities(open, reloadKey = "") {
   const [capabilities, setCapabilities] = useState(cachedProviders);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -88,7 +92,11 @@ export function useProviderSettingsCapabilities(open) {
         publish();
       }));
     } catch (failure) {
-      if (current()) setError(failure.message || "Could not refresh providers");
+      if (current()) {
+        // A failed snapshot can supersede checks we just cancelled.
+        setCapabilities(cachedProviders());
+        setError(failure.message || "Could not refresh providers");
+      }
     } finally {
       if (current()) setLoading(false);
     }
@@ -103,7 +111,7 @@ export function useProviderSettingsCapabilities(open) {
       abortRef.current?.abort();
       window.removeEventListener("raticode:providers-changed", reload);
     };
-  }, [open, load]);
+  }, [open, load, reloadKey]);
 
   return { capabilities, loading, error, refresh: () => load(true) };
 }

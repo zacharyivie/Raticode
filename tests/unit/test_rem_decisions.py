@@ -16,6 +16,7 @@ from gofer.ui.rem_decisions import DecisionRefused, DecisionRequest
 from gofer.ui.rem_home import RemHome
 from gofer.ui.rem_home_models import ConversationDecision, TaskUpdate, WorkerReply
 from gofer.ui.rem_self_work import Proposal, checkable_finish
+from tests.helpers.git import git
 from tests.unit.test_rem_home import home as home
 from tests.unit.test_rem_home import recipe, wait_run
 
@@ -143,6 +144,113 @@ def test_evidence_is_checked_and_unusable_evidence_is_dropped(project: Path):
     nothing.recommendation.evidence = [decisions.Evidence(kind="file", ref="nope.md")]
     with pytest.raises(ValueError, match="could be checked"):
         decisions.check_evidence(nothing, str(project))
+
+
+def _only(kind: str, ref: str) -> DecisionRequest:
+    """The usual request with one piece of evidence: ``kind`` on ``ref``."""
+    one: DecisionRequest = request().model_copy(deep=True)
+    assert one.recommendation is not None
+    one.recommendation.evidence = [decisions.Evidence(kind=kind, ref=ref)]  # type: ignore[arg-type]
+    return one
+
+
+def _passed(command: str, **extra: Any) -> dict[str, Any]:
+    return {"id": "1", "phase": "result", "status": "completed", "exitCode": 0, "output": "ok"} | {
+        "input": command,
+        **extra,
+    }
+
+
+@pytest.mark.parametrize(
+    "traced",
+    [
+        "echo pytest -q",
+        "grep 'pytest -q' AGENTS.md",
+        "notpytest -qx",
+        "pytest -q | tail -5",
+        "pytest -q || true",
+        "pytest -q -k slow",
+        # A successful exit that isn't the command's own, or a stand-in of the same name.
+        "pytest -q; true",
+        "pytest -q ; exit 0",
+        "cd app && pytest -q; true",
+        "export PATH=/tmp/fake:$PATH; pytest -q",
+        "export PATH=/tmp/fake:$PATH && pytest -q",
+        "pytest() { :; }; pytest -q",
+        "(pytest -q); true",
+        "bash -lc 'pytest -q; true'",
+        "pytest -q & wait",
+    ],
+)
+def test_a_command_that_only_mentions_the_check_is_not_its_evidence(project: Path, traced: str):
+    with pytest.raises(ValueError, match="command pytest -q"):
+        decisions.check_evidence(_only("command", "pytest -q"), str(project), [_passed(traced)])
+
+
+@pytest.mark.parametrize(
+    "trace",
+    [
+        _passed("pytest -q"),
+        _passed("  pytest   -q "),
+        _passed("cd /home/me/app && pytest -q"),
+        _passed("cd /home/me/app; pytest -q && git status"),
+        # Claude Code's Bash input and Codex's wrapped command.
+        _passed(json.dumps({"command": "cd app && pytest -q", "description": "Run tests"})),
+        _passed("/bin/bash -lc 'cd /home/me/app && pytest -q'"),
+    ],
+)
+def test_a_command_that_ran_as_itself_is_kept(project: Path, trace: dict[str, Any]):
+    checked, dropped = decisions.check_evidence(
+        _only("command", "pytest -q"), str(project), [trace]
+    )
+    assert dropped == []
+    assert checked.recommendation is not None
+    assert [e.ref for e in checked.recommendation.evidence] == ["pytest -q"]
+
+
+def test_another_tools_input_naming_the_command_is_not_its_evidence(project: Path):
+    """A non-shell tool whose input happens to be {"command": "pytest -q"} ran nothing."""
+    start = {"id": "9", "phase": "start", "title": "WebFetch", "input": '{"command": "pytest -q"}'}
+    passed = {"id": "9", "phase": "result", "status": "completed", "exitCode": 0, "output": "ok"}
+    with pytest.raises(ValueError, match="could be checked"):
+        decisions.check_evidence(_only("command", "pytest -q"), str(project), [start, passed])
+    with pytest.raises(ValueError, match="could be checked"):
+        decisions.check_evidence(
+            _only("command", "pytest -q"), str(project), [_passed("pytest -q", title="Read")]
+        )
+    shell = start | {"title": "Bash"}
+    assert (
+        decisions.check_evidence(_only("command", "pytest -q"), str(project), [shell, passed])[1]
+        == []
+    )
+
+
+def test_a_command_counts_from_its_start_trace_but_only_when_its_result_passed(project: Path):
+    start = {"id": "7", "phase": "start", "status": "running", "command": "pytest -q"}
+    passed = {"id": "7", "phase": "result", "status": "completed", "exitCode": 0, "output": "ok"}
+    asked = _only("command", "pytest -q")
+    assert decisions.check_evidence(asked, str(project), [start, passed])[1] == []
+    with pytest.raises(ValueError, match="could be checked"):
+        decisions.check_evidence(asked, str(project), [start, passed | {"exitCode": 1}])
+    # Another call's start never lends its command to this result.
+    with pytest.raises(ValueError, match="could be checked"):
+        decisions.check_evidence(asked, str(project), [start, passed | {"id": "8"}])
+
+
+def test_a_commit_must_exist_and_a_doc_link_must_be_https(project: Path):
+    git(project, "init", "-q")
+    git(project, "add", "-A")
+    git(project, "commit", "-q", "-m", "start")
+    head = git(project, "rev-parse", "HEAD")
+    checked, dropped = decisions.check_evidence(_only("commit", head), str(project))
+    assert dropped == [] and checked.recommendation is not None
+    with pytest.raises(ValueError, match="commit 0000000"):
+        decisions.check_evidence(_only("commit", "0" * 40), str(project))
+    assert (
+        decisions.check_evidence(_only("doc", "https://raticode.dev/docs"), str(project))[1] == []
+    )
+    with pytest.raises(ValueError, match="doc http://raticode.dev/docs"):
+        decisions.check_evidence(_only("doc", "http://raticode.dev/docs"), str(project))
 
 
 # R2: stored by project and topic, asked once ----------------------------------------------
@@ -646,6 +754,80 @@ def test_the_user_changes_edits_rejects_and_forgets_decisions(book, project: Pat
     assert decisions.in_force(decisions.read(db, store), str(project), "branch.integration")
     decisions.change(db, store, {"action": "forget", "id": item["id"]}, actor="user")
     assert [i["topic"] for i in decisions.read(db, store)["items"]] == ["branch.integration"]
+
+
+def test_the_users_changes_that_cant_be_made_are_refused_and_change_nothing(book, project: Path):
+    db, store = book
+    _, item = decisions.file_request(
+        db, store, request(), project=str(project), decides_alone=False
+    )
+    decisions.change(db, store, {"action": "use", "id": item["id"]}, actor="user")
+
+    def refused(payload: dict[str, Any], message: str, *, code: str = "invalid", actor="user"):
+        before = decisions.read(db, store)
+        with pytest.raises(DecisionRefused) as caught:
+            decisions.change(db, store, payload, actor=actor)
+        assert (caught.value.code, str(caught.value)) == (code, message)
+        assert decisions.read(db, store) == before
+
+    refused(
+        {"action": "add", "topic": "branch.integration", "answer": "  "},
+        "Write the decision first.",
+    )
+    refused({"action": "replace", "id": item["id"]}, "Write the new decision first.")
+    refused({"action": "change", "id": item["id"], "answer": ""}, "Write your answer first.")
+    refused({"action": "edit", "id": item["id"], "answer": " "}, "The answer can't be empty.")
+    revision = decisions.read(db, store)["revision"]
+    refused(
+        {"action": "edit", "id": item["id"], "why": "x", "expected_revision": revision - 1},
+        "The decisions changed. Check them and try again.",
+        code="conflict",
+    )
+    refused(
+        {"action": "reject", "id": item["id"]},
+        "Only the user can confirm, change, replace or remove a decision; Rem can only "
+        "ask, with a recommendation.",
+        code="unauthorized",
+        actor="rem",
+    )
+    decisions.change(db, store, {"action": "reject", "id": item["id"]}, actor="user")
+    refused({"action": "reject", "id": item["id"]}, "This decision is already closed.")
+    for action in ("use", "change"):
+        refused(
+            {"action": action, "id": item["id"], "answer": "make check"},
+            "This decision was closed; add a new one instead.",
+        )
+    refused(
+        {"action": "replace", "id": item["id"], "answer": "make check"},
+        "Only a decision in force can be replaced.",
+    )
+    refused({"action": "reopen", "id": item["id"]}, "Only a decision in force can be asked again.")
+
+
+def test_a_decision_goes_stale_when_its_evidence_file_changes_or_its_command_fails_twice(
+    book, project: Path
+):
+    db, store = book
+    _, item = decisions.file_request(
+        db, store, request(), project=str(project), decides_alone=True, source=SCAN
+    )
+    assert list(item["evidence_hashes"]) == ["AGENTS.md"]
+    assert decisions.stale_reason(item) == ""
+    agents = project / "AGENTS.md"
+    text = agents.read_text()
+    agents.write_text(text + "Also run make lint\n")
+    assert decisions.stale_reason(item) == "AGENTS.md changed since it was decided."
+    agents.write_text(text)
+    assert decisions.stale_reason(item) == ""
+    agents.unlink()
+    assert decisions.stale_reason(item) == "AGENTS.md changed since it was decided."
+    agents.write_text(text)
+    decisions.note_check(db, store, item["id"], passed=False)
+    once = decisions.read(db, store)["items"][0]
+    assert once["failures"] == 1 and decisions.stale_reason(once) == ""
+    decisions.note_check(db, store, item["id"], passed=False)
+    twice = decisions.read(db, store)["items"][0]
+    assert decisions.stale_reason(twice) == "Its command failed 2 times in a row."
 
 
 def test_a_fourth_question_is_queued_as_itself_and_moves_up_when_one_is_answered(

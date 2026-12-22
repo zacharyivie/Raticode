@@ -34,6 +34,12 @@ export function providerPermissionDefault(provider, capability) {
   return provider === "grok" ? "cli-managed" : capability?.defaultPermissionMode || defaultPermissionMode(provider);
 }
 
+// Background voice starts a new thread with the provider's default permissions.
+// It cannot grant the CLI control over permissions on the user's behalf.
+export function needsPermissionChoice(provider, capability, mode = providerPermissionDefault(provider, capability)) {
+  return ["grok", "antigravity"].includes(provider) && mode !== "cli-managed";
+}
+
 function permissionLabel(value) {
   return value.replace(/([a-z])([A-Z])/g, "$1 $2")
     .replace(/[-_]+/g, " ")

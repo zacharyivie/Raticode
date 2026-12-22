@@ -193,6 +193,7 @@ export function actionPaletteItems({ triggersPaused = false } = {}) {
     triggersPaused
       ? { id: "action:triggers.resume", actionId: "triggers.resume", group: "Workflow", label: "Resume all triggers", keywords: ["pause"] }
       : { id: "action:triggers.pause", actionId: "triggers.pause", group: "Workflow", label: "Pause all triggers" },
+    { id: "action:search.clearHistory", actionId: "search.clearHistory", group: "Search", label: "Clear search history", keywords: ["recent searches", "forget"] },
     ...PLUGIN_DESTINATIONS.map(({ pluginId, label, description, keywords }) => ({
       id: `action:open.${pluginId}`, actionId: `open.${pluginId}`, pluginId, group: "Go to", label,
       ...(description ? { description } : {}),

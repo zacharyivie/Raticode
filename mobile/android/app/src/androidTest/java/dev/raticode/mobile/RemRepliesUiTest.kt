@@ -6,17 +6,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleOwner
-import androidx.lifecycle.LifecycleRegistry
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.raticode.mobile.live.*
 import dev.raticode.mobile.ui.RaticodeTheme
@@ -28,11 +23,42 @@ import org.junit.Test
 import java.time.OffsetDateTime
 
 /**
- * Replying to a message on the phone: the message box says which one, and the sent reply shows and finds it. Reading a
- * group's replies in the foreground marks its conversation thread read.
+ * Replying to a message on the phone: the message box says which one, and the sent reply shows and finds it.
  */
 class RemRepliesUiTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun anEditOnAnotherDeviceLeavesTheDraftInTheBox() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
+        lateinit var client: LiveClient
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = TestClients.make(app) }
+        val now = OffsetDateTime.now().toString()
+        val ask = RemMessage("ask", "user", "Check the build", now, null, RemRich.WAITING, canEdit = true)
+        val reply = RemMessage("reply", "rem", "Which build should I check?", now, null, "")
+        var home by mutableStateOf(RemHome(RemHome.WAITING, "", "", 0, listOf(reply, ask), emptyList(), editUnread = true))
+        var edit by mutableStateOf<RemRich.Edit?>(RemRich.editUnread(ask))
+        var draft by mutableStateOf("Check the Android build")
+        compose.setContent {
+            RaticodeTheme {
+                Surface(color = MaterialTheme.colorScheme.background) {
+                    Column(Modifier.fillMaxSize()) {
+                        Box(Modifier.weight(1f)) { RemConversation(client, home, onTask = {}, onThread = {}, onSuggest = {}) }
+                        RemComposer(client, home, draft, edit = edit, onEdit = { edit = it }) { draft = it }
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText(RemRich.EDITING_UNREAD).assertIsDisplayed()
+        compose.runOnIdle { home = home.copy(messages = listOf(reply, ask.copy(id = "desktop", body = "Check the Linux build"))) }
+        compose.onNodeWithText("This message was already edited or taken back. Stop editing to send a new message.").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Send").assertIsNotEnabled()
+        compose.onNodeWithTag("remComposer").assertTextContains("Check the Android build")
+        Screenshots.take("raticode-rem-late-edit.png")
+        compose.onNodeWithTag("remStopEditing").performClick()
+        compose.onNodeWithTag("remEditing").assertDoesNotExist()
+        compose.onNodeWithTag("remComposer").assertTextContains("Check the Android build")
+        compose.onNodeWithContentDescription("Send").assertIsEnabled()
+    }
 
     @Test fun repliesShowTheirMessageAndTheBoxSaysWhichOne() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
@@ -70,51 +96,57 @@ class RemRepliesUiTest {
         compose.onNodeWithText("Filler 0").assertIsDisplayed()
     }
 
-    /** The app's foreground and background, as the activity's lifecycle says. */
-    private class TestOwner : LifecycleOwner {
-        val registry = LifecycleRegistry.createUnsafe(this)
-        override val lifecycle: Lifecycle get() = registry
-    }
-
-    @Test fun readingAGroupsRepliesInTheForegroundMarksItsThreadRead() {
+    /**
+     * A self-work thread's first message has "Self-work · <objective>" above it, named as Conversations lists the thread, and
+     * tapping the line opens the conversation; a conversation self-work didn't start has none. With the `selfWorkLineShotDir`
+     * argument, the screen is saved there for review.
+     */
+    @Test fun aSelfWorkThreadsFirstMessageShowsTheObjectiveItServes() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         lateinit var client: LiveClient
         InstrumentationRegistry.getInstrumentation().runOnMainSync { client = TestClients.make(app) }
         val now = OffsetDateTime.now().toString()
-        val root = RemMessage("u-login", "user", "Fix the login", now, null, "", replies = RemReplies(2, listOf("login-1", "login-2")))
-        val replies = listOf(RemMessage("login-1", "rem", "Looking at it.", now, null, "", replyRoot = "u-login"),
-            RemMessage("login-2", "rem", "Fixed the login.", now, null, "", replyRoot = "u-login"))
-        val docs = RemMessage("u-docs", "user", "Update the docs", now, null, "", replies = RemReplies(1, listOf("docs-1")))
-        val docsReply = RemMessage("docs-1", "rem", "Updated them.", now, null, "", replyRoot = "u-docs")
-        val threads = listOf(RemConversationThread("u-login", "Fix the login", unread = true, replies = 2, updatedAt = now),
-            RemConversationThread("u-docs", "Update the docs", unread = true, replies = 1, updatedAt = now))
-        val home = RemHome("idle", "", "", 0, listOf(docs, docsReply, root) + replies, emptyList(), replies = true, replyGroups = true,
-            conversationThreads = threads)
-        val owner = TestOwner().apply { registry.currentState = Lifecycle.State.RESUMED }
-        val read = mutableListOf<String>()
+        val root = RemMessage("sw-ux", "rem", "Started Tidy the empty chat.", now, RemWork("ux", "run-ux", "", "Tidy the empty chat", state = "succeeded"), "",
+            replies = RemReplies(1, listOf("sw-ux-2")), selfWorkThread = "objective:abc", threadTitle = "Improve UX quality across Raticode")
+        val reply = RemMessage("sw-ux-2", "rem", "Started Label the search box.", now, RemWork("label", "run-label", "", "Label the search box", state = "executing"), "",
+            replyRoot = "sw-ux")
+        val other = RemMessage("sw-other", "rem", "Started Rank the backlog.", now, RemWork("rank", "run-rank", "", "Rank the backlog", state = "succeeded"), "",
+            selfWorkThread = "other:rem", threadTitle = "Other self-work")
+        val plain = RemMessage("u-plain", "user", "Plan the release", now, null, "", replies = RemReplies(1, listOf("r-plain")))
+        val plainReply = RemMessage("r-plain", "rem", "Here's the plan.", now, null, "", replyRoot = "u-plain")
+        fun home(title: String) = RemHome("idle", "", "", 0, listOf(root, reply, other, plain, plainReply), emptyList(), replies = true, replyGroups = true,
+            conversationThreads = listOf(RemConversationThread("sw-ux", title, renamed = true, replies = 1, updatedAt = now),
+                RemConversationThread("u-plain", "Plan the release", replies = 1, updatedAt = now)))
+        var shown by mutableStateOf(home("Improve UX quality"))
+        val opened = mutableListOf<String>()
         compose.setContent {
-            CompositionLocalProvider(LocalLifecycleOwner provides owner) {
-                RaticodeTheme {
-                    Surface(color = MaterialTheme.colorScheme.background) {
-                        RemConversation(client, home, onTask = {}, onThread = {}, onSuggest = {}, onThreadRead = { read.add(it) })
-                    }
+            RaticodeTheme {
+                Surface(color = MaterialTheme.colorScheme.background) {
+                    RemConversation(client, shown, onTask = {}, onThread = {}, onSuggest = {}, onOpenConversation = { opened.add(it) })
                 }
             }
         }
         compose.waitForIdle()
-        assertEquals(emptyList<String>(), read)
-        // With the app in the foreground, opening the replies marks that thread read, once.
-        compose.onNodeWithText("2 replies").performScrollTo().performClick()
+        // The user's name for the thread in Conversations, else the one self-work gave it; the user's conversation has none.
+        val lines = compose.onAllNodesWithTag("remSelfWorkLine")
+        lines.assertCountEquals(2)
+        lines[0].assertTextEquals("Self-work · Improve UX quality")
+        lines[1].assertTextEquals("Self-work · Other self-work")
+        // It sits right above its message.
+        val line = compose.onAllNodesWithTag("remSelfWorkLine")[0].fetchSemanticsNode().positionInRoot.y
+        val message = compose.onNodeWithText("Started Tidy the empty chat.").fetchSemanticsNode().positionInRoot.y
+        assert(line < message) { "the line is above its message ($line < $message)" }
+        InstrumentationRegistry.getArguments().getString("selfWorkLineShotDir")?.let { dir ->
+            val bitmap = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
+            java.io.File(dir, "phone-self-work-line.png").outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+        }
+        // Renamed in Conversations, the line follows.
+        compose.runOnIdle { shown = home("Polish Raticode") }
+        compose.onAllNodesWithTag("remSelfWorkLine")[0].assertTextEquals("Self-work · Polish Raticode")
+        // Tapping it opens the conversation.
+        compose.onAllNodesWithTag("remSelfWorkLine")[0].performClick()
         compose.waitForIdle()
-        assertEquals(listOf("u-login"), read)
-        // In the background, opening another group's replies sends nothing until the app comes back.
-        compose.runOnIdle { owner.registry.currentState = Lifecycle.State.CREATED }
-        compose.onNodeWithText("1 reply").performScrollTo().performClick()
-        compose.waitForIdle()
-        assertEquals(listOf("u-login"), read)
-        compose.runOnIdle { owner.registry.currentState = Lifecycle.State.RESUMED }
-        compose.waitForIdle()
-        assertEquals(listOf("u-login", "u-docs"), read)
+        assertEquals(listOf("sw-ux"), opened)
     }
 
     /**
@@ -166,6 +198,64 @@ class RemRepliesUiTest {
         compose.onAllNodesWithText("Finding", substring = true).assertCountEquals(0)
         compose.onNodeWithText("8 replies").assertIsDisplayed()
         shot("phone-hide-replies-closed")
+    }
+
+    /**
+     * A conversation whose replies carry 12 tasks lists the 3 heard from most recently under its first message, as short
+     * rows, and "9 more tasks", which opens the conversation; of its 12 files only those 3 tasks' show, as chips, then
+     * "9 more files". The oldest task, still working, waits in the conversation. With the `groupMoreShotDir` argument, the
+     * screen is saved there for review.
+     */
+    @Test fun aBigConversationListsItsThreeNewestTasksAndTheirFilesThenSaysHowManyMore() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
+        lateinit var client: LiveClient
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = TestClients.make(app) }
+        val now = OffsetDateTime.now().toString()
+        val tasks = (1..12).map { RemGroupTask(RemWork("t$it", "run-$it", "", "Task $it", state = if (it == 1) "executing" else "succeeded"), "card-$it") }
+        val files = (1..12).map { RemLinkedFile("file-$it.png", 48000, ChatLink.File("/work/file-$it.png", "file-$it.png"), listOf("t$it")) }
+        val ids = (1..12).map { "card-$it" }
+        val root = RemMessage("u-big", "user", "Do the big job", now, null, "", replies = RemReplies(12, ids, tasks, files))
+        val replies = tasks.map { RemMessage(it.messageId, "rem", "Started ${it.work.title}.", now, it.work, "", replyRoot = "u-big") }
+        val opened = mutableListOf<String>()
+        compose.setContent {
+            RaticodeTheme {
+                Surface(color = MaterialTheme.colorScheme.background) {
+                    RemConversation(client, RemHome("idle", "", "", 0, listOf(root) + replies, emptyList(), replies = true, replyGroups = true),
+                        onTask = {}, onThread = {}, onSuggest = {}, onOpenConversation = { opened.add(it) })
+                }
+            }
+        }
+        compose.onNodeWithTag("remMessages").performScrollToNode(hasTestTag("remGroupMoreTasks"))
+        compose.onAllNodesWithTag("remGroupTask").assertCountEquals(3)
+        listOf("Task 12", "Task 11", "Task 10").forEach { compose.onNodeWithText(it).assertExists() }
+        compose.onAllNodesWithText("Task 1").assertCountEquals(0)
+        compose.onNodeWithTag("remGroupMoreTasks").assertTextEquals("9 more tasks")
+        compose.onNodeWithTag("remMessages").performScrollToNode(hasTestTag("remGroupMoreFiles"))
+        compose.onNodeWithTag("remGroupMoreFiles").assertTextEquals("9 more files")
+        compose.onAllNodes(hasTestTag("remFileChip") and hasAnyAncestor(hasTestTag("remGroupSummary"))).assertCountEquals(3)
+        compose.onNodeWithContentDescription("file-12.png", substring = true).assertExists()
+        compose.onAllNodesWithContentDescription("file-9.png", substring = true).assertCountEquals(0)
+        val shots = InstrumentationRegistry.getArguments().getString("groupMoreShotDir")
+        if (shots != null) {
+            compose.onNodeWithTag("remMessages").performScrollToNode(hasTestTag("remGroupMoreFiles"))
+            // The first frames after a scroll can come back blank; let the screen settle.
+            compose.waitForIdle()
+            android.os.SystemClock.sleep(1000)
+            compose.waitForIdle()
+            val bitmap = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
+            java.io.File(shots, "phone-group-more.png").outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+            // The replies open with each task's card kept short.
+            compose.onNodeWithTag("remRepliesToggle").performClick()
+            compose.onNodeWithTag("remMessages").performScrollToNode(hasText("Started Task 12."))
+            compose.waitForIdle()
+            android.os.SystemClock.sleep(1000)
+            compose.waitForIdle()
+            val cards = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
+            java.io.File(shots, "phone-task-cards.png").outputStream().use { cards.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+        }
+        compose.onNodeWithTag("remMessages").performScrollToNode(hasTestTag("remGroupMoreTasks"))
+        compose.onNodeWithTag("remGroupMoreTasks").performClick()
+        assertEquals(listOf("u-big"), opened)
     }
 
     @Test fun anUnreadThreadsRepliesButtonHasADotAndSaysNew() {

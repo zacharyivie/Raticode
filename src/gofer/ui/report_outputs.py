@@ -8,10 +8,11 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 from urllib.error import URLError
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import ProxyHandler, Request, build_opener
 
 from gofer.core.http import read_response_bytes
 from gofer.core.prompt_envelope import AgentResources, McpReference
+from gofer.core.provider_usage_reports import RejectRedirects
 from gofer.ui.brain_summaries import SUMMARY_MAX_CHARS, SUMMARY_RULE, checked_summary, with_summary
 from gofer.ui.case_twins import refuse_twin
 from gofer.ui.report_links import link_warning, rewrite_links
@@ -93,14 +94,6 @@ class ReportPathError(PermissionError, ValueError):
 
 class ReportExistsError(FileExistsError, ValueError):
     """A report already exists at the requested path; reports are never replaced."""
-
-
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(
-        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
-    ) -> None:
-        # The renderer token belongs only to the configured desktop endpoint.
-        return None
 
 
 class _SlideSections(HTMLParser):
@@ -288,7 +281,9 @@ def render_pdf(content: str) -> bytes:
         {"Authorization": f"Bearer {token}", "Content-Type": "text/html; charset=utf-8"},
     )
     try:
-        with build_opener(ProxyHandler({}), _NoRedirect()).open(request, timeout=55) as response:
+        # The renderer token belongs only to the configured desktop endpoint.
+        opener = build_opener(ProxyHandler({}), RejectRedirects())
+        with opener.open(request, timeout=55) as response:
             data = read_response_bytes(response, 32 * 1024 * 1024)
     except (URLError, TimeoutError) as exc:
         raise ValueError("PDF rendering failed. Keep the desktop app open and retry.") from exc

@@ -28,9 +28,14 @@ from gofer.utils.process import run_repository_git
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 
 
+NO_AUTO_MAINTENANCE = ("-c", "maintenance.auto=false", "-c", "gc.auto=0")
+
+
 def git(cwd: Path, *args: str) -> str:
     return subprocess.run(
-        ["git", "-C", str(cwd), "-c", "commit.gpgsign=false", *args],
+        # No automatic maintenance: git runs it detached after a commit, and its
+        # objects/maintenance.lock can appear while a test lists the repository.
+        ["git", "-C", str(cwd), "-c", "commit.gpgsign=false", *NO_AUTO_MAINTENANCE, *args],
         check=True,
         capture_output=True,
         text=True,
@@ -1024,6 +1029,66 @@ def test_a_head_planted_above_a_submodules_git_folder_doesnt_hide_it(tmp_path):
 
     for name in CONTROLS:
         assert gitdir / name in limits.read_only, name
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX modes that bind root")
+def test_a_submodule_folder_the_look_cant_read_is_read_only_as_a_whole(tmp_path):
+    """An earlier turn can take the read bit off ``.git/modules/vendor``, so the next
+    turn's look doesn't find ``vendor/lib`` in it, then put the bit back and change lib's
+    config. A folder the look can't read must be read-only as a whole instead."""
+    root, _ = with_submodule(tmp_path)
+    modules = root.resolve() / ".git" / "modules"
+    gitdir = modules / "vendor" / "lib"
+    git(root, "init", "-q", "--bare", str(gitdir))
+    for folder in (gitdir.parent, modules):
+        folder.chmod(0)
+        try:
+            limits = claude_sandbox.nested_git_limits(root)
+        finally:
+            folder.chmod(0o755)
+        assert folder in limits.read_only, folder
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX modes that bind root")
+@pytest.mark.parametrize("mode", [0o000, 0o300])
+def test_a_project_folder_the_look_cant_read_is_read_only_as_a_whole(tmp_path, mode):
+    """An earlier turn can take the read bit off ``vendor`` so the next turn's look
+    doesn't find ``vendor/lib/.git``, then put the bit back and plant a hook or an
+    fsmonitor in lib's config, which the user's own git in ``vendor/lib`` runs. A folder
+    the look can't read must be read-only as a whole, and a missing one changes nothing."""
+    root = repository(tmp_path / "project")
+    lib = repository(root / "vendor" / "lib")
+    vendor = lib.parent.resolve()
+    control = claude_sandbox.nested_git_limits(root)
+    assert lib.resolve() / ".git" / "config" in control.read_only
+    vendor.chmod(mode)
+    try:
+        limits = claude_sandbox.nested_git_limits(root)
+    finally:
+        vendor.chmod(0o755)
+    assert vendor in limits.read_only
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX modes that bind root")
+@pytest.mark.parametrize("mode", [0o000, 0o300])
+def test_an_unreadable_worktrees_folder_keeps_every_linked_worktrees_admin_files(tmp_path, mode):
+    """A turn in the main checkout can take the read bit off ``.git/worktrees`` so the
+    next turn's look finds no linked worktree, then put it back and point a worktree's
+    ``commondir`` at a folder with its own hooks. Both looks must keep ``worktrees``
+    read-only as a whole instead of dropping every admin folder's protection."""
+    root = repository(tmp_path / "main")
+    git(root, "worktree", "add", "-q", str(tmp_path / "linked"))
+    worktrees = root / ".git" / "worktrees"
+    control = claude_sandbox.checkout_git_limits(root / ".git", [root])
+    assert worktrees / "linked" / "commondir" in control.read_only
+    worktrees.chmod(mode)
+    try:
+        checkout = claude_sandbox.checkout_git_limits(root / ".git", [root])
+        nested = claude_sandbox.nested_git_limits(root)
+    finally:
+        worktrees.chmod(0o755)
+    assert worktrees in checkout.read_only
+    assert worktrees.resolve() in {path.resolve() for path in nested.read_only}
 
 
 def test_a_folder_flood_refuses_the_turn_instead_of_leaving_nested_repositories_writable(

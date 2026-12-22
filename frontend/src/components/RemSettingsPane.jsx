@@ -7,8 +7,10 @@ import { useProviderSettingsCapabilities } from "../lib/useProviderSettingsCapab
 import RemPicture from "./RemPicture.jsx";
 import RatFaceIcon from "./RatFaceIcon.jsx";
 import RemStrip from "./RemStrip.jsx";
+import SettingsSkeleton from "./SettingsSkeleton.jsx";
 import { RemProfile, useRemsListing } from "./RemsSettings.jsx";
 import SelfWorkSettings from "./SelfWorkSettings.jsx";
+import FallbackProviders from "./FallbackProviders.jsx";
 import "./RemHome.css";
 // Its folding groups, controls and selects look as they do in Settings.
 import "./SettingsPopover.css";
@@ -19,7 +21,7 @@ import "./SettingsPopover.css";
 // for, models and accounts, and Remove. The pictures at the top are the same choice as the
 // chat's and the side pane's (setRemFilter), so picking Cody here shows Cody in all three.
 // Settings that apply to every Rem stay in Settings › Rem. The back arrow shows the threads.
-export default function RemSettingsPane({ onBack, onAddRem = null }) {
+export default function RemSettingsPane({ onBack, onAddRem = null, chatEnabled = true }) {
   const store = useRemHome();
   const working = useMemo(() => workingCounts(store.tasks), [store.tasks]);
   useEffect(() => connectRemHome(), []);
@@ -36,23 +38,34 @@ export default function RemSettingsPane({ onBack, onAddRem = null }) {
     <RemStrip rems={store.rems} selected={filter} shows="settings" className="rem-settings-pane-strip" replying={replyingRems(store.conversation, store.rems)} working={working}
       onSelect={setRemFilter} onAdd={onAddRem} />
     <div className="rem-settings-pane-body">
-      {rem ? <OneRem key={rem.id} rem={rem} /> : <p className="rem-settings-pane-hint" role="status">Pick a Rem above to see its settings. The chat and the side pane show the same Rem.</p>}
+      {rem ? <OneRem key={rem.id} rem={rem} chatEnabled={chatEnabled} /> : <p className="rem-settings-pane-hint" role="status">Pick a Rem above to see its settings. The chat and the side pane show the same Rem.</p>}
     </div>
   </section>;
 }
 
-function OneRem({ rem }) {
+function OneRem({ rem, chatEnabled }) {
   if (rem.default) {
     return <div className="space-y-3" data-rem="rem">
       <p className="text-[11px] text-muted">The default Rem is always named Rem. It handles everything no other Rem has, routes requests to the Rem that fits, and answers quick questions about every project. Its models and accounts are Rem&rsquo;s defaults for every Rem, in Settings › Rem.</p>
-      <SelfWorkSettings remId="rem" name="Rem" />
+      <DefaultRemFallbacks />
+      <SelfWorkSettings chatEnabled={chatEnabled} remId="rem" name="Rem" />
     </div>;
   }
-  return <AddedRem rem={rem} />;
+  return <AddedRem rem={rem} chatEnabled={chatEnabled} />;
+}
+
+// The default Rem's fallback providers, from its row of the Rems listing.
+function DefaultRemFallbacks() {
+  const { view, error, save } = useRemsListing();
+  const listed = view?.rems?.find(item => item.id === "rem") || null;
+  return <>
+    {error ? <p role="alert" className="text-xs text-red-600">{error}</p> : null}
+    {listed ? <FallbackProviders rem={listed} view={view} save={change => save("rem", change)} /> : null}
+  </>;
 }
 
 // An added Rem: its profile from the Rems listing, then its projects and self-work.
-function AddedRem({ rem }) {
+function AddedRem({ rem, chatEnabled }) {
   const providerState = useProviderSettingsCapabilities(true);
   const { view, error, save, remove } = useRemsListing();
   const listed = view?.rems?.find(item => item.id === rem.id) || null;
@@ -60,7 +73,8 @@ function AddedRem({ rem }) {
     {error ? <p role="alert" className="text-xs text-red-600">{error}</p> : null}
     {listed ? <RemProfile rem={listed} view={view} providerState={providerState} save={change => save(rem.id, change)}
       onRemove={async () => { if (await remove(rem.id)) setRemFilter(null); }} />
-      : view ? null : <p role="status" className="text-xs text-muted">Loading…</p>}
-    <SelfWorkSettings remId={rem.id} name={rem.name} />
+      : view ? null : <SettingsSkeleton label="Loading…" rows={2} />}
+    {listed ? <FallbackProviders rem={listed} view={view} save={change => save(rem.id, change)} /> : null}
+    <SelfWorkSettings chatEnabled={chatEnabled} remId={rem.id} name={rem.name} />
   </div>;
 }

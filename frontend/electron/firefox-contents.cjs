@@ -12,6 +12,7 @@ const crypto = require("node:crypto");
 const { EventEmitter } = require("node:events");
 const { FALLBACK_VIEW, STATE_WORLD, StreamTab, clampView } = require("./stream-tab.cjs");
 const { mediaPageHook } = require("./browser-media.cjs");
+const { delay } = require("./browser-utils.cjs");
 
 const FRAME_QUALITY = 0.82;
 // Frame pacing: fast while the user or the page is active, slow when idle.
@@ -854,10 +855,6 @@ function createDebuggerShim(contents) {
     }
   };
   return shim;
-}
-
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 module.exports = {

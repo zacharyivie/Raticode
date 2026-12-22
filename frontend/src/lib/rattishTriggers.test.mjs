@@ -10,12 +10,13 @@ import {
   draftFromTrigger,
   emptyTriggerDraft,
   fileChangeLabel,
-  formatRunTime,
   formatRunTimeInput,
   isProblemStatus,
   modelNoticeText,
   modelNoticeTitle,
   modelNotices,
+  needsYouHeading,
+  needsYouItems,
   parseDailyLimit,
   parseRunTime,
   pauseSummary,
@@ -23,6 +24,7 @@ import {
   statusLabel,
   triggerBodyFromDraft,
   triggerConfirmText,
+  triggerFocusRequest,
   triggerDetail,
   triggerPolicyText,
   triggerTitle,
@@ -248,7 +250,6 @@ test("the Time limit reads like 2h or 1h30m, starts at 6 hours, and empty means 
   assert.throws(() => parseRunTime("30"), /must look like 30m/);
   assert.throws(() => parseRunTime("2 weeks"), /unknown unit/);
   assert.throws(() => parseRunTime("31d"), /at most 30 days/);
-  assert.equal(formatRunTime(7 * 3600 + 12 * 60), "7 h 12 min");
   assert.equal(formatRunTimeInput(5400), "1h30m");
 
   const fresh = emptyTriggerDraft("webhook");
@@ -287,4 +288,18 @@ test("the usage limit switch is on by default and sent only when it changes", ()
   assert.doesNotMatch(triggerPolicyText(saved), /usage limit/);
   assert.equal(statusLabel("waiting"), "Waiting for usage limit");
   assert.equal(isProblemStatus("waiting"), false);
+});
+
+test("triggers that aren't starting: heading, paused list and what Open asks the Studio for", () => {
+  assert.equal(needsYouHeading(1), "1 trigger isn't starting");
+  assert.equal(needsYouHeading(2), "2 triggers aren't starting");
+  assert.deepEqual(needsYouItems({ pause: { paused: true }, needsYou: [{ triggerId: "a" }] }), []);
+  assert.deepEqual(needsYouItems({ pause: { paused: false }, needsYou: [{ triggerId: "a" }] }), [{ triggerId: "a" }]);
+  assert.deepEqual(needsYouItems({}), []);
+  assert.deepEqual(
+    triggerFocusRequest({ workflowId: "w", triggerId: "t", reason: "unapproved" }),
+    { workflowId: "w", triggerId: "t", review: true },
+  );
+  assert.equal(triggerFocusRequest({ workflowId: "w", triggerId: "t", reason: "changed_in_run" }).review, true);
+  assert.equal(triggerFocusRequest({ workflowId: "w", triggerId: "t", reason: "daily_limit" }).review, false);
 });

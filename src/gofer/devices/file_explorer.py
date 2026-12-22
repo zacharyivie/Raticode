@@ -28,10 +28,14 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from gofer.devices.desktop_control import _HIDDEN, Refused
 from gofer.devices.files import MAX_FILE
+from gofer.utils.atomic_output import open_folder_below
+
+if TYPE_CHECKING:
+    from gofer.ui.rem_home import SensitivePlaces
 
 ACTIONS = frozenset({"files.open"})
 ENTRY_LIMIT = 1000
@@ -101,15 +105,10 @@ def _folder(root: str, names: list[str], missing: str = MISSING) -> Iterator[int
     except OSError:
         raise Refused("not_found", "This project's folder is missing on your computer.") from None
     try:
-        for name in names:
-            try:
-                child = os.open(
-                    name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor
-                )
-            except OSError:
-                raise Refused("not_found", missing) from None
-            os.close(descriptor)
-            descriptor = child
+        descriptor = open_folder_below(descriptor, names)
+    except OSError:
+        raise Refused("not_found", missing) from None
+    try:
         yield descriptor
     finally:
         os.close(descriptor)
@@ -130,10 +129,19 @@ def _shown(name: str) -> bool:
     )
 
 
-def _sensitive(path: Path, root: str, data_dir: Path | None) -> bool:
+def _sensitive(
+    path: Path, root: str, data_dir: Path | None, places: SensitivePlaces | None = None
+) -> bool:
     from gofer.ui.rem_home import sensitive_path
 
-    return sensitive_path(path, data_dir, opened=Path(root).resolve())
+    return sensitive_path(path, data_dir, opened=Path(root).resolve(), places=places)
+
+
+def _places(data_dir: Path | None) -> SensitivePlaces:
+    """The protected places, built once for a listing's files."""
+    from gofer.ui.rem_home import SensitivePlaces
+
+    return SensitivePlaces.build(data_dir)
 
 
 def listing(root: str, names: list[str], data_dir: Path | None = None) -> dict[str, Any]:
@@ -143,6 +151,7 @@ def listing(root: str, names: list[str], data_dir: Path | None = None) -> dict[s
     # phone, so they are left out and only counted.
     hidden = 0
     base = Path(root).resolve().joinpath(*names)
+    places: SensitivePlaces | None = None
     with _folder(root, names) as descriptor:
         try:
             scanned = list(os.scandir(descriptor))
@@ -173,7 +182,8 @@ def listing(root: str, names: list[str], data_dir: Path | None = None) -> dict[s
             }
             if kind == "file":
                 entry["size"] = info.st_size
-                if _sensitive(base / item.name, root, data_dir):
+                places = places or _places(data_dir)
+                if _sensitive(base / item.name, root, data_dir, places):
                     entry["locked"] = True
             entries.append(entry)
     entries.sort(key=lambda e: (e["type"] != "folder", e["name"].casefold(), e["name"]))
@@ -220,15 +230,15 @@ def _file(
 def _decode(data: bytes, complete: bool) -> str | None:
     """Text from the start of a file, or None when it looks binary."""
     if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        try:
-            text = data.decode("utf-16")
-        except UnicodeDecodeError:
-            # A cut in the middle of a character; drop the last unit.
+        # A stray odd byte at the end is dropped first; a cut surrogate pair then
+        # loses its first half, one more 2-byte unit.
+        whole = len(data) - len(data) % 2
+        for end in (len(data), whole, whole - 2):
             try:
-                text = data[: len(data) - (len(data) % 2) - 2].decode("utf-16")
+                return data[:end].decode("utf-16")
             except UnicodeDecodeError:
-                return None
-        return text
+                continue
+        return None
     if b"\0" in data[:SNIFF]:
         return None
     decoder = codecs.getincrementaldecoder("utf-8")("strict")

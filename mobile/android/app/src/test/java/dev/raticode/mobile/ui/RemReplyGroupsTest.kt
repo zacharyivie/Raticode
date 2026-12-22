@@ -1,6 +1,7 @@
 package dev.raticode.mobile.ui
 
 import dev.raticode.mobile.live.RemGroupTask
+import dev.raticode.mobile.live.RemLinkedFile
 import dev.raticode.mobile.live.RemMessage
 import dev.raticode.mobile.live.RemReplies
 import dev.raticode.mobile.live.RemSelfWork
@@ -52,6 +53,34 @@ class RemReplyGroupsTest {
         val group = rows.filterIsInstance<GroupRow>().single()
         assertEquals(listOf(task), group.tasks)
         assertEquals("root", ReplyGroups(listOf(message("done", root = "root")), listOf(root)).keyOf("done"))
+    }
+
+    @Test fun aRootListsItsThreeNewestOtherTasksAndOnlyTheirFiles() {
+        // The desktop lists the task heard from most recently last; the oldest still works.
+        val tasks = (1..7).map { RemGroupTask(RemWork("t$it", "run", "w", "Task $it", state = if (it == 1) "executing" else "succeeded")) }
+        fun file(name: String, vararg taskIds: String) = RemLinkedFile(name, 1, dev.raticode.mobile.live.ChatLink.File("/$name", name), taskIds.toList())
+        val files = listOf(file("old.png", "t1"), file("shared.png", "t2", "t6"), file("t5.log", "t5"), file("t6.png", "t6"), file("t7.png", "t7"),
+            file("answer.html"), file("own.png", "own"))
+        val own = RemGroupTask(RemWork("own", "run", "w", "Own", state = "executing"))
+        val root = message("root", work = RemWork("own", "run", "w", "Own"))
+        val preview = GroupPreview.of(root, listOf(own) + tasks, files)
+        // The root's own task shows on its card, not here; the newest first.
+        assertEquals(listOf("t7", "t6", "t5"), preview.tasks.map { it.work.taskId })
+        assertEquals(4, preview.moreTasks)
+        // Those tasks' files, the root's own task's and Rem's own answers', not the older tasks'.
+        assertEquals(listOf("shared.png", "t5.log", "t6.png", "t7.png", "answer.html", "own.png"), preview.files.map { it.name })
+        assertEquals(1, preview.moreFiles)
+        // At most the newest 6 of them.
+        val many = (1..9).map { file("f$it.png", "t7") }
+        assertEquals((4..9).map { "f$it.png" }, GroupPreview.of(message("x"), tasks, many).files.map { it.name })
+        assertEquals("7 more tasks", GroupPreview.moreTasks(7))
+        assertEquals("1 more task", GroupPreview.moreTasks(1))
+        assertEquals("4 more files", GroupPreview.moreFiles(4))
+        assertEquals("1 more file", GroupPreview.moreFiles(1))
+        // Few enough shows them all, with nothing more.
+        val few = GroupPreview.of(message("x"), tasks.take(2), files.take(1))
+        assertEquals(listOf("t2", "t1"), few.tasks.map { it.work.taskId })
+        assertEquals(0, few.moreTasks + few.moreFiles)
     }
 
     @Test fun aChatFilteredToOneRemKeepsItsRepliesInTheirGroupWithEveryRemsReplies() {
@@ -117,5 +146,23 @@ class RemReplyGroupsTest {
         assertEquals("1 reply", repliesLabel(1, open = false))
         assertEquals("4 replies", repliesLabel(4, open = false))
         assertEquals("Hide replies", repliesLabel(4, open = true))
+    }
+
+    /** A self-work thread's first message has its thread's line above it, so it starts a run: its picture and no rule. */
+    @Test fun aSelfWorkThreadsFirstMessageAfterAnotherOfRemsStartsARun() {
+        val note = message("note")
+        val root = message("sw").copy(selfWorkThread = "other:rem", threadTitle = "Other self-work")
+        val plain = message("plain")
+        val rows = remRows(listOf(note, root, plain), grouped = true).filterIsInstance<MessageRow>().associateBy { it.message.id }
+        assertTrue(rows.getValue("sw").first)
+        assertFalse(rows.getValue("sw").follows)
+        // Without the key, the same message carries on the run before it.
+        assertFalse(rows.getValue("plain").first)
+        assertTrue(rows.getValue("plain").follows)
+        // A root with replies does the same.
+        val group = remRows(listOf(note, root.copy(replies = RemReplies(1, listOf("r"))), message("r", root = "sw")), grouped = true)
+            .filterIsInstance<GroupRow>().single()
+        assertTrue(group.first)
+        assertFalse(group.follows)
     }
 }

@@ -10,7 +10,6 @@ import errno
 import json
 import logging
 import os
-import socket
 import stat
 import sys
 import threading
@@ -26,6 +25,7 @@ from gofer.cli.client import AGENT_SESSION_ENVS, CLI_BACKEND_DOCS_URL, ExitCode
 from gofer.cli.main import app
 from gofer.ui import headless
 from gofer.utils.paths import DATA_DIR_ENV
+from tests.helpers.stand_ins import free_port
 
 runner = CliRunner()
 
@@ -54,12 +54,6 @@ def desktop_lock(tmp_path: Path):
     descriptor = headless.hold_backend_lock(data_dir, kind="desktop")
     yield data_dir
     headless.release_backend_lock(descriptor)
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
 
 
 def _api_error(data_dir: Path, endpoint: str) -> tuple[int, str]:
@@ -100,7 +94,7 @@ def test_cli_errors_name_the_desktop_app_instead_of_serve_headless(
     desktop_lock: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("RATICODE_TOKEN", "t" * 32)
-    code, message = _api_error(desktop_lock, f"http://127.0.0.1:{_free_port()}")
+    code, message = _api_error(desktop_lock, f"http://127.0.0.1:{free_port()}")
     assert code == ExitCode.UNREACHABLE
     assert "The Raticode desktop app is running with the data folder" in message
     assert str(desktop_lock) in message
@@ -146,7 +140,7 @@ def test_cli_errors_stay_as_they_were_without_a_live_desktop_lock(
     # The record stays after the app quits (or crashes) but means nothing without the lock.
     assert headless.backend_record_path(data_dir).exists()
     assert headless.backend_lock_holder(data_dir) is None
-    _, message = _api_error(data_dir, f"http://127.0.0.1:{_free_port()}")
+    _, message = _api_error(data_dir, f"http://127.0.0.1:{free_port()}")
     assert "Raticode serve --headless" in message and "desktop app" not in message
 
     # A held lock whose record names a process that is gone isn't the desktop app.
@@ -157,7 +151,7 @@ def test_cli_errors_stay_as_they_were_without_a_live_desktop_lock(
             json.dumps({"kind": "desktop", "pid": 2**22 + 7}),
         )
         assert headless.backend_lock_holder(data_dir) == "unknown"
-        _, message = _api_error(data_dir, f"http://127.0.0.1:{_free_port()}")
+        _, message = _api_error(data_dir, f"http://127.0.0.1:{free_port()}")
         assert "Raticode serve --headless" in message and "desktop app" not in message
     finally:
         headless.release_backend_lock(descriptor)

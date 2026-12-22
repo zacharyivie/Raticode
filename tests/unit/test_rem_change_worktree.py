@@ -25,6 +25,7 @@ from gofer.ui.rem_home_worktree import (
     drop_unused_worktree,
     ensure_worktree,
     plan_landing_worktree,
+    release_worktree,
     reusable_landing_worktree,
 )
 from tests.unit.test_rem_home import home, recipe, wait_run  # noqa: F401
@@ -144,6 +145,43 @@ def test_the_change_worktree_starts_from_local_dev_not_the_checkouts_head(tmp_pa
     assert plan_landing_worktree(run, "no-such-branch") is None
 
 
+def test_review_retry_after_an_unused_worktree_was_removed_gets_a_new_one(
+    home: RemHome,  # noqa: F811
+    tmp_path: Path,
+):
+    project = project_repository(tmp_path)
+    git(project, "branch", "trunk", "dev")
+    home.configure({"provider": "codex", "resources": thread_defaults(tmp_path)})
+    decide_branch(home, project, "trunk")
+    seen: list[tuple[Path, str]] = []
+
+    async def source(**options: Any):
+        root = Path(options["working_dir"])
+        seen.append((root, git(root, "rev-parse", "HEAD")))
+        if options["workflow"]["remManagedTask"]["readOnly"]:
+            if len(seen) == 2:
+                raise RuntimeError("Review interrupted")
+            for event in passing_review():
+                yield event
+            return
+        yield shell("pytest")
+        yield {"type": "final", "message": {"body": "Checked the existing change."}}
+
+    home.source = source
+    task = home.create_task({"request_id": "create", **recipe(project)})["task"]
+    stopped = wait_run(home, task["id"], {"blocked"})
+    worktree, base = seen[0]
+    assert stopped["worktree"] is None and not worktree.exists()
+    # Another worker landed the original change before the retry.
+    git(project, "update-ref", "refs/heads/trunk", "test")
+    home.edit_task(task["id"], {"request_id": "retry"}, "run")
+    retried = wait_run(home, task["id"], {"succeeded", "blocked"})
+    tip = git(project, "rev-parse", "trunk")
+    assert tip != base
+    assert seen == [(worktree, base), (worktree, base), (worktree, tip)]
+    assert retried["state"] == "succeeded", retried
+
+
 def test_an_unlanded_worktree_is_reused_and_an_unused_one_removed(tmp_path: Path):
     project = project_repository(tmp_path)
     run = {"id": "0123456789abcdef", "recipe": {"project_dir": str(project), "title": "Thing"}}
@@ -164,6 +202,84 @@ def test_an_unlanded_worktree_is_reused_and_an_unused_one_removed(tmp_path: Path
     assert not drop_unused_worktree(planned) and checkout.is_dir()
     git(tmp_path / "dev-home", "merge", "-q", "--ff-only", "thing")
     assert not reusable_landing_worktree(planned, "dev")
+
+
+def made_worktree(tmp_path: Path, title: str = "Thing") -> tuple[Path, dict[str, str]]:
+    """A project and a fresh change worktree for it, made the way Raticode makes one."""
+    project = project_repository(tmp_path)
+    run = {"id": "0123456789abcdef", "recipe": {"project_dir": str(project), "title": title}}
+    planned = plan_landing_worktree(run, "dev")
+    assert planned is not None and ensure_worktree(planned) == "new"
+    return project, planned
+
+
+def test_release_keeps_the_worktree_and_its_changes_when_their_commit_fails(tmp_path: Path):
+    project, planned = made_worktree(tmp_path)
+    checkout = Path(planned["checkout"])
+    (checkout / "unsaved.txt").write_text("the worker's change\n")
+    # Another git process holds the worktree's index, so ``git add`` can't stage anything.
+    lock = Path(git(checkout, "rev-parse", "--absolute-git-dir")) / "index.lock"
+    lock.write_text("")
+
+    text = release_worktree(planned, "Thing")
+
+    assert "couldn't commit" in text and str(checkout) in text and planned["branch"] in text
+    assert checkout.is_dir()
+    assert (checkout / "unsaved.txt").read_text() == "the worker's change\n"
+    assert (
+        git(project, "rev-parse", "--verify", f"refs/heads/{planned['branch']}") == planned["base"]
+    )
+    assert str(checkout) in git(project, "worktree", "list", "--porcelain")
+    lock.unlink()
+
+
+@pytest.mark.parametrize("change", ["untracked", "edited", "moved"])
+def test_a_changed_worktree_is_not_dropped(tmp_path: Path, change: str):
+    project, planned = made_worktree(tmp_path)
+    checkout = Path(planned["checkout"])
+    if change == "untracked":
+        (checkout / "new.txt").write_text("new\n")
+    elif change == "edited":
+        (checkout / "README.md").write_text("changed\n")
+    else:
+        (checkout / "work.txt").write_text("work\n")
+        git(checkout, "add", "work.txt")
+        git(checkout, "commit", "-qm", "work")
+
+    assert drop_unused_worktree(planned) is False
+
+    assert checkout.is_dir()
+    assert git(project, "branch", "--list", planned["branch"])
+    assert str(checkout) in git(project, "worktree", "list", "--porcelain")
+    if change == "untracked":
+        assert (checkout / "new.txt").read_text() == "new\n"
+    elif change == "edited":
+        assert (checkout / "README.md").read_text() == "changed\n"
+
+
+@pytest.mark.parametrize("missing", ["repository", "branch", "base"])
+def test_a_worktree_record_without_its_repository_branch_or_base_is_not_dropped(
+    tmp_path: Path, missing: str
+):
+    project, planned = made_worktree(tmp_path)
+    checkout = Path(planned["checkout"])
+
+    assert drop_unused_worktree({**planned, missing: ""}) is False
+    assert drop_unused_worktree({k: v for k, v in planned.items() if k != missing}) is False
+
+    assert checkout.is_dir()
+    assert git(project, "branch", "--list", planned["branch"])
+
+
+def test_a_clean_unused_worktree_is_dropped_with_its_branch(tmp_path: Path):
+    project, planned = made_worktree(tmp_path)
+    checkout = Path(planned["checkout"])
+
+    assert drop_unused_worktree(planned) is True
+
+    assert not checkout.exists()
+    assert not git(project, "branch", "--list", planned["branch"])
+    assert str(checkout) not in git(project, "worktree", "list", "--porcelain")
 
 
 def test_a_ticket_run_starts_in_raticodes_worktree_and_lands_only_after_the_review(
@@ -248,6 +364,145 @@ def test_dev_that_moved_during_the_review_is_rebased_checked_again_and_landed(
     assert git(project, "show", "dev:other.txt") == "other"
     assert git(project, "show", "dev:feature.txt") == "feature"
     no_merges(project, dev_before)
+
+
+def late_commit(home: RemHome, *, files: bool) -> str:  # noqa: F811
+    """A commit on the change branch the review never saw, as another process makes."""
+    root = Path(running_worktree(home)["checkout"])
+    if files:
+        (root / "late.txt").write_text("late\n")
+        git(root, "add", "late.txt")
+        git(root, "commit", "-qm", "feat: late")
+    else:
+        # Same files, newer commit: the review's file fingerprint can't see it.
+        git(root, "commit", "-q", "--allow-empty", "-m", "chore: late")
+    return git(root, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("when", ["during the review", "after the review", "during the check"])
+def test_a_commit_after_the_review_accepted_the_work_sends_it_back_to_review(
+    home: RemHome,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    when: str,
+):
+    project = project_repository(tmp_path)
+    prepare(home, project, tmp_path)
+    dev_before = git(project, "rev-parse", "dev")
+    late: list[str] = []
+    checked: list[str] = []
+
+    def check(self, run, traces, cancel, *, after_review=False):  # noqa: ANN001
+        if not after_review:
+            return None
+        head = git(project, "rev-parse", run["worktree"]["branch"])
+        checked.append(head)
+        if when == "during the check" and not late:
+            late.append(late_commit(home, files=True))
+        return {"passed": True, "head": head, "command": "make check", "decision_id": "D-9"}
+
+    accept = RemHome._acceptance
+
+    def acceptance(self, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
+        if when == "after the review" and not late:
+            late.append(late_commit(home, files=True))
+        return accept(self, *args, **kwargs)
+
+    def during_review(review: int) -> None:
+        if when == "during the review" and review == 1:
+            late.append(late_commit(home, files=False))
+
+    monkeypatch.setattr(RemHome, "_project_check", check)
+    monkeypatch.setattr(RemHome, "_acceptance", acceptance)
+    source, turns, reviews, _ = change_source(home, project, during_review=during_review)
+    dev_at_review: list[str] = []
+    review_source = source
+
+    async def recording(**kwargs: Any):
+        if "independent read-only reviewer" in kwargs["agent_instructions"]:
+            dev_at_review.append(git(project, "rev-parse", "dev"))
+        async for event in review_source(**kwargs):
+            yield event
+
+    home.source = recording
+    task = home.create_task({"request_id": "late", **recipe(project)})["task"]
+    run = wait_run(home, task["id"], {"succeeded", "blocked", "failed"}, timeout=30)
+    assert run["state"] == "succeeded", run
+    assert len(late) == 1
+    # The reviewed tip didn't land: the work went back to a fresh review with the late
+    # commit, dev unmoved, and no worker turn in between.
+    assert len(turns) == 1 and len(reviews) == 2
+    assert dev_at_review == [dev_before, dev_before]
+    assert run["review_refresh_count"] == 1
+    # The second review accepted the newer tip, and only it was checked and landed.
+    assert run["reviewed_tip"] == late[0] == run["landed"]["tip"]
+    assert git(project, "rev-parse", "dev") == late[0]
+    assert checked[-1] == late[0]
+    no_merges(project, dev_before)
+
+
+CO_AUTHOR = "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+
+
+def worker_commit_without_hooks(root: Path) -> list[str]:
+    """A worker commit git's commit-msg hook never sees, as the 0.7.2 release commit was."""
+    (root / "feature.txt").write_text("feature\n")
+    git(root, "add", "feature.txt")
+    tree = git(root, "write-tree")
+    message = f"feat: feature\n\n - adds the feature\n\n{CO_AUTHOR}\n"
+    commit = git(root, "commit-tree", tree, "-p", "HEAD", "-m", message)
+    git(root, "update-ref", "HEAD", commit)
+    return [f"git -C {root} commit-tree {tree} -p HEAD -m 'feat: feature'"]
+
+
+@pytest.mark.parametrize("dev_moves", [False, True])
+def test_landing_removes_co_author_lines_the_commit_hook_never_saw(
+    home: RemHome,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dev_moves: bool,
+):
+    from gofer.core.provider_preferences import save_commit_message_preference
+
+    save_commit_message_preference({"stripCoAuthors": True})
+    project = project_repository(tmp_path)
+    prepare(home, project, tmp_path)
+    dev_before = git(project, "rev-parse", "dev")
+    checked: list[str] = []
+
+    def check(self, run, traces, cancel, *, after_review=False):  # noqa: ANN001
+        if not after_review:
+            return None
+        head = git(project, "rev-parse", run["worktree"]["branch"])
+        checked.append(head)
+        return {"passed": True, "head": head, "command": "make check", "decision_id": "D-9"}
+
+    monkeypatch.setattr(RemHome, "_project_check", check)
+    source, turns, _, _ = change_source(
+        home,
+        project,
+        first=worker_commit_without_hooks,
+        during_review=(lambda n: on_dev(tmp_path, "other.txt", "other\n")) if dev_moves else None,
+    )
+    home.source = source
+    task = home.create_task({"request_id": "co-author", **recipe(project)})["task"]
+    run = wait_run(home, task["id"], {"succeeded", "blocked"}, timeout=30)
+    assert run["state"] == "succeeded", run
+    assert len(turns) == 1
+    landed = git(project, "log", "--format=%B", f"{dev_before}..dev")
+    assert "feat: feature" in landed and "adds the feature" in landed
+    assert CO_AUTHOR not in landed
+    assert git(project, "show", "dev:feature.txt") == "feature"
+    no_merges(project, dev_before)
+    if dev_moves:
+        # Rebased onto the newer dev, so the check ran again on what landed.
+        assert len(checked) == 2 and checked[-1] == git(project, "rev-parse", "dev")
+    else:
+        # Only the message changed: the check's result holds, and it doesn't run again.
+        assert len(checked) == 1
+        assert git(project, "rev-parse", f"{checked[0]}^{{tree}}") == git(
+            project, "rev-parse", "dev^{tree}"
+        )
 
 
 def test_a_rebase_conflict_sends_the_worker_a_repair_turn_naming_the_files(

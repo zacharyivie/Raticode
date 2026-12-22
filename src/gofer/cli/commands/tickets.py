@@ -41,6 +41,7 @@ SELF_WORK_SETTINGS = (
     "pace_aim_percent",
     "pace_lead_hours",
     "auto_approve_proposals",
+    "retry_blocked",
     "provider_accounts",
 )
 # Settings the status line shows as key=value; accounts get a line of their own.
@@ -677,6 +678,12 @@ def selfwork_set(
     enabled: bool | None = typer.Option(None, "--enabled/--disabled"),
     max_threads: int | None = typer.Option(None, "--max-threads", min=1),
     auto_pull: bool | None = typer.Option(None, "--auto-pull-backlog/--no-auto-pull-backlog"),
+    retry_blocked: bool | None = typer.Option(
+        None,
+        "--retry-blocked/--no-retry-blocked",
+        help="Let self-work pick back up Rem's own tasks blocked in the last 24 hours (on by "
+        "default); off leaves every blocked task as it is",
+    ),
     session_tokens: int | None = typer.Option(
         None,
         "--session-token-limit",
@@ -775,6 +782,8 @@ def selfwork_set(
             wanted["max_threads"] = max_threads
         if auto_pull is not None:
             wanted["auto_pull_backlog"] = auto_pull
+        if retry_blocked is not None:
+            wanted["retry_blocked"] = retry_blocked
         for key, value in (
             ("session_token_limit", session_tokens),
             ("daily_token_limit", daily_tokens),

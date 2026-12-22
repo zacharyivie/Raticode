@@ -44,33 +44,61 @@ UNAVAILABLE = (
     "its app on your computer to see the log here."
 )
 
+# Each pattern matches the same text as its twin in app-log.cjs; the cases in
+# tests/fixtures/log-redaction-cases.json run through both, so they can't drift apart.
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# A whole PEM private key, across lines, or to the end when the log cut it short.
+_PRIVATE_KEY = re.compile(
+    r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY[A-Z ]{0,20}-----[\s\S]*?"
+    r"(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY[A-Z ]{0,20}-----|\Z)"
+)
 _BEARER = re.compile(r"(bearer\s+)[A-Za-z0-9._~+/-]+=*", re.IGNORECASE)
 _BASIC = re.compile(
     r"(authorization[\"']?\s*[:=]\s*[\"']?basic\s+)[A-Za-z0-9._~+/-]+=*", re.IGNORECASE
 )
+# A Cookie or Set-Cookie header holds several values, so it is hidden to the end of the line.
+_COOKIE_HEADER = re.compile(r"\b((?:set-)?cookie\s*:\s*)(?![\s\"'])[^\r\n]+", re.IGNORECASE)
+# Signature and one-time code parameters, only after a URL's ? or # (or & between
+# parameters), so "exit code=1" stays readable.
+_URL_PARAM = re.compile(
+    r"((?:[?&#]|&amp;)(?:x-amz-signature|x-amz-credential|x-goog-signature|sig|signature|code)=)"
+    r"[^&#\s\"'<>]+",
+    re.IGNORECASE,
+)
 _SECRET = re.compile(
-    r"((?:api[_-]?key|token|password|secret|authorization)[\"']?\s*[:=]\s*)"
+    r"((?:api[_-]?key|token|password|passwd|pwd|secret|authorization|private[_-]?key"
+    r"|credentials?|cookie|session)[\"']?\s*[:=]\s*)"
     r"(?:\"(?:\\.|[^\"\\])*(?:\"|\\?\Z)|'(?:\\.|[^'\\])*(?:'|\\?\Z)|[^\s,\"'}]+)",
     re.IGNORECASE,
 )
 _USERINFO = re.compile(r"(https?://)[^\s/?#\"'<>]*@", re.IGNORECASE)
 _PAIRING = re.compile(r"(raticode://pair\?)[^\s\"'<>]*", re.IGNORECASE)
 # Bare tokens with a well-known prefix, wherever they appear: Raticode agent tokens,
-# GitHub, OpenAI and Anthropic keys, Slack tokens and AWS access key IDs.
+# GitHub, OpenAI and Anthropic keys, Slack tokens, AWS access key IDs, Google API keys,
+# xAI, npm and Hugging Face tokens, GitLab personal access tokens and Stripe secret and
+# restricted keys. Letters and digits only after xai-, npm_ and hf_, so names such as
+# npm_config_cache stay readable.
 _PREFIXED = re.compile(
-    r"\b(?:rtk_agent_|gh[opusr]_|github_pat_|sk-|xox[abprs]-|AKIA)[A-Za-z0-9_-]{12,}"
+    r"\b(?:(?:rtk_agent_|gh[opusr]_|github_pat_|sk-|xox[abprs]-|AKIA)[A-Za-z0-9_-]{12,}"
+    r"|AIza[A-Za-z0-9_-]{30,}|(?:xai-|npm_|hf_)[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{20,}"
+    r"|[sr]k_(?:live|test)_[A-Za-z0-9]{10,})"
 )
+# JSON Web Tokens: a header and payload that each start as base64 of '{"', and a signature.
+_JWT = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*")
 
 
 def redact(value: Any) -> str:
     """The same redaction the window applies when it writes the log (app-log.cjs)."""
     text = _ANSI.sub("", str(value))
+    text = _PRIVATE_KEY.sub("[redacted private key]", text)
     text = _BEARER.sub(r"\1[redacted]", text)
     text = _BASIC.sub(r"\1[redacted]", text)
+    text = _COOKIE_HEADER.sub(r"\1[redacted]", text)
+    text = _URL_PARAM.sub(r"\1[redacted]", text)
     text = _SECRET.sub(r"\1[redacted]", text)
     text = _USERINFO.sub(r"\1[redacted]@", text)
     text = _PREFIXED.sub("[redacted]", text)
+    text = _JWT.sub("[redacted]", text)
     return _PAIRING.sub(r"\1[redacted]", text)
 
 

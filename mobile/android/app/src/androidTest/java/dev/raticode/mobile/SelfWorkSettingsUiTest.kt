@@ -83,6 +83,43 @@ class SelfWorkSettingsUiTest {
         assertTrue(linked == 1)
     }
 
+    @Test fun retryBlockedTasksIsASwitchOnByDefaultThatSavesItself() {
+        fun withRetry(on: Boolean?) = view(board = true).let { shown ->
+            shown.copy(settings = shown.settings.copy(retryBlocked = on))
+        }
+        val sent = mutableListOf<JSONObject>()
+        var shown by mutableStateOf(withRetry(true))
+        compose.setContent {
+            RaticodeTheme {
+                Surface(color = MaterialTheme.colorScheme.background) {
+                    SelfWorkBody(shown, null, busy = false, connected = true, error = null, showSettings = true, onSettings = {},
+                        projectsEnabled = true, onProjects = {}, onTicket = {}, onSeen = {}) { sent += it }
+                }
+            }
+        }
+        compose.onNodeWithTag("selfWork").performScrollToNode(hasTestTag("selfWorkRetryBlocked"))
+        compose.onNodeWithTag("selfWorkRetryBlocked").assertIsOn()
+        compose.onNodeWithText("blocked in the last 24 hours, at most twice each", substring = true).assertIsDisplayed()
+        Screenshots.take("raticode-self-work-retry-blocked-on.png")
+        // Turning it off sends only that change, with the revision the page showed.
+        compose.onNodeWithTag("selfWorkRetryBlocked").performClick()
+        compose.waitForIdle()
+        assertEquals(1, sent.size)
+        assertEquals(false, sent[0].getBoolean("retry_blocked"))
+        assertEquals(shown.settings.revision, sent[0].getLong("expected_revision"))
+        assertTrue(!sent[0].has("auto_pull_backlog"))
+        // The desktop's answer shows it off, with what that means.
+        shown = withRetry(false)
+        compose.waitForIdle()
+        compose.onNodeWithTag("selfWorkRetryBlocked").assertIsOff()
+        compose.onNodeWithText("Off: Rem leaves its blocked tasks as they are", substring = true).assertIsDisplayed()
+        Screenshots.take("raticode-self-work-retry-blocked-off.png")
+        // A computer without the setting shows no switch.
+        shown = withRetry(null)
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("selfWorkRetryBlocked").assertCountEquals(0)
+    }
+
     @Test fun dailyCapStepsAndSavesOnceTheTapsStop() {
         val json = JSONObject("""{"settings":{"enabled":true,"max_threads":1,"auto_pull_backlog":false,"idle_minutes":15,"revision":7,"daily_allowance_percent":10},
             "limits":{"max_threads_min":1,"max_threads_max":16,"daily_allowance_percent_max":100},

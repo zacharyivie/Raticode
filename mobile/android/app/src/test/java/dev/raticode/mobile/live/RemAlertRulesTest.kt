@@ -262,6 +262,52 @@ class RemAlertRulesTest {
         assertEquals(RemAlertRules.WORKFLOW_GENERIC, RemAlertRules.lines(listOf(message), 0, showText = false, now = 1).single().text)
     }
 
+    @Test fun aPostsMessageOpensPostsNotTheWorkflowList() {
+        // The desktop's Posts publisher leaves it with source social and no workflow or run.
+        val due = RemNoticeText.parse(org.json.JSONObject("""{"cursor": 1, "notices": [{"id": "workflow-12", "kind": "workflow",
+            "reason": "workflow", "source": "social", "title": "LinkedIn post due: Publish", "body": "Zed's profile",
+            "workflow_id": "", "workflow_name": "Posts", "run_id": "", "created_at": "2026-11-20T16:00:00+00:00"}]}""")).notices.single()
+        assertEquals(RemAlertRules.SOCIAL, due.source)
+        val shown = RemAlertRules.workflowAlert(due, showText = true, now = 5)
+        assertEquals("LinkedIn post due: Publish", shown.title)
+        assertEquals("Zed's profile", shown.text)
+        assertEquals(RemAlertRules.POSTS_TARGET, shown.target)
+        assertNull(RemAlertRules.parseWorkflowTarget(shown.target))
+        // Without Rem's words it says only that a post needs the user, and the lock screen says the same.
+        val generic = RemAlertRules.workflowAlert(due, showText = false, now = 5)
+        assertEquals(RemAlertRules.POSTS_GENERIC, generic.title)
+        assertEquals("Tap to open Posts.", generic.text)
+        assertEquals(RemAlertRules.POSTS_GENERIC, RemAlertRules.lockScreenText(generic.target))
+        val group = RemAlertRules.workflowGroups(listOf(due), showText = true, now = 5).single()
+        val summary = RemAlertRules.workflowSummary(group, emptyList(), showText = true)
+        assertEquals("1 message from Posts", summary.title)
+        assertEquals(RemAlertRules.POSTS_TARGET to "Tap to open Posts.", summary.target to summary.text)
+        // Any other message with no workflow, such as a usage limit, still opens the workflow list.
+        val other = RemAlertRules.workflowAlert(due.copy(source = "usage-limit"), showText = false, now = 5)
+        assertEquals("" to "", RemAlertRules.parseWorkflowTarget(other.target))
+        assertEquals(RemAlertRules.WORKFLOW_GENERIC, RemAlertRules.lockScreenText(other.target))
+    }
+
+    @Test fun anAlertForAWeeksOldMessageStillShowsBecauseItsTimeStaysWithinTwoWeeks() {
+        // Android 16 drops a notification whose time is over 14 days old, so a message heard of late keeps a time it accepts.
+        val now = java.time.OffsetDateTime.parse("2026-12-13T09:00:00+00:00").toInstant().toEpochMilli()
+        val old = RemNotice("workflow-12", RemAlertRules.WORKFLOW, "Zed's profile", "2026-11-20T16:00:00+00:00", "LinkedIn post due: Publish",
+            false, RemAlertRules.WORKFLOW, workflowName = "Posts", source = RemAlertRules.SOCIAL)
+        val alert = RemAlertRules.workflowAlert(old, showText = true, now = now)
+        assertEquals(now - RemAlertRules.OLDEST_ALERT_MS, alert.at)
+        assertTrue(now - alert.at < 14L * 24 * 60 * 60 * 1000)
+        val summary = RemAlertRules.workflowSummary(RemAlertRules.workflowGroups(listOf(old), true, now).single(), emptyList(), true)
+        assertEquals(alert.at, summary.at)
+        // A recent message keeps its own time; one dated after now shows as now.
+        val recent = "2026-12-12T09:00:00+00:00"
+        assertEquals(java.time.OffsetDateTime.parse(recent).toInstant().toEpochMilli(), RemAlertRules.alertTime(recent, now))
+        assertEquals(now, RemAlertRules.alertTime("2026-12-20T09:00:00+00:00", now))
+        assertEquals(now, RemAlertRules.alertTime("not a time", now))
+        val question = RemNotice("decision-D-3", RemAlertRules.DECISION, "", "2026-10-01T00:00:00+00:00", "Ship?", true,
+            RemAlertRules.NEEDS_YOU, decisionId = "D-3", question = "Ship?")
+        assertEquals(now - RemAlertRules.OLDEST_ALERT_MS, RemAlertRules.decisionAlert(question, showText = false, now = now).at)
+    }
+
     @Test fun aQuestionOfRemsCountsUnderNeedsYouAndOpensItsDecision() {
         val question = RemNotice("decision-D-12", RemAlertRules.DECISION, "Rem has a question: Ship to **beta** first?", "2026-11-22T09:30:00+00:00",
             "Ship to beta first?", true, RemAlertRules.NEEDS_YOU, decisionId = "D-12", question = "Ship to **beta** first?", projectName = "Raticode",

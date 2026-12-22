@@ -1,24 +1,27 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { Check, ChevronDown, ChevronUp, ExternalLink, Folder, FolderX, Gauge, Hourglass, Monitor, PauseCircle, Pencil, Play, Plus, Search, ShieldAlert, ShieldCheck, Sparkles, Target, TriangleAlert, X } from "lucide-react";
-import { COLUMNS, PRIORITIES, STATUS_LABELS, canDropOn, canEditTicket, canEditWaits, canUndoMove, columnTickets, descriptionCut, doneWhenText, draftConflictNotice, draftConflicts, assigneeChoices, assignTicket, defaultParticipant, filterTickets, findRequestedTicket, guardrailTag, kindChoices, kindLabel, modeLabel, moveNotice, objectiveLine, onKanbanTicket, ownerFilters, participantOf, pausedLabel, rebaseDraft, saveParticipant, scopeNote, selfWorkLine, sendTicket, takeKanbanTicket, ticketDraft, ticketEdit, ticketOnly, usageSentence, usageShort, useKanban, useTicketChanges, violatesLine, waitChoices, waitsChange, waitsLine } from "../lib/remKanban.js";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { Check, ChevronDown, ChevronUp, Copy, ExternalLink, Folder, FolderX, Gauge, Hourglass, Monitor, PauseCircle, Pencil, Play, Plus, Search, ShieldAlert, ShieldCheck, Sparkles, Target, TriangleAlert, X } from "lucide-react";
+import { COLUMNS, PRIORITIES, STATUS_LABELS, bulkActions, bulkNotice, bulkPlan, bulkUndoNotice, boardStep, canDropOn, canEditTicket, canEditWaits, canUndoMove, columnTickets, descriptionCut, doneWhenText, draftConflictNotice, draftConflicts, duplicateTarget, assigneeChoices, assignTicket, defaultParticipant, filterTickets, findRequestedTicket, guardrailTag, kindChoices, kindLabel, modeLabel, objectiveLine, onKanbanTicket, ownerFilters, participantOf, pausedLabel, proposalTickets, rebaseDraft, refusedNotice, saveParticipant, scopeNote, selfWorkLine, sendTicket, takeKanbanTicket, ticketDraft, ticketEdit, ticketOnly, ticketMoves, ticketRange, usageSentence, usageShort, useKanban, useTicketChanges, violatesLine, waitChoices, waitsChange, waitsLine } from "../lib/remKanban.js";
+import { andList } from "../lib/listText.js";
+import { timeAgo } from "../lib/timeText.js";
 import { openRemThread } from "../lib/remHomeStore.js";
 import { GLOBAL_BOARD, GLOBAL_BOARD_FILTERS, GLOBAL_FILTER_KEYS, activeFilterCount, liveGlobalFilters, resetFilters, useBoardFilters } from "../lib/boardFilters.js";
 import KanbanPeople, { PersonAvatar } from "./KanbanPeople.jsx";
-import MarkdownContent from "./MarkdownContent.jsx";
-import TicketTimeline from "./TicketTimeline.jsx";
+import TicketTimeline, { TicketMarkdown } from "./TicketTimeline.jsx";
+import { prefetchTicketTimeline } from "../lib/detailPrefetch.js";
 import TicketPatchReview from "./TicketPatchReview.jsx";
 import { Dialog } from "./Dialog.jsx";
 import { useDiscardGuard } from "./ConfirmDialog.jsx";
 import { NoticeStack, useNotices } from "./Notice.jsx";
+import { BoardOutline } from "./KanbanOutline.jsx";
 import "./TicketBoard.css";
 import "./Kanban.css";
 
 // The global board shows Rem's tickets.
 export default function KanbanWorkspace() {
   const kanban = useKanban();
-  const { selfWork, error, setError, run, runTicket } = kanban;
+  const { selfWork, error, setError, run, runTicket, saved, savedUnread } = kanban;
   // Changes to tickets show on the click, with the saves queued behind them.
-  const { board, send, failure, dismissFailure } = useTicketChanges(kanban);
+  const { board, send, failure, setFailure, dismissFailure } = useTicketChanges(kanban);
   // Who, what and how the board shows, kept on this computer across visits and restarts.
   const live = useCallback(value => liveGlobalFilters(value, board), [board]);
   const [filters, setFilters] = useBoardFilters(GLOBAL_BOARD, GLOBAL_BOARD_FILTERS, live);
@@ -45,6 +48,8 @@ export default function KanbanWorkspace() {
   const focused = participants.find(item => item.participant_id === person) || null;
   const tickets = filterTickets(board?.tickets, { owner, query, closed, participant: focused });
   const grouped = columnTickets(tickets);
+  // Every proposal waiting for the user, whatever the filters, for the Proposed view.
+  const proposals = proposalTickets(board);
   const current = board?.tickets.find(ticket => ticket.ticket_id === selected) || null;
   const create = change => run(() => sendTicket(change));
   // An open sheet with unsaved edits asks before another ticket replaces it.
@@ -58,7 +63,7 @@ export default function KanbanWorkspace() {
   const cards = useRef(new Map());
   const returnTo = useRef("");
   const returned = useRef(null);
-  const firstCard = () => COLUMNS.map(([column]) => grouped[column][0]).find(Boolean);
+  const firstCard = () => (view === "proposed" ? proposals[0] : COLUMNS.map(([column]) => grouped[column][0]).find(Boolean));
   const closeSheet = useCallback(() => {
     setSelected(current => {
       returnTo.current = current;
@@ -89,38 +94,117 @@ export default function KanbanWorkspace() {
     if (first) cards.current.get(first.ticket_id)?.focus();
   });
   const { notices, notify, dismiss } = useNotices();
-  // Shows one change at once and queues its save; resolves to the saved ticket, or null when
-  // it was refused and taken back.
-  const change = (ticket, values) => send(ticket, values);
-  // A move says what it did. Undo moves the ticket back with its new revision; a move that
-  // starts work has none.
-  const move = async (ticket, column) => {
-    const moved = await change(ticket, { action: "move", column });
-    if (!moved) return;
-    const from = STATUS_LABELS[ticket.status];
-    notify(moveNotice(ticket, column), canUndoMove(ticket, column) ? { label: "Undo", run: async () => {
-      if (await change(moved, { action: "move", column: ticket.status })) notify(`${ticket.key} moved back to ${from}.`);
-    } } : null);
+  // Sends each ticket's change through the save queue, one at a time, then one notice says what
+  // changed and what was skipped and why. Undo, when every move can go back, moves each ticket
+  // back with its new revision. A refused change is named, and the others stay.
+  const applyAll = async (action, items, skipped = []) => {
+    const refusals = [];
+    const saved = await Promise.all(items.map(({ ticket, values }) => send(ticket, values, refusal => refusals.push(refusal))));
+    if (refusals.length) setFailure(refusedNotice(refusals));
+    const done = items.map((item, index) => ({ ...item, saved: saved[index] })).filter(item => item.saved);
+    if (!done.length) return;
+    const undo = action.kind === "move" && done.every(({ ticket }) => canUndoMove(ticket, action.column));
+    notify(bulkNotice(action, done.map(item => item.ticket), skipped, participants), undo ? { label: "Undo", run: () => moveBack(done) } : null);
   };
+  const moveBack = async done => {
+    const refusals = [];
+    const back = await Promise.all(done.map(({ ticket, saved }) => send(saved, { action: "move", column: ticket.status }, refusal => refusals.push(refusal))));
+    if (refusals.length) setFailure(refusedNotice(refusals));
+    const returned = done.filter((_, index) => back[index]).map(item => item.ticket);
+    if (returned.length) notify(bulkUndoNotice(returned));
+  };
+  const move = (ticket, column) => applyAll({ kind: "move", column }, [{ ticket, values: { action: "move", column } }]);
   const decline = async (ticket, reason) => {
-    if (await change(ticket, { action: "decline", reason })) notify(`${ticket.key} declined.`);
+    if (await send(ticket, { action: "decline", reason })) notify(`${ticket.key} declined.`);
+  };
+  const approve = ticket => applyAll({ kind: "approve" }, [{ ticket, values: { action: "approve" } }]);
+  // Several tickets chosen at once: Ctrl or Cmd-click toggles one, Shift-click adds the run of
+  // tickets from the last one chosen in the same column, X toggles the focused one, Mod+A
+  // chooses every ticket shown and Escape clears. Tickets that leave the board drop out.
+  const [chosen, setChosen] = useState(() => new Set());
+  const anchor = useRef("");
+  const shown = COLUMNS.flatMap(([column]) => grouped[column]);
+  const picked = shown.filter(ticket => chosen.has(ticket.ticket_id));
+  const clearPicked = useCallback(() => setChosen(current => (current.size ? new Set() : current)), []);
+  const pick = (ticket, range) => {
+    const id = ticket.ticket_id;
+    const column = grouped[ticket.status] || [];
+    if (range && anchor.current && anchor.current !== id && column.some(item => item.ticket_id === anchor.current)) {
+      const ids = ticketRange(column, anchor.current, id);
+      setChosen(current => new Set([...current, ...ids]));
+      return;
+    }
+    anchor.current = id;
+    setChosen(current => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+  const pickAll = event => {
+    if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== "a") return;
+    event.preventDefault();
+    setChosen(new Set(shown.map(ticket => ticket.ticket_id)));
+  };
+  useEffect(() => {
+    if (!chosen.size) return undefined;
+    const clear = event => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.target?.closest?.(".kb-sheet, [role=dialog]")) return;
+      clearPicked();
+    };
+    window.addEventListener("keydown", clear);
+    return () => window.removeEventListener("keydown", clear);
+  }, [chosen, clearPicked]);
+  // The selection bar's actions, and a drag of a chosen card, apply to every chosen ticket.
+  // A move, Approve or Decline ends the selection; Priority and Assignee keep it.
+  const runPicked = action => {
+    const { apply, skipped } = bulkPlan(picked, action, participants);
+    if (!apply.length) return;
+    if (action.kind !== "priority" && action.kind !== "assign") clearPicked();
+    void applyAll(action, apply, skipped);
   };
   const drop = column => event => {
     event.preventDefault();
     setOver("");
     const ticket = board?.tickets.find(item => item.ticket_id === event.dataTransfer.getData("text/plain"));
+    if (ticket && chosen.has(ticket.ticket_id) && picked.length > 1) {
+      runPicked({ kind: "move", column });
+      return;
+    }
     if (!canDropOn(ticket, column)) return;
     void move(ticket, column);
   };
-  return <div className="oh kb" data-testid="kanban-board">
+  const selecting = Boolean(board && view === "board" && picked.length);
+  // The board is one Tab stop: the card focused last, else the first card. Arrow keys, Home and
+  // End move between cards (boardStep), and focusing a card makes it the Tab stop.
+  const [rover, setRover] = useState("");
+  const tabStop = shown.some(ticket => ticket.ticket_id === rover) ? rover : shown[0]?.ticket_id;
+  const step = (ticket, event) => {
+    if (event.altKey || event.metaKey || event.shiftKey) return;
+    const middle = id => {
+      const box = cards.current.get(id)?.getBoundingClientRect();
+      return box ? box.top + box.height / 2 : 0;
+    };
+    const columns = COLUMNS.map(([column]) => grouped[column].map(item => item.ticket_id));
+    const to = boardStep(columns, ticket.ticket_id, event.key, { ctrl: event.ctrlKey, heightOf: middle });
+    if (!to) return;
+    event.preventDefault();
+    cards.current.get(to)?.focus();
+  };
+  return <div className={`oh kb ${selecting ? "has-selection" : ""}`} data-testid="kanban-board">
     <div className="oh-main">
       <header className="oh-top">
         <h1>Kanban</h1>
         {selfWork ? <span className={`oh-pill ${selfWork.state.mode === "working" ? "st-working" : selfWork.state.mode === "off" ? "st-idle" : "st-paused"}`}><i className={`oh-dot ${selfWork.state.mode === "working" ? "pulse" : ""}`} />Rem: {modeLabel(selfWork.state.mode)}</span> : null}
         {selfWork ? <span className="oh-muted kb-line">{selfWorkLine(selfWork)}</span> : null}
+        {saved ? <span className="oh-muted" role="status" data-testid="kanban-updating"
+          title={savedUnread ? "The desktop didn't answer. Kanban asks again every few seconds." : undefined}>
+          {savedUnread ? "Saved board, not updated yet" : "Updating…"}</span> : null}
         <span className="grow" />
         <div className="oh-seg" role="group" aria-label="Kanban view">
           <button type="button" aria-pressed={view === "board"} onClick={() => setView("board")}>Board</button>
+          <button type="button" aria-pressed={view === "proposed"} data-testid="kanban-proposed-view" onClick={() => setView("proposed")}>Proposed{board ? ` (${proposals.length})` : ""}</button>
           <button type="button" aria-pressed={view === "people"} onClick={() => setView("people")}>People</button>
         </div>
         <button className="oh-btn primary" type="button" onClick={() => setCreating(true)}><Plus size={14} />New ticket</button>
@@ -128,7 +212,9 @@ export default function KanbanWorkspace() {
       {failure ? <p role="alert" className="kb-error"><span>{failure}</span><button type="button" className="oh-btn small ghost" onClick={dismissFailure}>Dismiss</button></p> : null}
       {error ? <p role="alert" className="kb-error"><span>{error}</span><button type="button" className="oh-btn small ghost" onClick={() => setError("")}>Dismiss</button></p> : null}
       {board && view === "people" ? <KanbanPeople board={board} onSave={(item, projects) => run(() => saveParticipant(item, projects))} onShow={id => { setPerson(id); setView("board"); }} /> : null}
-      {!board ? <p className="oh-loading" role="status">Loading the board…</p> : view === "people" ? null : <div className="oh-view kb-view">
+      {board && view === "proposed" ? <ProposedList proposals={proposals} board={board} selected={selected} cardRef={(id, row) => { if (row) cards.current.set(id, row); else cards.current.delete(id); }}
+        onOpen={openTicket} onApprove={ticket => void approve(ticket)} onDecline={(ticket, reason) => void decline(ticket, reason)} /> : null}
+      {!board ? <BoardOutline /> : view !== "board" ? null : <div className="oh-view kb-view">
         <div className="oh-toolbar">
           <label className="oh-sr" htmlFor="kb-owner">Show tickets from</label>
           <select id="kb-owner" className={owner !== GLOBAL_BOARD_FILTERS.owner ? "oh-filter-on" : ""} value={owner} onChange={event => setFilters({ owner: event.target.value })}>{ownerFilters(participants).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select>
@@ -142,42 +228,54 @@ export default function KanbanWorkspace() {
           <span className="grow" />
           <span className="oh-muted">{tickets.length} {tickets.length === 1 ? "ticket" : "tickets"}{board.earlier ? `, ${board.earlier} older not shown` : ""}</span>
         </div>
-        <div className="oh-board-wrap kb-wrap"><div className="oh-board kb-board">
+        <div className="oh-board-wrap kb-wrap" onKeyDown={pickAll}><div className="oh-board kb-board">
           {COLUMNS.map(([column, label]) => <section className="col" key={column} aria-label={label}>
             <header><span>{label}</span><span className="n">{grouped[column].length}</span></header>
             <div className={`col-body ${over === column ? "over" : ""}`} data-col={column}
               onDragOver={event => { event.preventDefault(); setOver(column); }}
               onDragLeave={() => setOver("")} onDrop={drop(column)}>
-              {grouped[column].map(ticket => <Card key={ticket.ticket_id} ticket={ticket} person={participantOf(ticket, participants)} open={ticket.ticket_id === selected} cardRef={card => { if (card) cards.current.set(ticket.ticket_id, card); else cards.current.delete(ticket.ticket_id); }} onOpen={() => openTicket(ticket.ticket_id)} />)}
+              {grouped[column].map(ticket => <Card key={ticket.ticket_id} ticket={ticket} person={participantOf(ticket, participants)} open={ticket.ticket_id === selected} picked={chosen.has(ticket.ticket_id)} tabStop={ticket.ticket_id === tabStop} cardRef={card => { if (card) cards.current.set(ticket.ticket_id, card); else cards.current.delete(ticket.ticket_id); }}
+                onOpen={() => { clearPicked(); openTicket(ticket.ticket_id); }} onPick={range => pick(ticket, range)} onStep={event => step(ticket, event)} onFocus={() => setRover(ticket.ticket_id)} />)}
             </div>
           </section>)}
         </div></div>
       </div>}
+      {selecting ? <SelectionBar tickets={picked} participants={participants} onRun={runPicked} onClear={clearPicked} /> : null}
     </div>
     {current ? <TicketSheet key={current.ticket_id} ticket={current} board={board} act={values => send(current, values)} onMove={column => move(current, column)} onDecline={reason => decline(current, reason)} apply={response => run(async () => response)}
-      saveEdit={values => runTicket(current.ticket_id, () => ticketOnly(values))} onClose={closeSheet} leaveRef={sheetLeave} /> : null}
+      saveEdit={values => runTicket(current.ticket_id, () => ticketOnly(values))} onClose={closeSheet} onOpenTicket={openTicket} leaveRef={sheetLeave} /> : null}
     {creating && board ? <NewTicket board={board} act={create} onClose={() => setCreating(false)} /> : null}
     <NoticeStack notices={notices} onDismiss={dismiss} />
   </div>;
 }
 
-function Card({ ticket, person, open, cardRef, onOpen }) {
+function Card({ ticket, person, open, picked, tabStop, cardRef, onOpen, onPick, onStep, onFocus }) {
   const note = scopeNote(ticket);
   const waits = waitsLine(ticket);
   const objective = objectiveLine(ticket);
   const violates = violatesLine(ticket);
   const guardrail = guardrailTag(ticket);
   // The card's name is its key and title; its status lines are read out as its description,
-  // so a screen reader hears what the card shows.
+  // so a screen reader hears what the card shows, and whether it's selected.
   const id = useId();
-  const lines = { project: ticket.project || ticket.scope === "rem", flag: ticket.status === "blocked" && ticket.block_reason, scope: note, waits: ticket.wait_notice || waits, skip: ticket.skip_reason, objective,
+  const lines = { picked, project: ticket.project || ticket.scope === "rem", flag: ticket.status === "blocked" && ticket.block_reason, scope: note, waits: ticket.wait_notice || waits, skip: ticket.skip_reason, objective,
     proposed: ticket.proposed, auto: ticket.auto_approved, from: ticket.proposed_on, violates, guardrail, paused: ticket.paused };
   const line = name => `${id}-${name}`;
   const describedBy = Object.keys(lines).filter(name => lines[name]).map(line).join(" ");
-  return <article ref={cardRef} className={`oh-card ${ticket.running ? "is-running" : ""} ${ticket.status === "blocked" && !ticket.paused ? "flagged" : ""} ${ticket.paused ? "is-paused" : ""}`} draggable={!ticket.running && !ticket.proposed}
+  const keyDown = event => {
+    if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onOpen(); return; }
+    if (event.key.toLowerCase() === "x" && !event.ctrlKey && !event.metaKey && !event.altKey) { event.preventDefault(); onPick(false); return; }
+    onStep(event);
+  };
+  return <article ref={cardRef} className={`oh-card ${ticket.running ? "is-running" : ""} ${ticket.status === "blocked" && !ticket.paused ? "flagged" : ""} ${ticket.paused ? "is-paused" : ""} ${picked ? "is-picked" : ""}`} draggable={!ticket.running && !ticket.proposed}
     onDragStart={event => { event.dataTransfer.setData("text/plain", ticket.ticket_id); event.dataTransfer.effectAllowed = "move"; }}
-    onClick={onOpen} onKeyDown={event => { if (event.key !== "Enter" && event.key !== " ") return; event.preventDefault(); onOpen(); }}
-    tabIndex={0} role="button" aria-label={`${ticket.key} ${ticket.title}`} aria-describedby={describedBy || undefined} aria-current={open ? "true" : undefined} aria-busy={ticket.saving || undefined}>
+    // Shift-click chooses a run of tickets, so it mustn't select the cards' text as well.
+    onMouseDown={event => { if (event.shiftKey) event.preventDefault(); }}
+    onClick={event => { if (event.ctrlKey || event.metaKey || event.shiftKey) onPick(event.shiftKey); else onOpen(); }} onKeyDown={keyDown}
+    // Its history starts loading on hover or focus, so it is usually there by the click.
+    onPointerEnter={() => prefetchTicketTimeline(ticket)} onFocus={() => { onFocus(); prefetchTicketTimeline(ticket); }}
+    tabIndex={tabStop ? 0 : -1} role="button" aria-label={`${ticket.key} ${ticket.title}`} aria-describedby={describedBy || undefined} aria-current={open ? "true" : undefined} aria-busy={ticket.saving || undefined}>
+    {picked ? <span className="oh-sr" id={line("picked")}>Selected</span> : null}
     <div className="row1"><span className="oh-key">{ticket.key}</span><CardProject ticket={ticket} id={line("project")} />{ticket.priority === "critical" || ticket.priority === "high" ? <span>{ticket.priority}</span> : null}</div>
     <div className="title">{ticket.title}</div>
     {lines.flag ? <div className="flag" title={ticket.block_reason} id={line("flag")}><span>{ticket.block_reason}</span></div> : null}
@@ -210,6 +308,105 @@ function CardProject({ ticket, id }) {
   </span>;
 }
 
+// The bar under the board while tickets are selected: how many, and what can be done to them.
+// A button that would skip some of them says which in its tooltip.
+function SelectionBar({ tickets, participants, onRun, onClear }) {
+  const { moves, decide, priority, assign, rems } = bulkActions(tickets, participants);
+  const skips = action => {
+    const { skipped } = bulkPlan(tickets, action, participants);
+    return skipped.length ? `Skips ${andList(skipped.map(({ ticket, reason }) => `${ticket.key} (${reason})`))}` : undefined;
+  };
+  return <div className="kb-bulk" role="toolbar" aria-label="Selected tickets" data-testid="kanban-selection">
+    <span className="kb-bulk-count" role="status">{tickets.length} selected</span>
+    {moves.map(action => <button key={action.column} className="oh-btn small" type="button" title={skips(action)} onClick={() => onRun(action)}>{action.label}</button>)}
+    {decide ? <>
+      <button className="oh-btn small primary" type="button" onClick={() => onRun({ kind: "approve" })}><Check size={13} aria-hidden="true" />Approve for To do</button>
+      <button className="oh-btn small danger" type="button" onClick={() => onRun({ kind: "decline" })}>Decline</button>
+    </> : null}
+    {priority ? <label className="kb-bulk-menu"><span className="oh-sr">Set priority</span>
+      <select value="" onChange={event => { if (event.target.value) onRun({ kind: "priority", value: event.target.value }); }}>
+        <option value="">Priority…</option>
+        {PRIORITIES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+      </select></label> : null}
+    {assign ? <label className="kb-bulk-menu"><span className="oh-sr">Assign to</span>
+      <select value="" onChange={event => { if (event.target.value) onRun({ kind: "assign", value: event.target.value }); }}>
+        <option value="">Assignee…</option>
+        {rems.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+      </select></label> : null}
+    <button className="oh-btn icon ghost small" type="button" aria-label="Clear selection" title="Clear selection (Escape)" onClick={onClear}><X size={14} /></button>
+  </div>;
+}
+
+// The Proposed view: Rem's proposals waiting for the user, newest first, each with what's needed
+// to decide on the spot. Approve and Decline go through the board's save queue, so the row
+// leaves at once and comes back, with the board saying why, if the computer refuses it.
+function ProposedList({ proposals, board, selected, cardRef, onOpen, onApprove, onDecline }) {
+  return <div className="oh-view kb-view kb-proposals" data-testid="kanban-proposed">
+    <p className="oh-muted kb-proposals-lead">Rem writes these while it works on its own. Nothing here runs until you approve it.</p>
+    {proposals.length ? <ul className="kb-proposal-list" aria-label="Proposals">
+      {proposals.map(ticket => <ProposalRow key={ticket.ticket_id} ticket={ticket} board={board} open={ticket.ticket_id === selected}
+        openRef={button => cardRef(ticket.ticket_id, button)} onOpen={onOpen} onApprove={onApprove} onDecline={onDecline} />)}
+    </ul> : <p className="kb-proposals-empty" role="status">Nothing to review right now.</p>}
+  </div>;
+}
+
+function ProposalRow({ ticket, board, open, openRef, onOpen, onApprove, onDecline }) {
+  const [reason, setReason] = useState("");
+  const duplicate = duplicateTarget(ticket, board);
+  const id = useId();
+  const decline = () => onDecline(ticket, reason.trim() || undefined);
+  return <li className={`kb-proposal ${open ? "is-open" : ""}`} aria-labelledby={`${id}-title`} aria-current={open ? "true" : undefined} aria-busy={ticket.saving || undefined} data-ticket={ticket.key}>
+    <div className="kb-proposal-head">
+      <span className="oh-key">{ticket.key}</span><CardProject ticket={ticket} />
+      <span className="grow" />
+      {timeAgo(ticket.created_at) ? <time className="oh-muted" dateTime={ticket.created_at}>{timeAgo(ticket.created_at)}</time> : null}
+    </div>
+    <h2 className="kb-proposal-title" id={`${id}-title`}>{ticket.title}</h2>
+    {ticket.proposal_reason ? <div className="kb-section kb-proposal-why"><h3>Why Rem suggests this</h3><FoldedMarkdown text={ticket.proposal_reason} /></div> : null}
+    <DoneWhen ticket={ticket} />
+    {duplicate ? <MightDuplicate duplicate={duplicate} onOpen={onOpen} /> : null}
+    <div className="kb-actions kb-proposal-actions">
+      <button className="oh-btn small primary" type="button" aria-label={`Approve ${ticket.key}`} title="Approve for To do" onClick={() => onApprove(ticket)}><Check size={13} aria-hidden="true" />Approve</button>
+      <label className="oh-sr" htmlFor={`${id}-reason`}>{`Reason to decline ${ticket.key} (optional)`}</label>
+      <input id={`${id}-reason`} className="kb-input kb-proposal-reason" maxLength={1000} placeholder="Reason (optional)" value={reason}
+        onChange={event => setReason(event.target.value)} onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); decline(); } }} />
+      <button className="oh-btn small danger" type="button" aria-label={`Decline ${ticket.key}`} onClick={decline}>Decline</button>
+      <button ref={openRef} className="oh-btn small ghost" type="button" aria-label={`Open ${ticket.key}`} onClick={() => onOpen(ticket.ticket_id)}><ExternalLink size={13} aria-hidden="true" />Open</button>
+    </div>
+  </li>;
+}
+
+// A proposal's "Might duplicate REM-7": the key opens that ticket when the board has it.
+function MightDuplicate({ duplicate, onOpen }) {
+  return <p className="kb-duplicate" data-testid="ticket-might-duplicate"><Copy size={12} aria-hidden="true" />
+    <span>Might duplicate {duplicate.ticket ? <button type="button" className="kb-duplicate-key" title={`Open ${duplicate.key}: ${duplicate.ticket.title}`}
+      onClick={() => onOpen(duplicate.ticket.ticket_id)}>{duplicate.key}</button> : duplicate.key}</span></p>;
+}
+
+// Formatted text folded after 4 lines, with Show all under it when there's more. The fold is
+// measured, since formatted text wraps however it likes.
+function FoldedMarkdown({ text }) {
+  const [open, setOpen] = useState(false);
+  const [long, setLong] = useState(false);
+  const box = useRef(null);
+  const id = useId();
+  useLayoutEffect(() => {
+    const element = box.current;
+    if (!element || open) return undefined;
+    const check = () => setLong(element.scrollHeight > element.clientHeight + 1);
+    check();
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(check) : null;
+    observer?.observe(element);
+    return () => observer?.disconnect();
+  }, [text, open]);
+  return <div className="kb-description">
+    <div ref={box} id={id} className="kb-fold kb-fold-short" data-folded={!open || undefined} data-overflow={(long && !open) || undefined}><TicketMarkdown value={text} /></div>
+    {long ? <button type="button" className="kb-fold-toggle" aria-expanded={open} aria-controls={id} onClick={() => setOpen(value => !value)}>
+      {open ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}{open ? "Show less" : "Show all"}
+    </button> : null}
+  </div>;
+}
+
 // A finished ticket's work is on the branch its Rem run recorded. Its sheet shows the patch
 // while nothing is running on it.
 const hasPatch = ticket => !ticket.running && !ticket.proposed && ticket.status !== "cancelled"
@@ -219,13 +416,14 @@ const canDecide = ticket => ["done", "blocked"].includes(ticket.status) && !tick
 
 const priorityLabel = priority => PRIORITIES.find(([value]) => value === priority)?.[1] || (priority ? priority[0].toUpperCase() + priority.slice(1) : "Medium");
 
-function TicketSheet({ ticket, board, act, onMove, onDecline, apply, saveEdit, onClose, leaveRef }) {
+function TicketSheet({ ticket, board, act, onMove, onDecline, apply, saveEdit, onClose, onOpenTicket, leaveRef }) {
   const [reviewing, setReviewing] = useState(false);
   const projects = defaultParticipant(board)?.assignable || [];
   const owner = participantOf(ticket, board.participants);
   const assignee = assigneeChoices(ticket, board.participants);
   const note = scopeNote(ticket);
   const objective = objectiveLine(ticket);
+  const duplicate = ticket.proposed ? duplicateTarget(ticket, board) : null;
   const [reason, setReason] = useState("");
   const editable = canEditTicket(ticket);
   const base = { ticket_id: ticket.ticket_id, scope: ticket.scope, expected_revision: ticket.revision };
@@ -350,6 +548,7 @@ function TicketSheet({ ticket, board, act, onMove, onDecline, apply, saveEdit, o
     {ticket.auto_approved ? <p className="kb-auto-note" role="note" data-testid="ticket-auto-approved"><Sparkles size={13} aria-hidden="true" /><span>Approved by self-work, not by you, because auto-approval is on in Settings &gt; Rem. Edit, move or cancel it like any ticket.</span></p> : null}
     {ticket.proposed_on ? <p className="kb-auto-note" role="note" data-testid="ticket-proposed-on-note"><Monitor size={13} aria-hidden="true" /><span>Proposed by a self-work pass that ran on {ticket.proposed_on}.{ticket.proposed ? " What another computer proposes always waits for your approval, even with auto-approval on." : ""}</span></p> : null}
     {ticket.proposal_reason ? <div className="kb-section"><h3>Why Rem suggests this</h3><TicketMarkdown value={ticket.proposal_reason} /></div> : null}
+    {duplicate ? <MightDuplicate duplicate={duplicate} onOpen={onOpenTicket} /> : null}
     {ticket.skip_reason ? <div className="kb-section"><h3>Why Rem left this out</h3><p>{ticket.skip_reason}</p></div> : null}
     {objective ? <div className="kb-section" data-testid="ticket-objective-detail"><h3>Objective</h3><p>{objective.detail}{objective.off ? " Move it to In progress to start it anyway." : ""}</p></div> : null}
     {ticket.summary ? <div className="kb-section"><h3>Result</h3><TicketMarkdown value={ticket.summary} /></div> : null}
@@ -371,21 +570,14 @@ function TicketSheet({ ticket, board, act, onMove, onDecline, apply, saveEdit, o
       <button className="oh-btn primary" type="button" onClick={() => onMove("in_progress")}><Play size={14} />Resume</button>
     </div><p className="kb-hint">Resumes the same task in its thread. To end it instead, stop it from its task in Rem.</p></div> : null}
     {!ticket.proposed && !ticket.running && !ticket.paused ? <div className="kb-section kb-move"><h3>Move</h3><div className="kb-actions">
-      {ticket.status === "cancelled" ? <button className="oh-btn" type="button" onClick={() => onMove("backlog")}>Restore to Backlog</button> : <>
-        {canDropOn(ticket, "todo") ? <button className="oh-btn" type="button" onClick={() => onMove("todo")}>To do</button> : null}
-        {canDropOn(ticket, "in_progress") ? <button className="oh-btn" type="button" onClick={() => onMove("in_progress")}>Start now</button> : null}
-        {canDropOn(ticket, "backlog") ? <button className="oh-btn" type="button" onClick={() => onMove("backlog")}>Backlog</button> : null}
-        {ticket.scope === "rem" && canDropOn(ticket, "done") ? <button className="oh-btn" type="button" onClick={() => onMove("done")}>Mark done</button> : null}
-        {ticket.scope === "rem" && ticket.status !== "done" ? <button className="oh-btn ghost" type="button" onClick={() => { onMove("cancelled"); onClose(); }}>Cancel ticket</button> : null}
-      </>}
+      {ticketMoves(ticket).map(({ column, label }) => column === "cancelled"
+        ? <button key={column} className="oh-btn ghost" type="button" onClick={() => { onMove(column); onClose(); }}>{label}</button>
+        : <button key={column} className="oh-btn" type="button" onClick={() => onMove(column)}>{label}</button>)}
     </div></div> : null}
     <TicketTimeline ticket={ticket} />
     {guard.confirmDialog}
   </aside>;
 }
-
-// Rem writes ticket text in Markdown. The sheet shows it formatted, with no images.
-const TicketMarkdown = ({ value }) => <MarkdownContent compact images={false} className="oh-md" value={value} />;
 
 // A description longer than about 12 lines starts folded to its first few, so Done when,
 // Waits for and Move stay close. The phone folds it the same way. Lines are counted from the

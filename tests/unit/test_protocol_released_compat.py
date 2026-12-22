@@ -138,6 +138,16 @@ def _approval_choices(app: Any, peer: str, data_dir: Path, field: str) -> None:
     assert any(field in item for item in new), "the flag is what adds the field"
 
 
+def _approval_next(app: Any, peer: str, data_dir: Path) -> None:
+    """RemoteControl._snapshot leaves out next unless the phone asked with include_next."""
+    _remote_approvals(app, peer, data_dir)
+    for sequence, payload in enumerate(({}, {"include_choices": True}), start=1):
+        items = _approval_items(app, peer, sequence, payload)
+        assert items and all("next" not in item for item in items)
+    asked = {"include_choices": True, "include_next": True}
+    assert all("next" in item for item in _approval_items(app, peer, 3, asked))
+
+
 @dataclass(frozen=True)
 class Gated:
     kind: str
@@ -161,6 +171,12 @@ GATED = (
         ("approvals", "*", "reply"),
         "approval.request include_choices",
         lambda app, peer, data: _approval_choices(app, peer, data, "reply"),
+    ),
+    Gated(
+        "approval.snapshot",
+        ("approvals", "*", "next"),
+        "approval.request include_next",
+        _approval_next,
     ),
 )
 

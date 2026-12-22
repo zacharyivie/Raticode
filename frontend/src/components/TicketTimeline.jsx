@@ -1,15 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowRight, Check, ExternalLink, MessageSquare, Paperclip, X } from "lucide-react";
 import { AttachmentTile } from "./AttachmentTiles.jsx";
-import { checksLine, entryHeadline, entryTone, evidenceLine, readTimeline, sendComment, STATUS_LABELS, visibleEntries } from "../lib/remKanban.js";
+import MarkdownContent from "./MarkdownContent.jsx";
+import { checksLine, entryHeadline, entryTone, evidenceLine, sendComment, STATUS_LABELS, visibleEntries } from "../lib/remKanban.js";
+import { lastTicketTimeline, loadTicketTimeline } from "../lib/detailPrefetch.js";
 import { dateTime, timeAgo } from "../lib/timeText.js";
 import { openRemThread } from "../lib/remHomeStore.js";
 import { startPolling } from "../lib/refresh.js";
 
+// Rem writes ticket text in Markdown. The sheet and its history show it formatted, with no
+// images.
+export const TicketMarkdown = ({ value }) => <MarkdownContent compact images={false} className="oh-md" value={value} />;
+
 // A ticket's history under its details: each status change with the reason taken from its run
 // or review, and comments from you, Rem and workers, oldest first.
 export default function TicketTimeline({ ticket, interval = 5000 }) {
-  const [view, setView] = useState(null);
+  // Opens on the history read on hover or kept from the last time it was open.
+  const [view, setView] = useState(() => lastTicketTimeline(ticket));
   const [error, setError] = useState("");
   const [expanded, setExpanded] = useState(false);
   const [draft, setDraft] = useState("");
@@ -17,21 +24,36 @@ export default function TicketTimeline({ ticket, interval = 5000 }) {
   const address = `${ticket.scope}:${ticket.ticket_id}`;
   const ticketRef = useRef(ticket);
   ticketRef.current = ticket;
-  const refresh = useCallback(async () => {
+  // The first read joins one a hover already started; later ones (polls, after a
+  // comment or a status change) are fresh, since an earlier read can't show the change.
+  const refresh = useCallback(async ({ fresh = true } = {}) => {
+    const current = ticketRef.current;
     try {
-      setView(await readTimeline(ticketRef.current));
-      setError("");
+      const next = await loadTicketTimeline(current, { fresh });
+      if (ticketRef.current.ticket_id === current.ticket_id && ticketRef.current.scope === current.scope) {
+        setView(next);
+        setError("");
+      }
     } catch (failure) {
       setError(failure.message);
     }
   }, []);
+  const opened = useRef("");
   useEffect(() => {
-    setView(null);
+    if (opened.current && opened.current !== address) setView(lastTicketTimeline(ticketRef.current));
+    opened.current = address;
     setExpanded(false);
-    return startPolling(refresh, { interval, immediate: true, label: "the ticket's history" });
+    void refresh({ fresh: false });
+    return startPolling(refresh, { interval, label: "the ticket's history" });
   }, [address, interval, refresh]);
   // A status change shows up in the timeline as soon as the board sees it.
-  useEffect(() => { refresh(); }, [ticket.revision, ticket.status, refresh]);
+  const seenRevision = useRef(`${ticket.revision}:${ticket.status}`);
+  useEffect(() => {
+    const next = `${ticket.revision}:${ticket.status}`;
+    if (seenRevision.current === next) return;
+    seenRevision.current = next;
+    void refresh();
+  }, [ticket.revision, ticket.status, refresh]);
   const submit = async event => {
     event.preventDefault();
     const body = draft.trim();
@@ -107,7 +129,7 @@ function TimelineEntry({ entry }) {
       {entry.kind === "status" && entry.from && entry.to ? <p className="kb-entry-move" aria-label={`From ${STATUS_LABELS[entry.from] || entry.from} to ${STATUS_LABELS[entry.to] || entry.to}`}>
         <span>{STATUS_LABELS[entry.from] || entry.from}</span><ArrowRight size={11} aria-hidden="true" /><span>{STATUS_LABELS[entry.to] || entry.to}</span>
       </p> : null}
-      {entry.body ? <p className="kb-entry-body">{entry.body}</p> : null}
+      {entry.body ? <div className="kb-entry-body"><TicketMarkdown value={entry.body} /></div> : null}
       {entry.checks?.length ? <div className="kb-entry-checks">
         <p>{summary}</p>
         <ul>{entry.checks.map(check => <li key={check.name} className={check.result === "pass" ? "pass" : check.result === "fail" ? "fail" : "open"}>
@@ -115,7 +137,7 @@ function TimelineEntry({ entry }) {
           <span>{check.name}</span>
         </li>)}</ul>
       </div> : null}
-      {entry.details ? <details className="kb-entry-details"><summary>Show the full text</summary><p>{entry.details}</p></details> : null}
+      {entry.details ? <details className="kb-entry-details"><summary>Show the full text</summary><div className="kb-entry-full"><TicketMarkdown value={entry.details} /></div></details> : null}
       {entry.thread_id ? <button type="button" className="oh-btn small ghost" onClick={() => openRemThread(entry.thread_id)}><ExternalLink size={12} />Open its thread</button> : null}
     </div>
   </li>;

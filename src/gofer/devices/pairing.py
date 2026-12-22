@@ -27,6 +27,9 @@ UNUSED_RELAY_ORIGIN = "https://relay.invalid"
 
 
 def relay_origin(value: str) -> str:
+    if not isinstance(value, str):
+        # urlsplit raises AttributeError for a number, which nothing above catches.
+        raise PairingError("invalid_relay_origin")
     try:
         url = urlsplit(value)
         if (
@@ -228,8 +231,12 @@ def parse_invitation(uri: str, now: float) -> tuple[bytes, dict[str, Any]]:
             decoded = base64.urlsafe_b64decode(data[name] + "=")
             if base64.urlsafe_b64encode(decoded).rstrip(b"=").decode() != data[name]:
                 raise ValueError()
-        if type(data["expires_at"]) is not int or not now < data["expires_at"] <= now + 300:
-            raise PairingError("invitation_expired_or_clock_mismatch")
-        return raw, data
+        if type(data["expires_at"]) is not int:
+            raise ValueError()
     except (ValueError, TypeError, KeyError):
         raise PairingError("invalid_or_expired_invitation") from None
+    # Outside the try: PairingError is a ValueError, so the handler above would
+    # turn this code into the general one and hide the clock advice it carries.
+    if not now < data["expires_at"] <= now + 300:
+        raise PairingError("invitation_expired_or_clock_mismatch")
+    return raw, data

@@ -37,9 +37,12 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from gofer.core.provider_groups import provider_label
 from gofer.utils.instants import stored_instant
 
 PROVIDER = "claude_code"
+# How a sentence names a blank provider, which is PROVIDER.
+BLANK_PROVIDER_NAME = "Claude Code"
 WINDOW = "seven_day"
 SETTING = "daily_allowance_percent"
 STATE_KEY = "self_work_daily"
@@ -170,15 +173,11 @@ def account_state(state: dict[str, Any], key: str) -> dict[str, Any]:
     return dict(found) if isinstance(found, dict) else {}
 
 
-def provider_label(provider: str) -> str:
-    from gofer.core.provider_usage import PROVIDER_LABELS
-
-    return PROVIDER_LABELS.get(provider, provider or "Claude Code")
-
-
 def whose(account: str, provider: str = PROVIDER) -> str:
     """Whose allowance a sentence names: an account's, or a provider's default sign-in's."""
-    return f"{account}'s" if account else f"the {provider_label(provider)}"
+    if account:
+        return f"{account}'s"
+    return f"the {provider_label(provider, default=BLANK_PROVIDER_NAME)}"
 
 
 def allowance(account: str, reading: dict[str, Any] | None, provider: str = PROVIDER) -> str:
@@ -320,10 +319,11 @@ def limit(
             if seen
             else "there hasn't been one yet"
         )
+        name = provider_label(provider, default=BLANK_PROVIDER_NAME)
         needs = (
             f"a reading of {allowance(account, reading, provider)}"
             if account
-            else f"a {provider_label(provider)} {measure(reading)} reading"
+            else f"a {name} {measure(reading)} reading"
         )
         return "daily_allowance_unknown", (
             f"Starting nothing new: the daily cap needs {needs} "
@@ -366,8 +366,8 @@ def view(
         current = (
             f"No current reading of {named}, so self-work starts nothing new on it."
             if account
-            else f"No current {provider_label(provider)} usage reading, so self-work starts "
-            "nothing new."
+            else f"No current {provider_label(provider, default=BLANK_PROVIDER_NAME)} usage "
+            "reading, so self-work starts nothing new."
         )
         message = f"{current} Used today: about {percent_text(used)} of {cap_text(cap, reading)}."
     elif scaled(reading):

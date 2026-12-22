@@ -133,6 +133,30 @@ class DesktopControlTest {
         assertNull((DesktopViews.parse("rem.home", forged) as RemHome).messages.single().referenced)
     }
 
+    /** The desktop lists a group's tasks and files oldest first; past the phone's limits it keeps the newest, so a running one stays. */
+    @Test fun aLongGroupKeepsItsNewestTasksAndFiles() {
+        val tasks = org.json.JSONArray().apply { (1..40).forEach { put(JSONObject().put("task_id", "t$it").put("title", "Task $it").put("state", if (it == 40) "executing" else "succeeded")) } }
+        val files = org.json.JSONArray().apply { (1..50).forEach { put(JSONObject().put("name", "f$it.txt").put("size", 1).put("href", "/work/f$it.txt")) } }
+        val root = JSONObject().put("id", "root").put("role", "user").put("body", "Do it")
+            .put("replies", JSONObject().put("count", 90).put("ids", org.json.JSONArray().put("a")).put("tasks", tasks).put("files", files))
+        val home = DesktopViews.parse("rem.home", JSONObject().put("messages", org.json.JSONArray().put(root))) as RemHome
+        val replies = home.messages.single().replies!!
+        assertEquals((11..40).map { "t$it" }, replies.tasks.map { it.work.taskId })
+        assertEquals("executing", replies.tasks.last().work.state)
+        assertEquals((11..50).map { "f$it.txt" }, replies.files.map { it.name })
+    }
+
+    /** Each file of a group names the tasks whose messages show it, so the chat lists only the newest tasks' files. */
+    @Test fun aGroupsFilesNameTheirTasks() {
+        val files = org.json.JSONArray()
+            .put(JSONObject().put("name", "shot.png").put("size", 1).put("href", "/work/shot.png").put("task_ids", org.json.JSONArray().put("t1").put("t2")))
+            .put(JSONObject().put("name", "answer.html").put("size", 1).put("href", "/work/answer.html"))
+        val root = JSONObject().put("id", "root").put("role", "user").put("body", "Do it")
+            .put("replies", JSONObject().put("count", 2).put("ids", org.json.JSONArray().put("a")).put("files", files))
+        val home = DesktopViews.parse("rem.home", JSONObject().put("messages", org.json.JSONArray().put(root))) as RemHome
+        assertEquals(listOf(listOf("t1", "t2"), emptyList()), home.messages.single().replies!!.files.map { it.taskIds })
+    }
+
     @Test fun parsesTheDesktopsRealResults() {
         val overview = DesktopViews.parse("overview", desktop.getJSONObject("overview")) as DesktopOverview
         assertEquals(setOf("Notes", "Code"), overview.projects.map { it.second }.toSet())

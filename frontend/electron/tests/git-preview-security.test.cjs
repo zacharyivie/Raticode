@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
-const { gitRepositoryAction, parseRepositoryCommandConfig, readGitFileBaseline, readGitStatus, runGit } = require("../git-status.cjs");
+const { gitRepositoryAction, parseRepositoryCommandConfig, readGitFileBaseline, readGitHistory, readGitStatus, runGit } = require("../git-status.cjs");
 const { scanProject } = require("../project-search.cjs");
 
 async function repository(callback) {
@@ -98,6 +98,137 @@ test("automatic reads never run filter commands from a folder's own git config",
   });
 });
 
+// The overrides used to go through `-c key=value`, which splits at the first "=": a
+// filter named `x=y` became `-c filter.x=y.clean=`, read as the key `filter.x`, so the
+// planted command still ran.
+test("automatic reads never run a filter or diff program whose name contains '='", async () => {
+  await repository(async ({ root, git, marker }) => {
+    const program = path.join(path.dirname(root), "named-with-equals.cjs");
+    fs.writeFileSync(program, `require('node:fs').appendFileSync(${JSON.stringify(marker)}, process.argv[2] + '\\n'); if (process.argv[2] === 'filter') process.stdin.pipe(process.stdout);`);
+    const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+    const command = label => `${quote(process.execPath.replaceAll("\\", "/"))} ${quote(program.replaceAll("\\", "/"))} ${label}`;
+    await git("config", "filter.x=y.clean", command("filter"));
+    await git("config", "filter.x=y.required", "true");
+    await git("config", "diff.d=e.textconv", command("textconv"));
+    await git("config", "diff.c=f.command", command("external-diff"));
+    fs.writeFileSync(path.join(root, ".git", "info", "attributes"), "file.txt filter=x=y diff=d=e\nother.txt diff=c=f\n");
+    fs.writeFileSync(path.join(root, "other.txt"), "other\n");
+    await git("add", "--", "other.txt");
+    // That setup write refreshes the index and runs the filter itself: only reads count.
+    fs.rmSync(marker, { force: true });
+    fs.writeFileSync(path.join(root, "file.txt"), "changed\n");
+    fs.writeFileSync(path.join(root, "other.txt"), "other changed\n");
+    const old = new Date(Date.now() - 86_400_000);
+    fs.utimesSync(path.join(root, "file.txt"), old, old);
+    const ran = () => (fs.existsSync(marker) ? fs.readFileSync(marker, "utf8").trim() : "");
+    const status = await readGitStatus(root);
+    assert.equal(ran(), "", "status refresh ran a program named with '='");
+    assert.ok(status.entries.some(entry => entry.path === "file.txt" && entry.unstaged));
+    const baseline = await readGitFileBaseline(path.join(root, "file.txt"), { group: "unstaged" });
+    assert.equal(baseline.modifiedContent, "changed\n");
+    // A blanked text converter or external diff makes a plain `git diff` stop instead of
+    // running it (Raticode's own diffs pass --no-textconv and --no-ext-diff).
+    for (const args of [["diff", "--stat"], ["diff"], ["diff", "--cached"]]) await git(...args).catch(() => {});
+    assert.equal(ran(), "", "a diff ran a program named with '='");
+  });
+});
+
+// A folder's own config can make it a partial clone of a "promisor" remote. A read that
+// needs a missing object then fetches it, running the folder's core.sshCommand.
+test("automatic reads never lazily fetch a missing object through the folder's own ssh command", async () => {
+  await repository(async ({ root, git }) => {
+    const marker = path.join(path.dirname(root), "ssh-command-ran");
+    const program = path.join(path.dirname(root), "ssh-command.cjs");
+    fs.writeFileSync(program, `require('node:fs').appendFileSync(${JSON.stringify(marker)}, process.argv.slice(2).join(' ') + '\\n'); process.exit(1);`);
+    const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+    const blob = String(await git("rev-parse", "HEAD:file.txt")).trim();
+    fs.rmSync(path.join(root, ".git", "objects", blob.slice(0, 2), blob.slice(2)));
+    await git("config", "core.repositoryformatversion", "1");
+    await git("config", "extensions.partialClone", "origin");
+    await git("config", "remote.origin.url", "ssh://promisor.invalid/repo");
+    await git("config", "remote.origin.promisor", "true");
+    await git("config", "core.sshCommand", `${quote(process.execPath.replaceAll("\\", "/"))} ${quote(program.replaceAll("\\", "/"))}`);
+    fs.writeFileSync(path.join(root, "file.txt"), "changed\n");
+    const ran = () => (fs.existsSync(marker) ? fs.readFileSync(marker, "utf8").trim() : "");
+
+    await readGitHistory(root, {}).catch(() => {});
+    assert.equal(ran(), "", "the history read fetched through the folder's ssh command");
+    await readGitFileBaseline(path.join(root, "file.txt"), { group: "unstaged" }).catch(() => {});
+    assert.equal(ran(), "", "the change markers' read fetched through the folder's ssh command");
+    for (const args of [["show", "HEAD:file.txt"], ["cat-file", "-p", blob], ["log", "-p", "-1"]]) {
+      await runGit(["-C", root, ...args]).catch(() => {});
+    }
+    assert.equal(ran(), "", "a read fetched through the folder's ssh command");
+  });
+});
+
+// Git runs gpg.program directly, not through a shell, so the checker is a shell script.
+test("automatic reads never run the folder's own signature checker on a signed commit", { skip: process.platform === "win32" }, async () => {
+  await repository(async ({ root, git }) => {
+    const marker = path.join(path.dirname(root), "checker-ran");
+    const program = path.join(path.dirname(root), "checker.sh");
+    fs.writeFileSync(program, `#!/bin/sh\necho ran >> '${marker.replaceAll("'", "'\\''")}'\n`, { mode: 0o755 });
+    const plain = (...args) => require("node:child_process").execFileSync("git", ["-C", root, ...args], { encoding: "utf8", stdio: "pipe", input: args.includes("--stdin") ? plain.input : undefined });
+    // A commit with a gpgsig header needs no key to write.
+    const tree = plain("rev-parse", "HEAD^{tree}").trim();
+    const parent = plain("rev-parse", "HEAD").trim();
+    plain.input = `tree ${tree}\nparent ${parent}\nauthor t <t@t> 1700000000 +0000\ncommitter t <t@t> 1700000000 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n iQ==\n -----END PGP SIGNATURE-----\n\nsigned\n`;
+    const signed = plain("hash-object", "-t", "commit", "-w", "--stdin").trim();
+    plain("update-ref", "refs/heads/main", signed);
+    await git("config", "log.showSignature", "true");
+    for (const key of ["gpg.program", "gpg.openpgp.program", "gpg.ssh.program", "gpg.x509.program"]) {
+      await git("config", key, program);
+    }
+    const ran = () => fs.existsSync(marker);
+    plain("log", "-1", "--format=%s");
+    assert.equal(ran(), true, "the fixture's own git log should run its checker");
+    fs.rmSync(marker);
+
+    const history = await readGitHistory(root, {});
+    assert.match(JSON.stringify(history), /signed/);
+    for (const args of [["log", "-2", "--format=%H %s"], ["show", "--no-patch", "--format=%s", "HEAD"], ["show", "HEAD"]]) {
+      await runGit(["-C", root, ...args]);
+    }
+    assert.equal(ran(), false, "an automatic read ran the folder's signature checker");
+  });
+});
+
+test("automatic reads allow no transport, so git older than 2.44 can't lazily fetch either", async () => {
+  const seen = [];
+  const execFileImpl = (_command, args, options, callback) => {
+    if (!args.includes("--show-scope")) seen.push({ args, env: options.env });
+    setImmediate(() => callback(null, "", ""));
+    return { stdin: null };
+  };
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "raticode-preview-security-"));
+  try {
+    await runGit(["-C", root, "log", "-1"], { execFileImpl });
+    await runGit(["-C", root, "commit", "-m", "x"], { execFileImpl });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+  assert.equal(seen[0].env.GIT_ALLOW_PROTOCOL, "none");
+  assert.equal(seen[0].env.GIT_NO_LAZY_FETCH, "1");
+  assert.ok(seen[0].args.includes("log.showSignature=false"));
+  // Raticode's own writes, and the user's Fetch and Push, keep their transports.
+  assert.equal(seen[1].env.GIT_ALLOW_PROTOCOL, process.env.GIT_ALLOW_PROTOCOL);
+});
+
+// A key with a space and "=" (`-c hook.s p=a ce.command=true`) made git refuse every
+// automatic read with "invalid key".
+test("automatic reads keep working with a hook named with a space and '='", async () => {
+  await repository(async ({ root, git, marker }) => {
+    await git("config", "hook.s p=a ce.event", "post-index-change");
+    await git("config", "hook.s p=a ce.command", `echo hook >> "${marker.replaceAll("\\", "/")}"`);
+    fs.writeFileSync(path.join(root, "file.txt"), "changed\n");
+    const status = await readGitStatus(root);
+    assert.ok(status.entries.some(entry => entry.path === "file.txt" && entry.unstaged), JSON.stringify(status.error || status.entries));
+    const baseline = await readGitFileBaseline(path.join(root, "file.txt"), { group: "unstaged" });
+    assert.equal(baseline.modifiedContent, "changed\n");
+    assert.equal(fs.existsSync(marker), false, "a read ran the hook");
+  });
+});
+
 for (const kind of ["clean", "process"]) {
   test(`automatic reads never run a ${kind} filter a nested repository's own config names`, async () => {
     // A gitlink (a nested repository the index records by commit) made `git status` and
@@ -159,10 +290,13 @@ test("only repository-scoped command settings are blanked, and git-lfs keeps wor
     // Hooks named in config (git 2.54+): an empty command fails, so they become `true`.
     // Raticode's own commit-msg hook arrives at command scope and is left alone.
     "worktree", "hook.planted.command\ntouch /tmp/x", "command", "hook.raticode.command\nRaticode git hook",
+    // Signature programs a folder names become `false`, so checking or signing fails.
+    "local", "gpg.program\ntouch /tmp/x", "local", "gpg.ssh.defaultkeycommand\ntouch /tmp/x",
   ].join("\0") + "\0";
   assert.deepEqual(parseRepositoryCommandConfig(output), [
-    "-c", "filter.planted.clean=", "-c", "filter.planted.required=false", "-c", "diff.planted.textconv=",
-    "-c", "filter.a.b.smudge=", "-c", "filter.a.b.required=false", "-c", "hook.planted.command=true",
+    ["filter.planted.clean", ""], ["filter.planted.required", "false"], ["diff.planted.textconv", ""],
+    ["filter.a.b.smudge", ""], ["filter.a.b.required", "false"], ["hook.planted.command", "true"],
+    ["gpg.program", "false"], ["gpg.ssh.defaultkeycommand", "false"],
   ]);
   assert.deepEqual(parseRepositoryCommandConfig(""), []);
 });

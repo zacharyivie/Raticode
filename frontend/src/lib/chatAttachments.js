@@ -87,8 +87,12 @@ export async function uploadChatAttachments(attachments, threadId, fetchImpl = f
 
 // Resolves to { sessionId, engine, engineName, notice }. engine is "macos", "windows" or
 // "offline"; notice says why the OS recognizer wasn't used, when it wasn't.
-export async function startStreamingTranscription(fetchImpl = fetch) {
-  const payload = await postTranscriptionRequest("/chat/transcribe/start", {}, fetchImpl);
+// purpose "wake": a wake word check, which the backend leaves out of the everyday log.
+// listenFor: words the offline model listens for harder, such as the wake word.
+export async function startStreamingTranscription(fetchImpl = fetch, { purpose = "", listenFor = [] } = {}) {
+  const words = listenFor.filter(word => typeof word === "string" && word.trim());
+  const body = { ...(purpose ? { purpose } : {}), ...(words.length ? { listenFor: words } : {}) };
+  const payload = await postTranscriptionRequest("/chat/transcribe/start", body, fetchImpl);
   const sessionId = String(payload.sessionId || "");
   if (!sessionId) throw new Error("The local transcription session did not start.");
   return {
@@ -99,8 +103,18 @@ export async function startStreamingTranscription(fetchImpl = fetch) {
   };
 }
 
-export async function streamTranscriptionChunk(sessionId, pcm, fetchImpl = fetch) {
+// Loads the offline speech model now and keeps it loaded for a while (the backend's
+// SPEECH_KEEP_READY_SECONDS), so RT Computer Use's microphone is ready when clicked.
+// Resolves to { ready, loadMs }; ready is false when the model isn't downloaded.
+export async function prepareStreamingTranscription(fetchImpl = fetch) {
+  return postTranscriptionRequest("/chat/transcribe/prepare", {}, fetchImpl);
+}
+
+export async function streamTranscriptionChunk(sessionId, pcm, fetchImpl = fetch, liveVoice = null) {
   return postTranscriptionRequest("/chat/transcribe/chunk", {
+    ...(liveVoice ? {
+      liveVoice: true, discardPhrase: liveVoice.discardPhrase, ...(liveVoice.answering ? { answering: true } : {}),
+    } : {}),
     data: arrayBufferToBase64(pcm),
     sessionId,
   }, fetchImpl);

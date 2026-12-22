@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
+import shutil
 import threading
 import time
 import uuid
@@ -19,10 +19,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
+from gofer.core import provider_configs
 from gofer.core.agent import AgentResult
 from gofer.core.credential_mask import WriteLimit, masked_command
 from gofer.core.cursor_models import cursor_model_id
-from gofer.core.prompt_envelope import AgentResources
+from gofer.core.prompt_envelope import COMPUTER_MCP_NAME, AgentResources
 from gofer.core.provider_capabilities import (
     PROVIDER_BINARIES,
     ProviderId,
@@ -37,6 +38,7 @@ from gofer.subscriptions.event_stream import collect_stream, stream_result
 from gofer.subscriptions.tool_trace import normalize_tool_trace
 from gofer.subscriptions.usage import normalize_usage, track_invocation
 from gofer.utils.atomic_output import mkdir_without_links
+from gofer.utils.private_files import write_private_text
 from gofer.utils.process import env_with_executable_on_path, run_subprocess, stream_subprocess
 from gofer.utils.protocol import ProtocolLines, ProtocolRecordLimitError, retained_text
 from gofer.utils.terminal_text import plain_terminal_text
@@ -479,6 +481,153 @@ async def check_cursor_plugins(
 
 
 @contextmanager
+def _run_folder(data_dir: Path | None) -> Iterator[str]:
+    folder = provider_configs.turn_folder(data_dir)
+    try:
+        yield str(folder)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _cursor_plugin_args(
+    directory: str,
+    alias_prefix: str,
+    servers: dict[str, Any],
+    grants: dict[str, list[str]],
+    secrets: dict[str, dict[str, dict[str, str]]],
+    resources: AgentResources,
+    read_only: bool,
+    shell: bool,
+    tool_free: bool,
+) -> tuple[list[str], dict[str, str], list[Path]]:
+    """Cursor's per-run plugin folder and config: (args, environment, secret files)."""
+    secret_files: list[Path] = []
+    # Cursor rejects plugin roots with fewer than three path
+    # components, such as a folder right under /tmp. Keep the
+    # plugin inside our private invocation directory.
+    # Extension plugins also derive their identity from the folder
+    # name. Match the manifest and the exact MCP permission grants.
+    root = Path(directory) / alias_prefix
+    root.mkdir(exist_ok=True)
+    (root / ".cursor-plugin").mkdir(exist_ok=True)
+    (root / ".cursor-plugin/plugin.json").write_text(
+        json.dumps({"name": alias_prefix, "version": "1.0.0"})
+    )
+    for alias, entry in servers.items():
+        if grants[alias] != ["*"]:
+            entry["enabledTools"] = grants[alias]
+        entry.update(secrets.get(alias, {}))
+    write_private_text(root / ".mcp.json", json.dumps({"mcpServers": servers}))
+    if secrets:
+        secret_files.append(root / ".mcp.json")
+    allow = ["Read(*)"] if read_only else ["Read(*)", "Write(*)"]
+    deny = ["Write(*)"] if read_only else []
+    native_tools = [
+        "read_tool_call",
+        "edit_tool_call",
+        "delete_tool_call",
+        "glob_tool_call",
+        "grep_tool_call",
+        "ls_tool_call",
+        "read_lints_tool_call",
+        "update_todos_tool_call",
+        "read_todos_tool_call",
+        "mcp_tool_call",
+        # Required by Cursor's deferred MCP tool discovery, even
+        # when this invocation has no selected MCP servers.
+        "get_mcp_tools_tool_call",
+    ]
+    if read_only:
+        native_tools = [
+            tool for tool in native_tools if tool not in {"edit_tool_call", "delete_tool_call"}
+        ]
+    if tool_free:
+        native_tools = []
+        allow = []
+        deny = ["Read(*)", "Write(*)", "Shell(*)", "WebSearch(*)", "Mcp(*)"]
+    if shell:
+        allow.append("Shell(*)")
+        native_tools += ["shell_tool_call", "write_shell_stdin_tool_call"]
+    else:
+        deny.append("Shell(*)")
+    if resources.web:
+        allow.append("WebFetch(*)")
+        native_tools += [
+            "web_search_tool_call",
+            "fetch_tool_call",
+            "web_fetch_tool_call",
+        ]
+    else:
+        deny.append("WebFetch(*)")
+    if resources.agents and not tool_free:
+        native_tools.append("task_tool_call")
+    for alias, tools in grants.items():
+        for tool in tools:
+            allow.append(f"Mcp(plugin-{alias_prefix}-{alias}:{tool})")
+    config_dir = root / "config"
+    config_dir.mkdir(exist_ok=True)
+    (config_dir / "cli-config.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "editor": {"vimMode": False},
+                "permissions": {"allow": allow, "deny": deny},
+                "approvalMode": "allowlist",
+                "autoAcceptWebSearch": resources.web,
+            }
+        )
+    )
+    args = [
+        "--plugin-dir",
+        str(root),
+        "--disable-project-configs",
+        "--allowed-tools",
+        ",".join(native_tools),
+    ]
+    return args, {"CURSOR_CONFIG_DIR": str(config_dir)}, secret_files
+
+
+def _copilot_mcp_args(
+    directory: str,
+    servers: dict[str, Any],
+    grants: dict[str, list[str]],
+    secrets: dict[str, dict[str, dict[str, str]]],
+    resources: AgentResources,
+    read_only: bool,
+    shell: bool,
+    tool_free: bool,
+) -> tuple[list[str], dict[str, str], list[Path]]:
+    """Copilot's per-run MCP config file and tool rules: (args, environment, secret files)."""
+    args: list[str] = []
+    secret_files: list[Path] = []
+    for alias, entry in servers.items():
+        entry["tools"] = grants[alias]
+        if "url" in entry:
+            entry["type"] = "http"
+        entry.update(secrets.get(alias, {}))
+    config = Path(directory) / "mcp.json"
+    write_private_text(config, json.dumps({"mcpServers": servers}))
+    if secrets:
+        secret_files.append(config)
+    args += ["--additional-mcp-config", "@" + str(config)]
+    args += ["--allow-tool", "read"]
+    args += ["--deny-tool" if read_only else "--allow-tool", "write"]
+    args += [
+        "--allow-tool" if shell else "--deny-tool",
+        "shell",
+    ]
+    args += ["--allow-tool" if resources.web else "--deny-tool", "url"]
+    if not resources.agents:
+        args += ["--excluded-tools", "task"]
+    if tool_free:
+        args += ["--available-tools", "", "--deny-tool", "read"]
+    for alias, tools in grants.items():
+        for tool in tools:
+            args += ["--allow-tool", alias if tool == "*" else f"{alias}({tool})"]
+    return args, {}, secret_files
+
+
+@contextmanager
 def cli_invocation(
     provider: str,
     command: list[str],
@@ -492,8 +641,13 @@ def cli_invocation(
     tool_free: bool = False,
     structured_output: bool = False,
     write_limited: bool = False,
+    data_dir: Path | None = None,
 ) -> Iterator[tuple[list[str], dict[str, str]]]:
     """Own additive per-run config through subprocess drain, preserving login stores.
+
+    Without ``session_dir`` the config goes in a folder of this run's own in the
+    ``provider-configs`` folder of ``data_dir`` (default: Raticode's data folder), which
+    every sandbox hides (``gofer.core.provider_configs``), removed when the run ends.
 
     A read-only turn gets no tools that change files. Its shell stays only when the
     turn is write-limited (credential_mask.WriteLimit), whose disk is read-only apart
@@ -512,24 +666,42 @@ def cli_invocation(
     if session_dir is not None:
         mkdir_without_links(session_dir)
     directory_context = (
-        nullcontext(str(session_dir))
-        if session_dir is not None
-        else tempfile.TemporaryDirectory(prefix="raticode-provider-")
+        nullcontext(str(session_dir)) if session_dir is not None else _run_folder(data_dir)
     )
+    # Files holding a server's secret values. A saved session folder outlives the turn,
+    # so they are deleted once the provider has exited.
+    secret_files: list[Path] = []
     with directory_context as directory:
         if resources is not None:
-            alias_prefix = "raticode-" + (session_dir.name if session_dir else uuid.uuid4().hex)
+            generation = session_dir.name if session_dir else uuid.uuid4().hex
+            alias_prefix = "raticode-" + generation
             servers: dict[str, Any] = {}
             grants: dict[str, list[str]] = {}
+            # Saved workflow secrets (gofer.core.mcp_secrets) go only in the private files
+            # Cursor and Copilot read; other providers never get such a server.
+            secrets: dict[str, dict[str, dict[str, str]]] = {}
             for server in resources.mcpServers:
                 if not server.enabled:
                     continue
-                alias = alias_prefix + "-" + server.name
+                # OpenCode sends <alias>_<tool> to models with a 64-character limit.
+                # Keep the full generation so resumed turns share only their own alias.
+                if (
+                    provider == "opencode"
+                    and resources.computer
+                    and server.name == COMPUTER_MCP_NAME
+                ):
+                    alias = f"rt-{generation}-{server.name}"
+                else:
+                    alias = alias_prefix + "-" + server.name
                 servers[alias] = (
                     {"command": server.command, "args": server.args}
                     if server.type == "stdio"
                     else {"url": server.url}
                 )
+                if server.secret_headers():
+                    secrets[alias] = {"headers": server.secret_headers()}
+                elif server.secret_env():
+                    secrets[alias] = {"env": server.secret_env()}
                 if server.name == "second_brain":
                     if (
                         not second_brain_cli_path
@@ -543,112 +715,15 @@ def cli_invocation(
                     grants[alias] = ["rules", "search", "read_note", "save_note"]
                 else:
                     grants[alias] = ["*"]
+            rules = (resources, read_only, shell, tool_free)
             if provider == "cursor":
-                # Cursor rejects plugin roots with fewer than three path
-                # components, including /tmp/raticode-provider-*. Keep the
-                # plugin inside our private invocation directory.
-                # Extension plugins also derive their identity from the folder
-                # name. Match the manifest and the exact MCP permission grants.
-                root = Path(directory) / alias_prefix
-                root.mkdir(exist_ok=True)
-                (root / ".cursor-plugin").mkdir(exist_ok=True)
-                (root / ".cursor-plugin/plugin.json").write_text(
-                    json.dumps({"name": alias_prefix, "version": "1.0.0"})
+                added = _cursor_plugin_args(
+                    directory, alias_prefix, servers, grants, secrets, *rules
                 )
-                for alias, entry in servers.items():
-                    if grants[alias] != ["*"]:
-                        entry["enabledTools"] = grants[alias]
-                (root / ".mcp.json").write_text(json.dumps({"mcpServers": servers}))
-                allow = ["Read(*)"] if read_only else ["Read(*)", "Write(*)"]
-                deny = ["Write(*)"] if read_only else []
-                native_tools = [
-                    "read_tool_call",
-                    "edit_tool_call",
-                    "delete_tool_call",
-                    "glob_tool_call",
-                    "grep_tool_call",
-                    "ls_tool_call",
-                    "read_lints_tool_call",
-                    "update_todos_tool_call",
-                    "read_todos_tool_call",
-                    "mcp_tool_call",
-                    # Required by Cursor's deferred MCP tool discovery, even
-                    # when this invocation has no selected MCP servers.
-                    "get_mcp_tools_tool_call",
-                ]
-                if read_only:
-                    native_tools = [
-                        tool
-                        for tool in native_tools
-                        if tool not in {"edit_tool_call", "delete_tool_call"}
-                    ]
-                if tool_free:
-                    native_tools = []
-                    allow = []
-                    deny = ["Read(*)", "Write(*)", "Shell(*)", "WebSearch(*)", "Mcp(*)"]
-                if shell:
-                    allow.append("Shell(*)")
-                    native_tools += ["shell_tool_call", "write_shell_stdin_tool_call"]
-                else:
-                    deny.append("Shell(*)")
-                if resources.web:
-                    allow.append("WebFetch(*)")
-                    native_tools += [
-                        "web_search_tool_call",
-                        "fetch_tool_call",
-                        "web_fetch_tool_call",
-                    ]
-                else:
-                    deny.append("WebFetch(*)")
-                if resources.agents and not tool_free:
-                    native_tools.append("task_tool_call")
-                for alias, tools in grants.items():
-                    for tool in tools:
-                        allow.append(f"Mcp(plugin-{alias_prefix}-{alias}:{tool})")
-                config_dir = root / "config"
-                config_dir.mkdir(exist_ok=True)
-                (config_dir / "cli-config.json").write_text(
-                    json.dumps(
-                        {
-                            "version": 1,
-                            "editor": {"vimMode": False},
-                            "permissions": {"allow": allow, "deny": deny},
-                            "approvalMode": "allowlist",
-                            "autoAcceptWebSearch": resources.web,
-                        }
-                    )
-                )
-                child_env["CURSOR_CONFIG_DIR"] = str(config_dir)
-                args += [
-                    "--plugin-dir",
-                    str(root),
-                    "--disable-project-configs",
-                    "--allowed-tools",
-                    ",".join(native_tools),
-                ]
             elif provider == "copilot":
-                for alias, entry in servers.items():
-                    entry["tools"] = grants[alias]
-                    if "url" in entry:
-                        entry["type"] = "http"
-                config = Path(directory) / "mcp.json"
-                config.write_text(json.dumps({"mcpServers": servers}))
-                args += ["--additional-mcp-config", "@" + str(config)]
-                args += ["--allow-tool", "read"]
-                args += ["--deny-tool" if read_only else "--allow-tool", "write"]
-                args += [
-                    "--allow-tool" if shell else "--deny-tool",
-                    "shell",
-                ]
-                args += ["--allow-tool" if resources.web else "--deny-tool", "url"]
-                if not resources.agents:
-                    args += ["--excluded-tools", "task"]
-                if tool_free:
-                    args += ["--available-tools", "", "--deny-tool", "read"]
-                for alias, tools in grants.items():
-                    for tool in tools:
-                        args += ["--allow-tool", alias if tool == "*" else f"{alias}({tool})"]
+                added = _copilot_mcp_args(directory, servers, grants, secrets, *rules)
             else:
+                added = ([], {}, [])
                 mcp = {
                     alias: (
                         {"type": "local", "command": [entry["command"], *entry["args"]]}
@@ -698,7 +773,14 @@ def cli_invocation(
                 config_value["mcp"] = {**inherited_mcp, **mcp}
                 child_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config_value)
                 child_env["OPENCODE_PERMISSION"] = json.dumps(permission)
-        yield args, child_env
+            args += added[0]
+            child_env.update(added[1])
+            secret_files += added[2]
+        try:
+            yield args, child_env
+        finally:
+            for path in secret_files:
+                path.unlink(missing_ok=True)
 
 
 async def stream_cli(
@@ -714,11 +796,13 @@ async def stream_cli(
     on_usage: Callable[[dict[str, Any]], object] | None = None,
     hidden: Iterable[Path] = (),
     write_limit: WriteLimit | None = None,
+    grant_files: Iterable[Path] = (),
 ) -> AsyncIterator[dict[str, Any]]:
     """Run one CLI turn. ``on_usage`` receives the turn's usage so far whenever it grows.
 
     ``hidden`` folders, such as private Second Brains, are covered like the credential
-    folders (``credential_mask.masked_command``), and ``write_limit`` keeps an unattended
+    folders (``credential_mask.masked_command``), ``grant_files`` (the turn's own
+    Computer grant) are bound back read-only, and ``write_limit`` keeps an unattended
     turn's writes to its own folders.
     """
     # Trust only the selected working directory for this invocation.
@@ -732,7 +816,7 @@ async def stream_cli(
     stderr = ""
     source = stream_subprocess(
         # No sandbox of its own: Raticode's credential folders are hidden from it.
-        masked_command(command, hidden=hidden, write_limit=write_limit),
+        masked_command(command, hidden=hidden, write_limit=write_limit, grant_files=grant_files),
         stdin=stdin,
         cwd=cwd,
         env=env,

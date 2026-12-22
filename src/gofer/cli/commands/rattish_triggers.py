@@ -32,9 +32,9 @@ from gofer.rattish.trigger_defaults import (
     DEFAULT_MAX_RUN_SECONDS,
     DEFAULT_MISSED,
     DEFAULT_OVERLAP,
-    format_run_time,
     parse_run_time,
 )
+from gofer.utils.duration_text import format_run_time
 from gofer.utils.paths import get_data_dir
 
 if TYPE_CHECKING:

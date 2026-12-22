@@ -1,0 +1,95 @@
+{
+  "base": "4e1d4f704a3bd887feb7d57a6e757bff98d24ffb",
+  "node": "v22.23.4",
+  "display": "Xvfb 640x480x24, private TCP loopback",
+  "action": "One-second title_contains timeout, including initial scan and text reply",
+  "windows": 64,
+  "warmups": 1,
+  "runs": 6,
+  "before": {
+    "medianElapsedMs": 1001.349,
+    "medianFullScans": 9,
+    "medianTitleReads": 576,
+    "samples": [
+      {
+        "elapsedMs": 1000.789,
+        "fullScans": 9,
+        "titleReads": 576,
+        "captures": 0
+      },
+      {
+        "elapsedMs": 1001.092,
+        "fullScans": 9,
+        "titleReads": 576,
+        "captures": 0
+      },
+      {
+        "elapsedMs": 1002.025,
+        "fullScans": 9,
+        "titleReads": 576,
+        "captures": 0
+      },
+      {
+        "elapsedMs": 1001.605,
+        "fullScans": 9,
+        "titleReads": 576,
+        "captures": 0
+      },
+      {
+        "elapsedMs": 1001.753,
+        "fullScans": 9,
+        "titleReads": 576,
+        "captures": 0
+      },
+      {
+        "elapsedMs": 1000.19,
+        "fullScans": 10,
+        "titleReads": 640,
+        "captures": 0
+      }
+    ]
+  },
+  "after": {
+    "medianElapsedMs": 1001.014,
+    "medianFullScans": 3,
+    "medianTitleReads": 204.5,
+    "samples": [
+      {
+        "elapsedMs": 1000.368,
+        "fullScans": 2,
+        "titleReads": 141,
+        "captures": 0
+      },
+      {
+        "elapsedMs": 1000.786,
+        "fullScans": 3,
+        "titleReads": 204,
+        "captures": 0
+      },
+      {
+        "elapsedMs": 1000.853,
+        "fullScans": 3,
+        "titleReads": 204,
+        "captures": 0
+      },
+      {
+        "elapsedMs": 1002.034,
+        "fullScans": 3,
+        "titleReads": 205,
+        "captures": 0
+      },
+      {
+        "elapsedMs": 1001.199,
+        "fullScans": 3,
+        "titleReads": 205,
+        "captures": 0
+      },
+      {
+        "elapsedMs": 1001.176,
+        "fullScans": 3,
+        "titleReads": 205,
+        "captures": 0
+      }
+    ]
+  }
+}

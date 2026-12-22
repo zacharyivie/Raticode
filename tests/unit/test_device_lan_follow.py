@@ -17,7 +17,7 @@ from gofer.devices import control as control_module
 from gofer.devices.client import pair_desktop
 from gofer.devices.control import DeviceControl
 from gofer.devices.registry import DeviceRegistry
-from tests.unit.test_device_pairing import TestSecrets
+from tests.helpers.stand_ins import MemorySecrets
 
 
 class Network:
@@ -64,7 +64,7 @@ def _answers(host: str, port: int) -> bool:
 
 def test_pairing_turned_on_after_boot_listens_on_the_address_found_then(tmp_path, network):
     """Raticode started before Wi-Fi was up; turning pairing on uses today's address."""
-    control = DeviceControl(tmp_path, store=TestSecrets())
+    control = DeviceControl(tmp_path, store=MemorySecrets())
     try:
         assert control.host == "127.0.0.1"
         network.host = "127.0.0.2"
@@ -78,9 +78,9 @@ def test_pairing_turned_on_after_boot_listens_on_the_address_found_then(tmp_path
 def test_the_listener_moves_to_a_new_address_on_the_same_port(tmp_path, network, caplog):
     caplog.set_level(logging.INFO, logger="gofer.devices.control")
     network.host = "127.0.0.2"
-    store = TestSecrets()
+    store = MemorySecrets()
     control = DeviceControl(tmp_path, store=store)
-    peer = DeviceRegistry(tmp_path / "peer", TestSecrets(), initialize=True)
+    peer = DeviceRegistry(tmp_path / "peer", MemorySecrets(), initialize=True)
     try:
         control.action({"action": "enable"})
         port = control.port
@@ -145,7 +145,7 @@ def test_the_listener_moves_to_a_new_address_on_the_same_port(tmp_path, network,
 def test_a_failed_move_keeps_the_old_address_and_is_logged_once(tmp_path, network, caplog):
     caplog.set_level(logging.INFO, logger="gofer.devices.control")
     network.host = "127.0.0.2"
-    control = DeviceControl(tmp_path, store=TestSecrets())
+    control = DeviceControl(tmp_path, store=MemorySecrets())
     blocker = socket.socket()
     try:
         control.action({"action": "enable"})
@@ -180,7 +180,7 @@ def test_a_failed_move_keeps_the_old_address_and_is_logged_once(tmp_path, networ
 
 def test_losing_the_network_keeps_the_listener(tmp_path, network):
     network.host = "127.0.0.2"
-    control = DeviceControl(tmp_path, store=TestSecrets())
+    control = DeviceControl(tmp_path, store=MemorySecrets())
     try:
         control.action({"action": "enable"})
         port = control.port
@@ -196,7 +196,7 @@ def test_losing_the_network_keeps_the_listener(tmp_path, network):
 def test_a_fixed_address_never_moves(tmp_path, network, monkeypatch):
     monkeypatch.setenv("RATICODE_DEVICE_HOST", "127.0.0.2")
     network.host = "127.0.0.3"
-    control = DeviceControl(tmp_path, store=TestSecrets())
+    control = DeviceControl(tmp_path, store=MemorySecrets())
     try:
         control.action({"action": "enable"})
         assert control.host == "127.0.0.2"
@@ -210,7 +210,7 @@ def test_a_fixed_address_never_moves(tmp_path, network, monkeypatch):
 def test_the_listener_stays_on_an_address_the_computer_still_has(tmp_path, network):
     """Docking or a full-tunnel VPN moves the default route but keeps the Wi-Fi address."""
     network.host = "127.0.0.2"
-    control = DeviceControl(tmp_path, store=TestSecrets())
+    control = DeviceControl(tmp_path, store=MemorySecrets())
     try:
         control.action({"action": "enable"})
         port = control.port

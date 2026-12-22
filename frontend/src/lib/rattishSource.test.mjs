@@ -19,12 +19,14 @@ const CANVAS_MAX_LINES = 3563;
 const MOVED = [
   "handleInspectorTabKeyDown", "RattishInspector", "RattishLatestActivation", "rattishEventAttempt",
   "RattishActivationRow", "RattishProfileField", "RattishFallbackProfiles", "RattishContractField",
-  "SHELL_BASH_HELP", "rattishNodeHelp", "RemTaskField", "McpServerField", "mcpToolsQuery",
-  "mcpArgumentSummary", "McpToolField", "RattishBindingSummary", "humanizeRattishField",
+  "SHELL_BASH_HELP", "rattishNodeHelp", "RemTaskField", "McpServerField", "McpToolField", "RattishBindingSummary", "humanizeRattishField",
   "rattishDurationFromMilliseconds", "parseRattishIdentifierDraft", "updateRattishRoute",
   "HealthDiagnosticList", "NodeTypeField", "ProviderAccountsContext",
 ];
-const SHARED = ["rattishRouteValue", "workflowValidationDiagnostics", "diagnosticsByTarget", "sourceTextForSpan"];
+const SHARED = [
+  "rattishRouteValue", "workflowValidationDiagnostics", "diagnosticsByTarget", "sourceTextForSpan",
+  "mcpToolsQuery", "mcpArgumentSummary", "listMcpTools",
+];
 
 function program(file) {
   return parse(fs.readFileSync(file, "utf8"), { sourceType: "module", plugins: ["jsx"] }).program;

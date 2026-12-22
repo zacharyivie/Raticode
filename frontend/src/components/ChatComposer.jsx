@@ -1,9 +1,14 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { Loader2, Mic, Paperclip, Send, Square, X } from "lucide-react";
+import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
+import { AudioLines, ChevronUp, LayoutGrid, Loader2, Mic, Paperclip, Send, Square, X } from "lucide-react";
 
-import { AttachmentRow, AttachmentThumb, AttachmentTile, GoneAttachments, isGoneAttachment } from "./AttachmentTiles.jsx";
+import { AttachmentChip, AttachmentRow, AttachmentThumb, AttachmentTile, GoneAttachments, isGoneAttachment } from "./AttachmentTiles.jsx";
 import { HtmlFileRow, isHtmlFile } from "./HtmlPreview.jsx";
+import ComputerVoice from "./ComputerVoice.jsx";
 import VoiceDots from "./VoiceDots.jsx";
+import { computerVoiceSession, screenPhonePhrase, updateInstructionQueue } from "../lib/computerVoice.js";
+import { createPhoneMicrophone } from "../lib/phoneMicrophone.js";
+import { apiUrl } from "../lib/api.js";
+import { noteLiveVoice, sendRemVoiceMessage } from "../lib/remHomeStore.js";
 
 import {
   appendTranscription,
@@ -13,15 +18,20 @@ import {
   streamTranscriptionChunk,
 } from "../lib/chatAttachments.js";
 import { PROVIDER_PERMISSIONS, defaultPermissionMode } from "../lib/providerPermissions.js";
-import { audioInputConstraints, createSilenceWatch, silentInputMessage } from "../lib/audioDevices.js";
+import { audioInputConstraints, createSilenceWatch, microphoneMayReturn, silentInputMessage, watchForMicrophone } from "../lib/audioDevices.js";
 import { loadVoiceTidy, tidyTranscript } from "../lib/voiceTidy.js";
 import { fileKind } from "../lib/fileKinds.js";
+import { computerQuietMs, computerSilenceMessage } from "../lib/computerQuiet.js";
 import { ANYWHERE_QUIET_AFTER_WORDS_MS, ANYWHERE_QUIET_BEFORE_WORDS_MS, DictationText, QUIET_MS } from "../lib/dictation.js";
 import { ProgressiveTidy, TIDY_PAUSE_MS, hasVoice } from "../lib/progressiveTidy.js";
 import { addRound, closeDictation, holdStop } from "../lib/dictationPunctuation.js";
 import { DotMood, levelFromSamples } from "../lib/voiceDots.js";
+import { openWarmMicrophone, pcmChunksToPcm16 } from "../lib/warmMicrophone.js";
+import { createMicWatchdog, pcmHasSound } from "../lib/micWatchdog.js";
+import { PrerollBuffer, createWakeListener } from "../lib/wakeWord.js";
+import { UNMUTE_WORDS } from "../lib/voiceMute.js";
 import { VoiceStage, atStage, reportQuietRecording, reportSilentInput, reportVoiceProblem, trackState } from "../lib/voiceDiagnostics.js";
-import { announceVoicePhase, ariaKeyshortcuts, registerVoiceComposer, useDictationAutoSend, useDictationMode, useVoiceBinding, voiceShortcutLabel } from "../lib/voiceShortcut.js";
+import { announceVoicePhase, ariaKeyshortcuts, recordingInProgress, registerVoiceComposer, useDictationAutoSend, useDictationMode, useVoiceBinding, voiceShortcutLabel } from "../lib/voiceShortcut.js";
 
 const menuClass = "ml-1 h-8 min-w-0 max-w-40 rounded-md border border-line bg-transparent px-1.5 text-xs text-ink outline-none hover:bg-slate-100 focus-visible:ring-2 focus-visible:ring-brand disabled:cursor-not-allowed disabled:opacity-50";
 
@@ -58,6 +68,9 @@ export default function ChatComposer({
   onSend,
   onStop,
   onSteer,
+  computerVoice = null,
+  backgroundVoice = null,
+  onStartComputer = null,
   steeringPending = false,
   sending = false,
   sendDisabled = false,
@@ -111,7 +124,18 @@ export default function ChatComposer({
   const [voiceNotice, setVoiceNotice] = useState("");
 
   const voicePhase = voice?.phase ?? "";
-  const dictating = Boolean(voice);
+  const background = Boolean(voice?.background);
+  const live = Boolean(voice?.live) && !background;
+  const dictating = Boolean(voice) && !voice.live;
+  const voiceTarget = background ? backgroundVoice : computerVoice;
+  const voiceSending = background ? backgroundVoice?.sending : sending;
+  const voiceBusy = useRef(false);
+  voiceBusy.current = Boolean(voiceSending || sendDisabled && !background);
+  useEffect(() => {
+    if (!voiceBusy.current) void dictationRef.current?.live?.wake();
+  }, [voiceSending, sendDisabled, background]);
+  const computerRef = useRef(computerVoice);
+  computerRef.current = voiceTarget;
   const listening = voicePhase === "listening";
   const dictationMode = useDictationMode();
   const dictationAutoSend = useDictationAutoSend();
@@ -127,6 +151,9 @@ export default function ChatComposer({
 
   function endDictation(dictation) {
     if (dictationRef.current !== dictation) return;
+    dictation.stopWaitingForMic?.();
+    dictation.stopWaitingForMic = null;
+    dictation.stopOpeningMic?.();
     announce(dictation, "idle");
     dictation.session?.cancel();
     dictation.session = null;
@@ -141,19 +168,34 @@ export default function ChatComposer({
 
   useEffect(() => () => {
     const dictation = dictationRef.current;
+    if (dictation?.live) return dictation.live.end();
+    dictation?.stopOpeningMic?.();
     announce(dictation, "idle");
     dictation?.session?.cancel();
     dictation?.abort?.abort();
     dictationRef.current = null;
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const dictation = dictationRef.current;
+    if (dictation?.live) {
+      if (!computerRef.current || dictation.device !== audioInputDeviceId
+        || (!dictation.background && dictation.context !== contextKey && dictation.live.threadId !== contextKey)) dictation.live.end();
+      else dictation.context = contextKey;
+      return;
+    }
     if (dictation) endDictation(dictation);
     autoSendRef.current = null;
     setTranscriptionError("");
     setVoiceNotice("");
   }, [audioInputDeviceId, contextKey]);
+
+  const computerEnabled = Boolean(voiceTarget);
+  const computerScope = voiceTarget?.scope;
+  useLayoutEffect(() => {
+    const current = dictationRef.current;
+    if (!computerEnabled || current?.scope !== computerScope) current?.live?.end();
+  }, [computerEnabled, computerScope]);
 
   // A long silence stops listening, so the microphone isn't left on, and goes on to the
   // words as stopping does. The words stay.
@@ -161,13 +203,43 @@ export default function ChatComposer({
     if (!listening) return undefined;
     const timer = window.setInterval(() => {
       const dictation = dictationRef.current;
+      if (dictation?.live) {
+        // Live voice uses the quiet timeout from Settings (15 minutes unless changed). Muted,
+        // it waits to be unmuted however long that takes, and without its microphone, for the
+        // microphone to come back.
+        if (voiceSending || dictation.muted || dictation.live.away) dictation.lastWordsAt = Date.now();
+        else if (Date.now() - dictation.lastWordsAt >= computerQuietMs(computerRef.current?.quiet)) {
+          dictation.silenced = true;
+          dictation.live.end(computerSilenceMessage(computerRef.current?.quiet));
+        }
+        return;
+      }
       // Started from another app, it ends like a phone assistant: soon after you stop talking.
       const quiet = !dictation?.anywhere ? QUIET_MS
         : dictation.words.text ? ANYWHERE_QUIET_AFTER_WORDS_MS : ANYWHERE_QUIET_BEFORE_WORDS_MS;
       if (dictation?.session && Date.now() - dictation.lastWordsAt >= quiet) stopRef.current();
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [listening]);
+  }, [listening, voiceSending]);
+
+  // M mutes or unmutes live voice, wherever Raticode's window has the keyboard except where
+  // you type. The RT Computer Use bar never takes the keyboard, so it doesn't take keys from
+  // the app Rem is using.
+  const liveVoiceOn = Boolean(voice?.live);
+  useEffect(() => {
+    if (!liveVoiceOn) return undefined;
+    function muteKey(event) {
+      if (event.defaultPrevented || event.repeat || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.key !== "m" && event.key !== "M") return;
+      if (typingTarget(event.target)) return;
+      const liveVoice = dictationRef.current?.live;
+      if (!liveVoice || liveVoice.closed) return;
+      event.preventDefault();
+      liveVoice.toggleMute();
+    }
+    window.addEventListener("keydown", muteKey);
+    return () => window.removeEventListener("keydown", muteKey);
+  }, [liveVoiceOn]);
 
   // Listening counts as writing the message, even through a pause between words.
   useEffect(() => {
@@ -270,6 +342,7 @@ export default function ChatComposer({
   // Recording or transcription can't go on: keep what was heard, as heard, with the reason.
   function dictationFailed(dictation, error) {
     if (dictationRef.current !== dictation) return;
+    if (dictation.live) return dictation.live.end(microphoneErrorMessage(error));
     dictation.words.interrupted();
     const heard = dictation.words.text;
     // With tidying on, words already tidied are in the box; the rest goes after them as heard.
@@ -290,29 +363,14 @@ export default function ChatComposer({
     }
   }
 
-  async function openSession(dictation) {
-    const AudioContextConstructor = window.AudioContext || window.webkitAudioContext;
-    if (!navigator.mediaDevices?.getUserMedia || !AudioContextConstructor) {
-      throw atStage(new Error("Audio recording is not available in this desktop build."), VoiceStage.MICROPHONE);
-    }
-    let stream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia(audioInputConstraints(audioInputDeviceId));
-    } catch (error) {
-      throw atStage(error, VoiceStage.MICROPHONE);
-    }
-    let started;
-    try {
-      started = await startStreamingTranscription();
-    } catch (error) {
-      stream.getTracks?.().forEach((track) => track.stop());
-      throw atStage(error, VoiceStage.START);
-    }
+  // The streaming recognizer for a dictation or live voice, once its session started.
+  function newTranscriber(dictation, started) {
     if (started.notice) setVoiceNotice(started.notice);
     const transcriber = createStreamingTranscriber(
       started.sessionId,
-      (text) => {
+      (text, phrase, capturedAt, endpoint) => {
         if (dictationRef.current !== dictation || dictation.session?.transcriber !== transcriber) return;
+        if (dictation.live) return dictation.live.heard(text, phrase, capturedAt, endpoint);
         // Only new words count as speech: the recognizer answers every chunk, with the same
         // words during a pause, and those answers mustn't keep postponing the pause round.
         const newWords = Boolean(text.trim()) && text.trim() !== dictation.words.current;
@@ -325,7 +383,160 @@ export default function ChatComposer({
         if (dictation.session?.transcriber === transcriber) dictationFailed(dictation, error);
       },
       (notice) => setVoiceNotice(notice),
+      dictation.live,
     );
+    return transcriber;
+  }
+
+  // Live voice on the microphone the wake word keeps open: no microphone to start. It
+  // transcribes the sound cached since dictation.from first (the wake phrase, when the
+  // wake word started it), then each new piece as it arrives.
+  // [current]: whether this session is still wanted (see openSession).
+  async function openWarmSession(dictation, current) {
+    const { capture, wakeWord: word } = dictation.warm;
+    let started;
+    try {
+      // It hears the wake word again, at the start of the wake phrase and in "Stop, computer".
+      started = await startStreamingTranscription(fetch, { listenFor: word ? [word] : [] });
+    } catch (error) {
+      throw atStage(error, VoiceStage.START);
+    }
+    if (!current()) {
+      void cancelStreamingTranscription(started.sessionId).catch(() => {});
+      return null;
+    }
+    const transcriber = newTranscriber(dictation, started);
+    let closed = false;
+    // This session's own microphone, once the wake word's one stopped sending sound.
+    let own = null;
+    let position = dictation.from;
+    // The paired phone's microphone can only be restarted on the phone: the bar says so.
+    const phone = capture.deviceId === "phone";
+    const watch = createMicWatchdog({
+      report: problem => dictation.live.micProblem(problem),
+      fail: () => waitForLiveMicrophone(dictation),
+      reopen: phone ? null : async () => {
+        detach();
+        own?.cancel();
+        own = null;
+        let next;
+        try {
+          next = await openLiveRecorder(transcriber, watch);
+        } catch (error) {
+          // Gone, not just slow: wait for it to come back rather than trying again at once.
+          if (!closed && microphoneGone(error)) return waitForLiveMicrophone(dictation);
+          throw error;
+        }
+        if (closed) next.cancel();
+        else own = next;
+      },
+    });
+    const feed = () => {
+      const pcm = capture.preroll.since(position);
+      position = capture.preroll.position;
+      if (!pcm.byteLength) return;
+      transcriber.push(pcm);
+      watch.heard(pcmHasSound(pcm), pcm.byteLength / 32);
+    };
+    feed();
+    let unsubscribe = capture.subscribe(feed);
+    let unwatch = capture.watchLevel(level => { levelRef.current = level; });
+    function detach() {
+      unsubscribe();
+      unwatch();
+      unsubscribe = unwatch = () => {};
+    }
+    const ticker = window.setInterval(() => void watch.check(), MIC_CHECK_MS);
+    function close() {
+      closed = true;
+      window.clearInterval(ticker);
+      watch.close();
+      detach();
+      own?.cancel();
+    }
+    return {
+      transcriber,
+      micEnded: phone ? null : () => {
+        detach();
+        void watch.ended();
+      },
+      async stop() {
+        close();
+        return transcriber.finish();
+      },
+      cancel() {
+        close();
+        transcriber.cancel();
+      },
+    };
+  }
+
+  // A fresh microphone feeding live voice's [transcriber], for its microphone [watch]
+  // to switch to when the one it had stopped sending sound.
+  async function openLiveRecorder(transcriber, watch) {
+    const AudioContextConstructor = window.AudioContext || window.webkitAudioContext;
+    const stream = await navigator.mediaDevices.getUserMedia(audioInputConstraints(audioInputDeviceId));
+    let stopped = false;
+    const stopMicrophone = () => {
+      if (stopped) return;
+      stopped = true;
+      stream.getTracks?.().forEach(track => track.stop());
+    };
+    try {
+      stream.getAudioTracks?.()[0]?.addEventListener?.("ended", () => void watch.ended(), { once: true });
+      return await createLocalPcmRecorder({ stream, stopMicrophone }, AudioContextConstructor,
+        pcm => transcriber.push(pcm), level => { levelRef.current = level; }, () => {},
+        (hasSound, durationMs) => watch.heard(hasSound, durationMs));
+    } catch (error) {
+      stopMicrophone();
+      throw error;
+    }
+  }
+
+  // [wanted]: whether live voice still wants this microphone. A mute that comes while it is
+  // opening ends it: the microphone closes as soon as it opens, or the recorder or recognizer
+  // as soon as it starts, and no sound reaches the recognizer.
+  async function openSession(dictation, { wanted = null } = {}) {
+    const current = () => dictationRef.current === dictation && (!wanted || wanted());
+    if (dictation.warm) return openWarmSession(dictation, current);
+    const AudioContextConstructor = window.AudioContext || window.webkitAudioContext;
+    if (!navigator.mediaDevices?.getUserMedia || !AudioContextConstructor) {
+      throw atStage(new Error("Audio recording is not available in this desktop build."), VoiceStage.MICROPHONE);
+    }
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia(audioInputConstraints(audioInputDeviceId));
+    } catch (error) {
+      throw atStage(error, VoiceStage.MICROPHONE);
+    }
+    // The mic is live before transcription or the audio context is ready. Both
+    // startup cancellation and recorder cleanup can reach the same stream.
+    let stopped = false;
+    function stopMicrophone() {
+      if (stopped) return;
+      stopped = true;
+      stream.getTracks?.().forEach((track) => track.stop());
+    }
+    if (!current()) {
+      stopMicrophone();
+      return null;
+    }
+    dictation.stopOpeningMic = stopMicrophone;
+    // Live voice's microphone watch, once recording runs: it reopens a microphone that
+    // ended or stopped sending sound, and the bar says so meanwhile. One that ends while
+    // recording starts is handed to the watch as soon as there is one.
+    let watch = null;
+    let endedEarly = false;
+    if (dictation.live) {
+      stream.getAudioTracks?.()[0]?.addEventListener?.("ended", () => {
+        if (watch) void watch.ended();
+        else endedEarly = true;
+      }, { once: true });
+    }
+    // Record from the moment the microphone is open. Starting the speech recognizer takes
+    // a moment, and words said meanwhile wait here (in memory) until it can take them.
+    const early = new PrerollBuffer(EARLY_SOUND_SECONDS);
+    let transcriber = null;
     // A muted or switched-off microphone sends only zeros, so the line stays flat.
     // Say so while listening, naming the device, and keep listening for it to come back.
     const inputLabel = stream.getAudioTracks?.()[0]?.label || "";
@@ -335,9 +546,9 @@ export default function ChatComposer({
     let recorder;
     try {
       recorder = await createLocalPcmRecorder(
-        stream,
+        { stream, stopMicrophone },
         AudioContextConstructor,
-        (pcm) => transcriber.push(pcm),
+        (pcm) => (transcriber ? transcriber.push(pcm) : early.push(pcm)),
         (level) => { levelRef.current = level; },
         (signal) => {
           if (dictationRef.current !== dictation) return;
@@ -348,16 +559,67 @@ export default function ChatComposer({
           if (signal === "silent") setVoiceNotice(noSoundNotice);
           else setVoiceNotice((current) => (current === noSoundNotice ? "" : current));
         },
+        (hasSound, durationMs) => watch?.heard(hasSound, durationMs),
       );
     } catch (error) {
-      stream.getTracks?.().forEach((track) => track.stop());
-      transcriber.cancel();
+      stopMicrophone();
       throw atStage(error, VoiceStage.RECORDER);
+    }
+    if (!current()) {
+      recorder.cancel();
+      return null;
+    }
+    dictation.stopOpeningMic = () => recorder.cancel();
+    let started;
+    try {
+      started = await startStreamingTranscription();
+    } catch (error) {
+      recorder.cancel();
+      throw atStage(error, VoiceStage.START);
+    }
+    if (!current()) {
+      recorder.cancel();
+      void cancelStreamingTranscription(started.sessionId).catch(() => {});
+      return null;
+    }
+    transcriber = newTranscriber(dictation, started);
+    const waiting = early.since(0);
+    early.clear();
+    if (waiting.byteLength) transcriber.push(waiting);
+    dictation.stopOpeningMic = null;
+    let closed = false;
+    let ticker = 0;
+    if (dictation.live) {
+      watch = createMicWatchdog({
+        report: problem => dictation.live.micProblem(problem, inputLabel),
+        fail: () => waitForLiveMicrophone(dictation),
+        async reopen() {
+          recorder.cancel();
+          let next;
+          try {
+            next = await openLiveRecorder(transcriber, watch);
+          } catch (error) {
+            // Gone, not just slow: wait for it to come back rather than trying again at once.
+            if (!closed && microphoneGone(error)) return waitForLiveMicrophone(dictation);
+            throw error;
+          }
+          if (closed) next.cancel();
+          else recorder = next;
+        },
+      });
+      ticker = window.setInterval(() => void watch.check(), MIC_CHECK_MS);
+      if (endedEarly) void watch.ended();
+    }
+    function close() {
+      closed = true;
+      window.clearInterval(ticker);
+      watch?.close();
     }
     return {
       transcriber,
       // Resolves to the session's words; a session that heard nothing gives "".
       async stop() {
+        close();
         const { recorded, signal, stats } = await recorder.stop();
         dictation.noSignal = !signal;
         if (!recorded) {
@@ -375,10 +637,58 @@ export default function ChatComposer({
         }
       },
       cancel() {
+        close();
         recorder.cancel();
         transcriber.cancel();
       },
     };
+  }
+
+  // Live voice's microphone went away (unplugged, or switched to another computer through a
+  // KVM switch) and couldn't be reopened. Live voice goes on without it: Rem keeps working
+  // through the queue, Stop and the bar still work, and the bar says the microphone is away.
+  // The chosen microphone is looked for (watchForMicrophone) and listened to again once it is
+  // back, with a fresh recognizer. Muted, it waits for the unmute instead, which opens it.
+  // Only Stop and the other endings end live voice: a missing microphone never does, so it
+  // can't stop Rem using the computer.
+  function waitForLiveMicrophone(dictation) {
+    if (dictationRef.current !== dictation || !dictation.live || dictation.live.closed) return;
+    dictation.stopOpeningMic?.();
+    dictation.stopOpeningMic = null;
+    dictation.session?.cancel();
+    dictation.session = null;
+    levelRef.current = 0;
+    // The wake word's microphone went with it: live voice opens its own once it is back.
+    if (dictation.warm?.capture?.deviceId !== "phone") dictation.warm = null;
+    dictation.live.micAway(dictation.inputLabel || "");
+    setVoice(current => current && { ...current, phase: "listening" });
+    if (dictation.muted || dictation.stopWaitingForMic) return;
+    dictation.stopWaitingForMic = watchForMicrophone({
+      deviceId: dictation.device,
+      onBack() {
+        dictation.stopWaitingForMic = null;
+        void listenAgain(dictation);
+      },
+    });
+  }
+
+  // The chosen microphone is listed again: open it and hear it with a fresh recognizer. A
+  // microphone that still won't open is waited for again.
+  async function listenAgain(dictation) {
+    const wanted = () => dictationRef.current === dictation && !dictation.live.closed && !dictation.muted && !dictation.session;
+    if (!wanted()) return;
+    try {
+      const session = await openSession(dictation, { wanted });
+      if (!session) return;
+      if (!wanted()) return session.cancel();
+      dictation.session = session;
+      dictation.lastWordsAt = Date.now();
+      dictation.live.micBack();
+    } catch (error) {
+      if (!wanted()) return;
+      if (microphoneCanReturn(error, true)) waitForLiveMicrophone(dictation);
+      else dictation.live.end(microphoneErrorMessage(error));
+    }
   }
 
   // Ends the open session and keeps its words. Used by pause, Done and the quiet timer.
@@ -402,8 +712,382 @@ export default function ChatComposer({
     return closing;
   }
 
+  // The thread composer stays mounted when Rem fills either pane. Reuse its
+  // recorder, but never route a background session through the visible draft.
+  // [resume]: Continue on an ended session's banner brings back its unfinished instructions.
+  useImperativeHandle(backgroundVoice?.startRef, () => (threadId, { resume = [] } = {}) =>
+    startLiveVoice(backgroundVoice, threadId, null, null, resume));
+
+  // RT Computer Use's wake word, when it's on: the microphone stays open, its last few
+  // seconds wait in memory, and saying the wake word starts background live voice from
+  // the start of that phrase. Regular dictation and live voice pause the listening.
+  const warmRef = useRef(null);
+  const wakeWord = backgroundVoice?.wakeWord || "";
+  const backgroundRef = useRef(backgroundVoice);
+  backgroundRef.current = backgroundVoice;
+  const wakeStartRef = useRef(null);
+  wakeStartRef.current = wake => startLiveVoice(backgroundRef.current, undefined, wake);
+  // A dictation or live voice in any chat box has the microphone: no wake word checks then.
+  // Live voice here that is muted leaves the microphone to the wake word, which may unmute it.
+  function wakeBusy() {
+    return !dictationRef.current?.muted && recordingInProgress();
+  }
+  // While live voice on [listener]'s microphone is muted, "unmute" wakes it too.
+  function unmuteWords(listener) {
+    const dictation = dictationRef.current;
+    return dictation?.muted && listener && dictation.warm?.listener === listener ? UNMUTE_WORDS : [];
+  }
+  // The wake word or "unmute" heard while live voice on [listener]'s microphone is muted:
+  // unmute from the start of that phrase. Returns whether it did.
+  const unmuteRef = useRef(null);
+  unmuteRef.current = (listener, wake) => {
+    const dictation = dictationRef.current;
+    if (!dictation?.muted || !dictation.live || dictation.live.closed || dictation.warm?.listener !== listener) return false;
+    dictation.wakeFrom = wake.position;
+    dictation.live.unmute({ wakeWord: UNMUTE_WORDS.includes(wake.word) ? "" : wake.word || "" });
+    return true;
+  };
+  useEffect(() => {
+    if (!wakeWord) return undefined;
+    let closed = false;
+    let warm = null;
+    const report = state => backgroundRef.current?.onWakeState?.(state);
+    function shut(message = "", { reopenLive = false } = {}) {
+      if (!warm) return;
+      const current = warm;
+      warm = null;
+      if (warmRef.current === current) warmRef.current = null;
+      const live = dictationRef.current?.warm === current ? dictationRef.current : null;
+      // Live voice on this microphone opens its own one when it can. Muted, or between
+      // sessions, it waits for the microphone like live voice on its own one does.
+      if (reopenLive && live?.session?.micEnded) live.session.micEnded();
+      else if (reopenLive && live?.live && !live.live.closed) {
+        live.warm = null;
+        if (!live.muted) waitForLiveMicrophone(live);
+      } else live?.live?.end(message);
+      current.listener.close();
+      current.capture.close();
+    }
+    // A microphone that went away (unplugged, or switched to another computer through a
+    // KVM switch) is looked for until it is back, then opened again: the same one, as
+    // chosen in Settings > Devices. Until then the toolbar says the wake word is paused.
+    let stopWaiting = null;
+    function waitForMicrophone() {
+      if (closed || stopWaiting) return;
+      stopWaiting = watchForMicrophone({
+        deviceId: audioInputDeviceId,
+        onBack() {
+          stopWaiting = null;
+          if (!closed) open();
+        },
+      });
+    }
+    function open() {
+      // A microphone that ends before it is listened to is not listened to.
+      let gone = false;
+      openWarmMicrophone({
+        deviceId: audioInputDeviceId,
+        onEnded() {
+          gone = true;
+          shut("The microphone disconnected.", { reopenLive: true });
+          report({ wakeWord, error: MICROPHONE_GONE_MESSAGE });
+          waitForMicrophone();
+        },
+      }).then(capture => (gone ? capture.close() : listen(capture)), error => {
+        if (closed) return;
+        const returns = microphoneMayReturn(error);
+        report({ wakeWord, error: returns && ["NotFoundError", "OverconstrainedError"].includes(error?.name) ? MICROPHONE_GONE_MESSAGE : microphoneErrorMessage(error) });
+        if (returns) waitForMicrophone();
+      });
+    }
+    function listen(capture) {
+      if (closed) return capture.close();
+      const current = { capture, deviceId: audioInputDeviceId, wakeWord };
+      current.listener = createWakeListener({
+        capture, wakeWord, transcription: WAKE_TRANSCRIPTION, busy: wakeBusy,
+        also: () => unmuteWords(current.listener),
+        onWake(wake) {
+          if (unmuteRef.current?.(current.listener, wake)) return;
+          void Promise.resolve(wakeStartRef.current?.(wake)).finally(() => {
+            if (!dictationRef.current) current.listener.resume();
+          });
+        },
+      });
+      warm = current;
+      warmRef.current = current;
+      // Muted live voice that lost this microphone hears "unmute" through it again.
+      const live = dictationRef.current;
+      if (live?.live && !live.live.closed && live.muted && !live.warm && live.background && live.device === current.deviceId) {
+        live.warm = current;
+        current.listener.listen();
+      } else if (live) current.listener.pause();
+      report({ wakeWord, listening: true });
+    }
+    open();
+    return () => {
+      closed = true;
+      stopWaiting?.();
+      stopWaiting = null;
+      shut();
+      report(null);
+    };
+  }, [wakeWord, audioInputDeviceId]);
+  const voiceActive = Boolean(voice);
+  // The paired phone's microphone and wake word, while this composer runs background voice.
+  const phoneRef = useRef(null);
+  useEffect(() => {
+    for (const listener of [warmRef.current?.listener, phoneRef.current?.wake]) {
+      if (!listener) continue;
+      if (voiceActive) listener.pause();
+      else listener.resume();
+    }
+  }, [voiceActive]);
+
+  // The paired phone's microphone (phoneMicrophone.js), relayed by the backend. Talk on
+  // the phone starts background live voice from the phone's sound, as Ctrl+Alt+U does
+  // from this computer's; its wake word listens to the phone with this computer's word.
+  // One microphone at a time: this computer's wake word pauses while it runs.
+  const phoneStartRef = useRef(null);
+  phoneStartRef.current = (phone, wake) => startLiveVoice(backgroundRef.current, undefined, wake, phone);
+  const hasBackground = Boolean(backgroundVoice?.startRef);
+  function reportPhoneReady() {
+    const phone = phoneRef.current;
+    void window.goferDesktop?.computerVoice?.phoneReady?.({
+      canStart: Boolean(phone && backgroundRef.current) && !dictationRef.current && !recordingInProgress(),
+      wakeWord: phone ? backgroundRef.current?.wakeWord || "" : "",
+      phoneWake: Boolean(phone?.wake),
+    })?.catch?.(() => {});
+  }
+  useEffect(() => {
+    const bridge = window.goferDesktop?.computerVoice;
+    if (!hasBackground || !bridge?.onPhone) return undefined;
+    const phone = { capture: null, wake: null, wakeWord: "", endTimer: 0 };
+    phoneRef.current = phone;
+    const capture = () => {
+      if (!phone.capture || phone.capture.closed) phone.capture = createPhoneMicrophone();
+      return phone.capture;
+    };
+    const phoneLive = () => (dictationRef.current?.warm?.capture?.deviceId === "phone" ? dictationRef.current : null);
+    const start = wake => phoneStartRef.current?.({ capture: capture(), wakeWord: phone.wakeWord, listener: phone.wake }, wake);
+    function closeWake() {
+      phone.wake?.close();
+      phone.wake = null;
+    }
+    function openWake() {
+      const word = backgroundRef.current?.wakeWord || "";
+      if (phone.wake && phone.wakeWord === word) return;
+      closeWake();
+      if (!word) return;
+      phone.wakeWord = word;
+      const listener = createWakeListener({
+        capture: capture(), wakeWord: word, transcription: WAKE_TRANSCRIPTION, busy: wakeBusy,
+        also: () => unmuteWords(listener),
+        onWake(wake) {
+          if (unmuteRef.current?.(listener, wake)) return;
+          void Promise.resolve(start(wake)).finally(() => { if (!dictationRef.current) listener.resume(); });
+        },
+      });
+      phone.wake = listener;
+      if (dictationRef.current) listener.pause();
+    }
+    phone.openWake = openWake;
+    const unsubscribe = bridge.onPhone(event => {
+      if (event?.event === "audio") {
+        window.clearTimeout(phone.endTimer);
+        capture().push(event.data);
+        // The phone's microphone stopped and no new sound came: end its live voice.
+        if (event.end && event.purpose !== "wake") {
+          phone.endTimer = window.setTimeout(() => phoneLive()?.live?.end("Your phone's microphone stopped."), PHONE_SILENT_MS);
+        }
+        return;
+      }
+      if (event?.event === "start") void start(null);
+      else if (event?.event === "stop") phoneLive()?.live?.end();
+      else if (event?.event === "wake") {
+        if (event.on) openWake();
+        else closeWake();
+      }
+      reportPhoneReady();
+    });
+    reportPhoneReady();
+    return () => {
+      unsubscribe();
+      window.clearTimeout(phone.endTimer);
+      phoneLive()?.live?.end();
+      closeWake();
+      phone.capture?.close();
+      phoneRef.current = null;
+      reportPhoneReady();
+    };
+  }, [hasBackground]);
+  // A changed or removed wake word replaces the phone's listener too.
+  useEffect(() => {
+    const phone = phoneRef.current;
+    if (phone?.wake && phone.wakeWord !== wakeWord) {
+      if (wakeWord) phone.openWake();
+      else {
+        phone.wake.close();
+        phone.wake = null;
+      }
+    }
+    reportPhoneReady();
+  }, [wakeWord, voiceActive, hasBackground]);
+
+  // [wake]: the wake word started it; { position } is where its phrase starts in the
+  // warm microphone's cached sound. [phone]: { capture, wakeWord, listener }, the paired
+  // phone's microphone (phoneMicrophone.js) instead of this computer's.
+  // [resume]: instructions left from a session that ended, queued again as it starts.
+  async function startLiveVoice(target, threadId, wake = null, phone = null, resume = []) {
+    if (!target) return;
+    if (dictationRef.current || recordingInProgress()) {
+      const message = "Stop the current recording first.";
+      return target.notice ? target.notice({ message, threadId }) : setVoiceNotice(message);
+    }
+    const identifiers = target.start(threadId);
+    if (!identifiers) return;
+    // With the wake word on, the microphone is already open: use it, from the wake
+    // phrase or from this click.
+    const warm = phone ? { capture: phone.capture, deviceId: "phone", wakeWord: phone.wakeWord, listener: phone.listener }
+      : target.startRef && warmRef.current?.deviceId === audioInputDeviceId ? warmRef.current : null;
+    warm?.listener?.pause();
+    const dictation = { device: audioInputDeviceId, context: contextKey, scope: target.scope,
+      background: Boolean(target.startRef), lastWordsAt: Date.now(),
+      warm, from: wake ? wake.position : warm?.capture.preroll.position };
+    dictation.live = computerVoiceSession({
+      ...identifiers,
+      resume,
+      wakeWord: wake && warm ? warm.wakeWord : "",
+      // Words heard from the phone pass the phone guard's rules before they go anywhere.
+      ...(phone ? { source: "phone", screen: screenPhonePhrase } : {}),
+      bridge: window.goferDesktop.computerVoice,
+      onChange(patch) {
+        if (dictationRef.current !== dictation) return;
+        if (patch.partial !== undefined) dictation.lastWordsAt = Date.now();
+        setVoice(current => ({ ...current, ...patch }));
+      },
+      onMessage: (text, instruction) => computerRef.current?.send(text, instruction, identifiers.selection),
+      // Background live voice talks to Rem: every phrase goes to Rem's chat, which answers,
+      // hands screen work to the queue or starts a task, and its reply shows on the bar.
+      talkToRem: dictation.background,
+      // In a thread, only development and project work goes to Rem's chat, marked as said
+      // aloud, so it can't approve setup or change decisions. Every phrase of this session
+      // goes in one conversation in Rem's chat.
+      onRem: dictation.background ? (text, extra) => sendRemVoiceMessage(text, { ...extra, session: identifiers.id })
+        : (text, extra) => sendRemVoiceMessage(text, { ...extra, replyTimeoutMs: 0, session: identifiers.id }).then(sent => sent !== false),
+      // The thread's own provider restructures the queue with its fast model.
+      onUpdate: (queue, heard) => updateInstructionQueue(queue, heard, {
+        provider: identifiers.provider || provider, model: identifiers.model || "",
+      }),
+      busy: () => voiceBusy.current,
+      onMute: muted => setLiveMuted(dictation, muted),
+      // "Unmute" is heard while muted only through the wake word's listener.
+      spokenUnmute: () => Boolean(muteListener(dictation)),
+      onEnd(message, cancelPending, unfinished = [], started = false) {
+        // Rem drops reads it made early for this session's phrases.
+        if (started) noteLiveVoice("stopped", identifiers.id);
+        if (dictationRef.current !== dictation) return;
+        endDictation(dictation);
+        // The banner's Continue picks up in the same thread with what was left to do.
+        const latest = computerRef.current?.startRef ? computerRef.current : target;
+        if (dictation.background && message) {
+          if (dictation.silenced) latest.onSilence?.(message, unfinished);
+          else if (started && latest.onEnded) latest.onEnded(message, unfinished);
+          // It never started: the banner offers Try again.
+          else target.notice?.({ message, threadId });
+        } else setVoiceNotice(message);
+        void target.stop(dictation.live.threadId, { cancelPending });
+      },
+    });
+    dictationRef.current = dictation;
+    setVoice({ phase: "starting", live: true, background: dictation.background });
+    setTranscriptionError("");
+    setVoiceNotice("");
+    try {
+      if (!await dictation.live.start()) return;
+      // In any window, with or without the wake word: Rem warms the reads its reply to the
+      // first phrase needs while the user starts speaking.
+      noteLiveVoice("started", identifiers.id);
+      // Populate the same executable/model cache used by turn validation while
+      // speech starts. No prompt, grant, screen capture or account is needed.
+      dictation.abort = new AbortController();
+      void fetch(apiUrl(`/provider/capabilities?provider=${encodeURIComponent(identifiers.provider || provider)}`),
+        { signal: dictation.abort.signal }).catch(() => {});
+      const session = await openSession(dictation);
+      if (!session) return;
+      if (dictation.live.closed) return session.cancel();
+      dictation.session = session;
+      if (!await dictation.live.listening()) return;
+      dictation.lastWordsAt = Date.now();
+      setVoice(current => ({ ...current, phase: "listening" }));
+    } catch (error) {
+      // A chosen microphone that is away now (a KVM switched to the other computer) is
+      // waited for, as when it goes away later.
+      if (microphoneCanReturn(error, false) && !dictation.live.closed) waitForLiveMicrophone(dictation);
+      else dictation.live.end(microphoneErrorMessage(error));
+    }
+  }
+
+  // The wake word's listener that hears "unmute" while [dictation]'s live voice is muted: the
+  // one on its microphone, or this computer's for background live voice on its own one.
+  function muteListener(dictation) {
+    if (dictation.warm) return dictation.warm.listener || null;
+    const warm = warmRef.current;
+    return dictation.background && warm?.deviceId === dictation.device ? warm.listener : null;
+  }
+
+  // Muting live voice stops listening: its microphone closes, or, on the wake word's
+  // microphone, the sound goes back to the wake word's listener, which drops all but the
+  // wake word and "unmute". Unmuting opens the microphone again, or carries on from the
+  // wake phrase (dictation.wakeFrom) on the wake word's.
+  //
+  // Fast mute, unmute, mute: each change ends what the one before started. A microphone still
+  // opening for an unmute that came before a mute closes as soon as it opens, and none of its
+  // sound reaches the recognizer. Muting hands the wake word's listener the microphone at once,
+  // so an "unmute" said right after a mute is heard.
+  function setLiveMuted(dictation, muted) {
+    if (dictationRef.current !== dictation) return;
+    dictation.muted = muted;
+    const turn = (dictation.muteTurn || 0) + 1;
+    dictation.muteTurn = turn;
+    if (muted) {
+      dictation.stopOpeningMic?.();
+      dictation.stopOpeningMic = null;
+      dictation.session?.cancel();
+      dictation.session = null;
+      levelRef.current = 0;
+      if (!dictation.warm) {
+        const listener = muteListener(dictation);
+        if (listener) dictation.warm = warmRef.current;
+      }
+      dictation.warm?.listener?.listen();
+      return;
+    }
+    dictation.warm?.listener?.pause();
+    if (dictation.warm) dictation.from = dictation.wakeFrom ?? dictation.warm.capture.preroll.position;
+    dictation.wakeFrom = null;
+    dictation.lastWordsAt = Date.now();
+    const wanted = () => dictationRef.current === dictation && !dictation.live.closed && dictation.muteTurn === turn;
+    void (async () => {
+      try {
+        const session = await openSession(dictation, { wanted });
+        if (!session) return;
+        if (!wanted()) return session.cancel();
+        dictation.session = session;
+        // A microphone that went away while live voice was on, and came back while muted
+        // (by the button, M, or "unmute" heard through the wake word's returned microphone),
+        // is heard again: the bar's warning clears and the quiet timeout applies again.
+        dictation.live.micBack();
+      } catch (error) {
+        if (!wanted()) return;
+        if (microphoneCanReturn(error, true)) waitForLiveMicrophone(dictation);
+        else dictation.live.end(microphoneErrorMessage(error));
+      }
+    })();
+  }
+
   async function startDictation({ hold = false, anywhere = false } = {}) {
     if (dictationRef.current) return;
+    if (recordingInProgress(true)) return setVoiceNotice("Stop live voice before dictating.");
     const dictation = {
       // Started with the system-wide shortcut while Raticode may be in the background.
       anywhere,
@@ -442,8 +1126,10 @@ export default function ChatComposer({
     if (!hold && !anywhere) textareaRef.current?.focus();
     // A failed check leaves tidying off, so the words show as they are heard.
     dictation.tidyOn = await loadVoiceTidy({ resolve: false }).then((payload) => payload.enabled === true, () => false);
+    if (dictationRef.current !== dictation) return;
     try {
       const session = await openSession(dictation);
+      if (!session) return;
       if (dictationRef.current !== dictation) {
         session.cancel();
         return;
@@ -483,6 +1169,7 @@ export default function ChatComposer({
       await dictation.closing;
       if (dictationRef.current !== dictation) return;
       const session = await openSession(dictation);
+      if (!session) return;
       if (dictationRef.current !== dictation || dictation.finishing) {
         session.cancel();
         return;
@@ -672,6 +1359,7 @@ export default function ChatComposer({
   function stopDictation() {
     const dictation = dictationRef.current;
     if (!dictation || dictation.finishing) return;
+    if (dictation.live) return dictation.live.stop();
     if (dictation.starting) {
       // Stopped before listening began. Nothing new was heard, so a first start just ends;
       // a restart after a pause keeps the earlier words and goes on once it can.
@@ -745,6 +1433,7 @@ export default function ChatComposer({
       release: () => voiceApiRef.current.release(),
       available: () => voiceApiRef.current.available(),
       dictating: () => Boolean(dictationRef.current),
+      live: () => Boolean(dictationRef.current?.live),
       anywhere: () => Boolean(dictationRef.current?.anywhere),
       rem: () => remRef.current === true,
       lastUsed: 0,
@@ -757,7 +1446,7 @@ export default function ChatComposer({
   // (handled by the message box) stops and goes on to the words. Returns whether it used the key.
   // The message box calls this itself; the composer's onKeyDown covers its other controls.
   function handleDictationKeys(event) {
-    if (!dictationRef.current || event.nativeEvent?.isComposing) return false;
+    if (!dictationRef.current || dictationRef.current.live || event.nativeEvent?.isComposing) return false;
     const plain = !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey;
     if (event.key === "Escape" && plain) {
       event.preventDefault();
@@ -779,7 +1468,7 @@ export default function ChatComposer({
   const voiceAriaKeys = ariaKeyshortcuts(voiceBinding);
   const error = attachmentError || transcriptionError;
   const hasContent = Boolean(draft.trim() || attachments.length || extraContent);
-  const busyVoice = voicePhase === "starting" || voicePhase === "finishing" || voicePhase === "tidying";
+  const busyVoice = dictating && (voicePhase === "starting" || voicePhase === "finishing" || voicePhase === "tidying");
   const holdMode = dictationMode === "hold";
   const micLabel = !dictating ? "Dictate a message"
     : busyVoice && voicePhase !== "starting" ? "Working on your words"
@@ -801,6 +1490,10 @@ export default function ChatComposer({
         onKeyDown={(event) => { if (event.target !== textareaRef.current) handleDictationKeys(event); }}
         className="overflow-hidden rounded-[14px] border border-line bg-white transition focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/10"
       >
+        {live ? (
+          <ComputerVoice voice={voice} sending={sending} disabled={sendDisabled}
+            onStop={stopDictation} onMute={() => dictationRef.current?.live?.toggleMute()} level={() => levelRef.current} />
+        ) : null}
         {attachmentWarning ? <p role="status" className="px-2.5 pt-2.5 text-[11px] text-amber-700 dark:text-amber-300">{attachmentWarning}</p> : null}
         {attachments.length || extraTiles ? (
           <div className="flex flex-wrap gap-1.5 px-2.5 pt-2.5">
@@ -825,7 +1518,7 @@ export default function ChatComposer({
           aria-describedby={error ? errorId : undefined}
           className="block min-h-14 max-h-32 w-full resize-none bg-transparent px-3 pb-1 pt-3 text-sm leading-5 outline-none placeholder:text-slate-400 disabled:cursor-not-allowed disabled:text-muted"
           readOnly={dictating}
-          placeholder={dictating ? "" : placeholder ?? (sending ? "Steer Rem while it works" : attachments.length ? "Add a note about the attached file" : "Message this workflow")}
+          placeholder={dictating ? "" : placeholder ?? (sending ? "Steer Rem while it works" : attachments.length ? "Add a note about the attached file" : computerVoice ? "Message Rem" : "Message this workflow")}
           rows={2}
           value={draft}
           onChange={(event) => { setVoiceNotice(""); autoSendRef.current = null; onDraftChange(event.target.value); onCaretChange?.(event.target.selectionStart); onActivity({ dictating: false }); }}
@@ -846,7 +1539,7 @@ export default function ChatComposer({
             }
             if (sending) {
               if (hasContent && !steeringPending) onSteer?.();
-            } else if (!sendDisabled && hasContent) onSend(null, { background: event.ctrlKey });
+            } else if (!sendDisabled && hasContent) onSend(null, live ? { threadId: dictationRef.current.live.threadId } : { background: event.ctrlKey });
           }}
         />
         {dictating ? (
@@ -881,7 +1574,7 @@ export default function ChatComposer({
                 dictating ? "bg-brand-solid text-on-brand hover:bg-indigo-700" : "text-muted hover:bg-slate-100 hover:text-ink"
               }`}
               data-dictation-mode={dictationMode}
-              disabled={sending && !dictating}
+              disabled={live || background || (sending && !dictating)}
               title={micTitle}
               type="button"
               onClick={(event) => {
@@ -935,6 +1628,14 @@ export default function ChatComposer({
             >
               <Paperclip aria-hidden="true" size={16} />
             </button>
+            {(computerVoice || onStartComputer) && !live ? (
+              <button type="button" aria-label="Start RT Computer Use" title="Start RT Computer Use"
+                className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-muted transition hover:bg-slate-100 hover:text-ink focus-visible:ring-2 focus-visible:ring-brand disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={dictating || background || (!onStartComputer && (sendDisabled || sending || (contextKey === "new-thread" && hasContent)))}
+                onClick={onStartComputer || (() => startLiveVoice(computerVoice))}>
+                <AudioLines aria-hidden="true" size={16} />
+              </button>
+            ) : null}
             {tools}
             {permissionOptions.length ? (
               <select
@@ -981,7 +1682,7 @@ export default function ChatComposer({
                 type="button"
                 onClick={onSteer}
               >{steeringPending ? "Submitting…" : "Steer"}</button> : null}
-              <button
+              {!live || !sending ? <button
                 aria-label={sending ? "Stop Rem" : sendLabel}
                 className={`grid h-9 w-9 place-items-center rounded-[10px] transition disabled:cursor-not-allowed disabled:opacity-60 ${
                   sending
@@ -991,14 +1692,14 @@ export default function ChatComposer({
                 disabled={!sending && (dictating || sendDisabled || !hasContent)}
                 title={sending ? "Stop Rem" : sendLabel}
                 type="button"
-                onClick={sending ? onStop : onSend}
+                onClick={sending ? onStop : live ? () => onSend(null, { threadId: dictationRef.current.live.threadId }) : onSend}
               >
                 {sending ? (
                   <Square aria-hidden="true" fill="currentColor" size={13} strokeWidth={1.7} />
                 ) : (
                   <Send aria-hidden="true" size={15} />
                 )}
-              </button>
+              </button> : null}
           </>
         </div>
       </div>
@@ -1006,12 +1707,34 @@ export default function ChatComposer({
       {voiceNotice ? <p role="status" className={`${COMPOSER_LINE} text-amber-700 dark:text-amber-300`}>{voiceNotice}</p> : null}
       {extraNote ? <p role="status" className={`${COMPOSER_LINE} text-muted`} data-composer-note>{extraNote}</p> : null}
       <p className={`${COMPOSER_LINE} whitespace-normal break-words leading-snug text-muted`} data-composer-hint>
-        {dictating ? dictationHint : sending ? "Enter to steer · Stop cancels the response" : idleHint}
+        {dictating ? dictationHint : live ? "Stop ends live voice and the current response" : sending ? "Enter to steer · Stop cancels the response" : idleHint}
       </p>
     </>
   );
 }
 
+// No sound from the phone this long after its microphone stopped ends its live voice.
+const PHONE_SILENT_MS = 5000;
+// How often live voice's microphone watch checks that sound still arrives.
+const MIC_CHECK_MS = 1000;
+
+// Where a key types text: a text field, a list box, an editor or a terminal.
+function typingTarget(target) {
+  if (typeof target?.tagName !== "string") return false;
+  if (target.isContentEditable || target.closest?.("[contenteditable=''],[contenteditable='true'],[role='textbox']")) return true;
+  const tag = target.tagName;
+  if (tag === "TEXTAREA" || tag === "SELECT") return true;
+  return tag === "INPUT" && !["button", "checkbox", "radio", "range", "reset", "submit", "color", "file", "image"].includes(target.type);
+}
+
+// The wake word listener's calls to the recognizer: only while someone is speaking. They
+// say they are wake word checks, so the log doesn't list each one as a dictation, and
+// name the words to listen for.
+const WAKE_TRANSCRIPTION = {
+  start: words => startStreamingTranscription(fetch, { purpose: "wake", listenFor: words }),
+  chunk: (sessionId, pcm) => streamTranscriptionChunk(sessionId, pcm),
+  cancel: sessionId => cancelStreamingTranscription(sessionId),
+};
 // The error, notice and key-hint lines under the composer: DESIGN.md's 11px supporting text.
 const COMPOSER_LINE = "mt-1.5 px-1 text-[11px]";
 const VOICE_STATUS = {
@@ -1024,6 +1747,8 @@ const VOICE_STATUS = {
 const NO_SPEECH = /No speech was detected/;
 // How long stopping waits for the last buffer of audio to arrive: one buffer period plus margin.
 const RECORDER_TAIL_MS = 150;
+// The most sound a microphone keeps while the speech recognizer starts (see openSession).
+const EARLY_SOUND_SECONDS = 30;
 // How much of the end of the box goes with a tidy round as the text it continues.
 const TIDY_CONTEXT_CHARS = 300;
 // Notices about tidying: a round that failed while listening, and words added untidied.
@@ -1059,14 +1784,38 @@ function resizeChatComposerTextarea(textarea) {
 // equal thumbnails, then every other file as one compact row each (HTML pages with
 // Preview and Open when `htmlRows`), then the files that have gone, together in one quiet
 // line. Each group keeps the order the files came in.
-export function MessageAttachments({ attachments = [], inverse = false, onOpenLink, htmlRows = false }) {
+// [compact] shows the files as one wrapping row of small chips, as a conversation's files
+// show in Rem's chat; Show previews beside them opens the full tiles, and Hide previews
+// folds them back to chips.
+// A parent that shows Show previews itself, as a conversation's row under its first message
+// does, passes [previews] and [onPreviews] (it then owns whether previews show) and hears
+// through [onPreviewable] whether the toggle has anything to show; the files then show no
+// toggle of their own.
+export function MessageAttachments({ attachments = [], inverse = false, onOpenLink, htmlRows = false, compact = false, previews: shownPreviews, onPreviews, onPreviewable }) {
   const [gone, setGone] = useState(() => new Set());
+  const [ownPreviews, setOwnPreviews] = useState(false);
   const markGone = useCallback(attachment => setGone(current => current.has(attachment) ? current : new Set(current).add(attachment)), []);
-  if (!attachments.length) return null;
+  const outside = typeof onPreviews === "function";
+  const previews = outside ? Boolean(shownPreviews) : ownPreviews;
   const isGone = attachment => gone.has(attachment) || isGoneAttachment(attachment);
   const keyOf = attachment => attachment.id ?? attachment.path ?? attachment.name;
   const visual = attachment => ["image", "video"].includes(fileKind(attachment.name, attachment.type).kind);
   const available = attachments.filter(attachment => !isGone(attachment));
+  // Previews show more than the chip only for pictures, videos and pages.
+  const previewable = compact && available.some(attachment => visual(attachment) || (htmlRows && isHtmlFile(attachment)));
+  // Told before paint, so the parent's toggle shows with the chips.
+  useLayoutEffect(() => { onPreviewable?.(previewable); }, [previewable, onPreviewable]);
+  if (!attachments.length) return null;
+  const toggle = previewable && !outside ? <AttachmentPreviewsToggle previews={previews} onToggle={() => setOwnPreviews(value => !value)} /> : null;
+  if (compact && !previews) {
+    return <div className="mt-1.5 flex min-w-0 flex-col gap-1.5" data-message-attachments="" data-attachments-compact="">
+      {available.length ? <div className="flex min-w-0 max-w-[592px] flex-wrap items-center gap-1.5" data-attachment-chips="">
+        {available.map(attachment => <AttachmentChip key={keyOf(attachment)} attachment={attachment} onOpenLink={onOpenLink} onGone={markGone} />)}
+        {toggle}
+      </div> : null}
+      <GoneAttachments files={attachments.filter(isGone)} inverse={inverse} />
+    </div>;
+  }
   const pictures = available.filter(visual);
   const pages = htmlRows ? available.filter(attachment => !visual(attachment) && isHtmlFile(attachment)) : [];
   const files = available.filter(attachment => !visual(attachment) && !pages.includes(attachment));
@@ -1079,7 +1828,34 @@ export function MessageAttachments({ attachments = [], inverse = false, onOpenLi
       {files.map(attachment => <AttachmentRow key={keyOf(attachment)} attachment={attachment} inverse={inverse} onOpenLink={onOpenLink} onGone={markGone} />)}
     </div> : null}
     <GoneAttachments files={attachments.filter(isGone)} inverse={inverse} />
+    {toggle ? <div className="flex">{toggle}</div> : null}
   </div>;
+}
+
+// Show previews (Hide previews while they show) for a message's file chips. [className]
+// replaces its own look, for a row of buttons that share one.
+export function AttachmentPreviewsToggle({ previews, onToggle, className = "" }) {
+  return <button type="button" className={className || "attachment-previews-toggle inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-xs font-medium text-indigo-600 hover:bg-indigo-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-500 dark:text-indigo-300 dark:hover:bg-white/10"}
+    aria-expanded={previews} onClick={onToggle}>
+    {previews ? <ChevronUp aria-hidden="true" size={13} /> : <LayoutGrid aria-hidden="true" size={13} />}{previews ? "Hide previews" : "Show previews"}
+  </button>;
+}
+
+// The wake word's microphone went away. It is looked for until it is back (watchForMicrophone).
+const MICROPHONE_GONE_MESSAGE = "The microphone is disconnected. Listening resumes when it reconnects.";
+
+// The chosen microphone isn't there: unplugged, or switched to another computer.
+function microphoneGone(error) {
+  return ["NotFoundError", "OverconstrainedError"].includes(error?.name);
+}
+
+// Whether live voice waits for the microphone after [error] instead of ending. Once it has
+// been listening ([listened]), any failure to open the microphone or its recorder waits, so
+// the microphone can never end live voice and stop Rem. Before that, only a microphone that
+// may come back does; refused access or a build without recording ends it with the reason.
+function microphoneCanReturn(error, listened) {
+  if (error?.voiceStage === VoiceStage.MICROPHONE) return listened || microphoneMayReturn(error);
+  return listened && error?.voiceStage === VoiceStage.RECORDER;
 }
 
 function microphoneErrorMessage(error) {
@@ -1093,20 +1869,24 @@ function microphoneErrorMessage(error) {
   return error instanceof Error ? error.message : "Audio recording could not start.";
 }
 
-function createStreamingTranscriber(sessionId, onText, onError, onNotice = () => {}) {
+function createStreamingTranscriber(sessionId, onText, onError, onNotice = () => {}, liveVoice = null) {
   let closed = false;
+  let cancelled = false;
   let failure = null;
   let queue = Promise.resolve();
 
   return {
     push(pcm) {
       if (closed || failure) return;
+      const capturedAt = liveVoice?.revision;
       queue = queue.then(async () => {
+        if (cancelled || failure) return;
         try {
-          const payload = await streamTranscriptionChunk(sessionId, pcm);
+          const payload = await streamTranscriptionChunk(sessionId, pcm, fetch, liveVoice);
+          if (cancelled) return;
           // The OS recognizer failed and Raticode's offline model took over.
           if (payload.notice) onNotice(String(payload.notice));
-          onText(String(payload.text || ""));
+          onText(String(payload.text || ""), String(payload.phrase || "").trim(), capturedAt, payload.endpoint);
         } catch (error) {
           failure = atStage(error, VoiceStage.STREAM);
           onError(failure);
@@ -1127,13 +1907,16 @@ function createStreamingTranscriber(sessionId, onText, onError, onNotice = () =>
       return text;
     },
     cancel() {
+      cancelled = true;
       closed = true;
       void cancelStreamingTranscription(sessionId).catch(() => {});
     },
   };
 }
 
-async function createLocalPcmRecorder(stream, AudioContextConstructor, onPcmChunk, onLevel = () => {}, onSignal = () => {}) {
+// [onBuffer](hasSound, durationMs) hears every buffer the microphone delivers, for live
+// voice's microphone watch.
+async function createLocalPcmRecorder({ stream, stopMicrophone }, AudioContextConstructor, onPcmChunk, onLevel = () => {}, onSignal = () => {}, onBuffer = () => {}) {
   const context = new AudioContextConstructor();
   await context.resume?.();
   const source = context.createMediaStreamSource(stream);
@@ -1171,6 +1954,7 @@ async function createLocalPcmRecorder(stream, AudioContextConstructor, onPcmChun
     onLevel(levelFromSamples(chunk));
     const signal = watchSilence(hasSound, (chunk.length * 1000) / context.sampleRate);
     if (signal) onSignal(signal);
+    onBuffer(hasSound, (chunk.length * 1000) / context.sampleRate);
     if (bufferedSamples >= streamChunkSamples) flushChunks();
     if (tail) {
       const arrived = tail;
@@ -1190,7 +1974,7 @@ async function createLocalPcmRecorder(stream, AudioContextConstructor, onPcmChun
     source.disconnect();
     processor.disconnect();
     sink.disconnect();
-    stream.getTracks().forEach((track) => track.stop());
+    stopMicrophone();
     await context.close();
   }
 
@@ -1223,30 +2007,4 @@ async function createLocalPcmRecorder(stream, AudioContextConstructor, onPcmChun
       void close();
     },
   };
-}
-
-function pcmChunksToPcm16(chunks, inputSampleRate) {
-  const inputLength = chunks.reduce((total, chunk) => total + chunk.length, 0);
-  const input = new Float32Array(inputLength);
-  let inputOffset = 0;
-  for (const chunk of chunks) {
-    input.set(chunk, inputOffset);
-    inputOffset += chunk.length;
-  }
-  const outputSampleRate = 16_000;
-  const ratio = inputSampleRate / outputSampleRate;
-  const outputLength = Math.max(1, Math.floor(input.length / ratio));
-  const pcm = new ArrayBuffer(outputLength * 2);
-  const view = new DataView(pcm);
-  for (let index = 0; index < outputLength; index += 1) {
-    const start = Math.floor(index * ratio);
-    const end = Math.max(start + 1, Math.floor((index + 1) * ratio));
-    let sum = 0;
-    for (let sample = start; sample < end && sample < input.length; sample += 1) {
-      sum += input[sample];
-    }
-    const value = Math.max(-1, Math.min(1, sum / (end - start)));
-    view.setInt16(index * 2, value < 0 ? value * 0x8000 : value * 0x7fff, true);
-  }
-  return pcm;
 }

@@ -9,15 +9,16 @@ import pytest
 from gofer.devices.desktop_control import Refused
 from gofer.devices.phone_posts import PhonePosts
 from gofer.social.service import SocialService
+from tests.helpers.stand_ins import MemorySecrets
 from tests.unit.test_device_application import application as application
 from tests.unit.test_device_desktop_control import phone as phone
-from tests.unit.test_social_posts import Clock, FakeSecrets, at, discord
+from tests.unit.test_social_posts import Clock, at, discord
 
 
 @pytest.fixture
 def posts(phone, tmp_path):
     app, peer, _context, send = phone
-    service = SocialService(tmp_path / "social-data", secrets=FakeSecrets(), clock=Clock())
+    service = SocialService(tmp_path / "social-data", secrets=MemorySecrets(), clock=Clock())
     app.desktop.posts.service = service
     app.desktop.enable(peer, True)
     return service, send

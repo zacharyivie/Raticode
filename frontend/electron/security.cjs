@@ -225,14 +225,23 @@ function createIpcSecurity({
     return (typeof grantId === "string" && grantedRoots.get(grantId)) || "";
   }
 
+  // The grant of the innermost approved folder holding [targetPath], as the preload
+  // picks. Desktop answers tag each path they return with this grant, and the preload
+  // hands it to the backend. Taking the first match instead gave a project inside an
+  // older approved parent (such as the home folder) the parent's grant, which the
+  // backend never received, so Rem dropped the project as "outside the approved
+  // Raticode desktop roots".
   function grantForPath(targetPath) {
     const candidate = realpathForContainment(path.resolve(targetPath));
+    let selected = "";
+    let selectedLength = -1;
     for (const [grantId, root] of grantedRoots.entries()) {
-      if (isPathInside(candidate, root)) {
-        return grantId;
+      if (root.length > selectedLength && isPathInside(candidate, root)) {
+        selected = grantId;
+        selectedLength = root.length;
       }
     }
-    return "";
+    return selected;
   }
 
   function findGrantIdForRoot(root) {

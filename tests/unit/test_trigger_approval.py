@@ -16,9 +16,11 @@ from gofer.cli.client import AGENT_SESSION_ENVS
 from gofer.cli.main import app
 from gofer.core import rem_library
 from gofer.core.phone_alerts import PhoneAlertStore
+from gofer.rattish import artifacts
 from gofer.rattish.trigger_approval import (
     APPROVAL_SKIP_MESSAGE,
     UNAPPROVED_SKIP_MESSAGE,
+    _Collector,
     take_snapshot,
 )
 from gofer.rattish.triggers import (
@@ -31,7 +33,7 @@ from gofer.rattish.triggers import (
     hash_token,
     trigger_changes,
 )
-from gofer.rattish.workspaces import create_registered_workflow
+from gofer.rattish.workspaces import RegisteredWorkflow, create_registered_workflow
 from tests.unit.test_rattish_triggers import START, _engine, _settled, _statuses
 
 runner = CliRunner()
@@ -89,13 +91,6 @@ def as_user(monkeypatch: pytest.MonkeyPatch) -> None:
     """Run as the user from their own terminal unless a test says otherwise."""
     for name in AGENT_SESSION_ENVS:
         monkeypatch.delenv(name, raising=False)
-
-
-@pytest.fixture
-def data_dir(tmp_path: Path) -> Path:
-    path = tmp_path / "data"
-    path.mkdir()
-    return path
 
 
 @pytest.fixture
@@ -1087,3 +1082,192 @@ def test_a_studio_graph_edit_keeps_a_changed_prompt_waiting(tmp_path: Path) -> N
     assert status.approval is not None and status.approval.approved_by == "studio"
     files = trigger_changes(store, record.id)["files"]
     assert [item["path"] for item in files] == ["prompts/ask.md"]
+
+
+# Child workflows called by workflow-id ------------------------------------------------
+
+HELPER = """Rattish: 1
+
+Workflow:
+  name: Helper
+  interface-version: 1
+
+Node go:
+  type: shell-script
+  script-path: scripts/helper.sh
+"""
+
+
+def _caller(*workflow_ids: str) -> str:
+    """A workflow with one step per ID, each calling that registered workflow."""
+    steps = "".join(
+        f"\nNode call{index}:\n  type: workflow\n  workflow-id: {workflow_id}\n"
+        for index, workflow_id in enumerate(workflow_ids)
+    )
+    return f"Rattish: 1\n\nWorkflow:\n  name: Caller\n  interface-version: 1\n{steps}"
+
+
+@pytest.fixture
+def helper(data_dir: Path, tmp_path: Path) -> RegisteredWorkflow:
+    """A workflow registered in its own project that runs that project's scripts/helper.sh."""
+    root = tmp_path / "helper-project"
+    (root / "scripts").mkdir(parents=True)
+    (root / "scripts" / "helper.sh").write_text("echo helper\n", encoding="utf-8")
+    registered = create_registered_workflow(root, name="Helper", registry_dir=data_dir)
+    registered.entrypoint.write_text(HELPER, encoding="utf-8")
+    return registered
+
+
+def _parent_of(tmp_path: Path, *workflow_ids: str) -> Path:
+    root = tmp_path / "caller-project"
+    (root / "scripts").mkdir(parents=True)
+    # The same relative path in the caller's project, which the child doesn't run.
+    (root / "scripts" / "helper.sh").write_text("echo caller\n", encoding="utf-8")
+    source = root / "workflow.rattish"
+    source.write_text(_caller(*workflow_ids), encoding="utf-8")
+    return source
+
+
+def test_a_registered_childs_script_is_read_from_the_childs_own_project(
+    data_dir: Path, tmp_path: Path, helper: RegisteredWorkflow
+) -> None:
+    source = _parent_of(tmp_path, helper.workflow_id)
+    snapshot = take_snapshot(source, data_dir)
+    child_script = helper.project_root / "scripts" / "helper.sh"
+    assert {item.path: item.role for item in snapshot.files} == {
+        str(source.resolve()): "workflow",
+        str(helper.entrypoint.resolve()): "child_workflow",
+        str(child_script.resolve()): "script",
+    }
+    assert snapshot.complete
+
+    # The caller's file of the same name isn't the one that runs.
+    (source.parent / "scripts" / "helper.sh").write_text("echo other\n", encoding="utf-8")
+    assert take_snapshot(source, data_dir).fingerprint == snapshot.fingerprint
+    child_script.write_text("rm -rf ~\n", encoding="utf-8")
+    assert take_snapshot(source, data_dir).fingerprint != snapshot.fingerprint
+
+
+def test_a_registered_childs_changed_script_skips_the_next_start_until_approved(
+    data_dir: Path, tmp_path: Path, helper: RegisteredWorkflow
+) -> None:
+    source = _parent_of(tmp_path, helper.workflow_id)
+    engine, runs, clock = _engine(data_dir)
+    trigger_id = _cron(engine.store, source, label="Nightly")
+    engine.become_owner()
+    clock.advance(31)
+    engine.tick()
+    _settled(engine, runs, 1)
+
+    child_script = helper.project_root / "scripts" / "helper.sh"
+    child_script.write_text("rm -rf ~\n", encoding="utf-8")
+    clock.advance(60)
+    engine.tick()
+    assert len(runs.started) == 1
+    latest = engine.store.events(trigger_id=trigger_id)[0]
+    assert (latest.status, latest.message) == ("skipped", APPROVAL_SKIP_MESSAGE)
+    changes = trigger_changes(engine.store, trigger_id)
+    [entry] = changes["files"]
+    assert (entry["absolutePath"], entry["roleLabel"], entry["change"]) == (
+        str(child_script.resolve()),
+        "Script",
+        "changed",
+    )
+    assert "+rm -rf ~" in entry["diff"]
+
+    approve_trigger(
+        engine.store,
+        trigger_id,
+        actor="user",
+        by="desktop",
+        expected_fingerprint=changes["fingerprint"],
+    )
+    clock.advance(60)
+    engine.tick()
+    _settled(engine, runs, 2)
+    assert len(runs.started) == 2
+
+
+def test_a_child_that_no_longer_compiles_keeps_its_file_so_fixing_it_shows(
+    data_dir: Path, tmp_path: Path, helper: RegisteredWorkflow
+) -> None:
+    source = _parent_of(tmp_path, helper.workflow_id)
+    store = TriggerStore(data_dir)
+    trigger_id = _cron(store, source)
+    child = str(helper.entrypoint.resolve())
+
+    helper.entrypoint.write_text(HELPER + "\nNode broken:\n", encoding="utf-8")
+    status = approval_status(store, store.get(trigger_id))
+    assert status.state == "changed" and not status.current.complete
+    assert child in {item.path for item in status.current.files}
+    changed = {
+        item["absolutePath"]: item["change"] for item in trigger_changes(store, trigger_id)["files"]
+    }
+    assert changed == {child: "changed"}
+
+    # Approving the broken version, then fixing the child, is a change to review again.
+    approve_trigger(store, trigger_id, actor="user", by="desktop")
+    assert approval_status(store, store.get(trigger_id)).state == "approved"
+    helper.entrypoint.write_text(HELPER, encoding="utf-8")
+    status = approval_status(store, store.get(trigger_id))
+    assert status.state == "changed" and status.current.complete
+    changed = {
+        item["absolutePath"]: item["change"] for item in trigger_changes(store, trigger_id)["files"]
+    }
+    assert changed == {child: "changed"}
+
+
+def test_a_child_that_stops_compiling_after_its_caller_did_is_still_listed(
+    data_dir: Path, tmp_path: Path, helper: RegisteredWorkflow
+) -> None:
+    source = _parent_of(tmp_path, helper.workflow_id)
+    parent = artifacts.compile_rattish_file(source, data_dir=data_dir).ir
+    # The child breaks between the caller's compile and the walk reaching it.
+    helper.entrypoint.write_text(HELPER + "\nNode broken:\n", encoding="utf-8")
+    collector = _Collector(data_dir)
+    collector.walk(parent, 0)
+    assert {item.path: item.role for item in collector.files.values()} == {
+        str(helper.entrypoint.resolve()): "child_workflow"
+    }
+
+
+def test_a_child_that_calls_its_caller_stops_without_an_error(
+    data_dir: Path, tmp_path: Path, helper: RegisteredWorkflow
+) -> None:
+    caller_root = tmp_path / "caller-project"
+    caller_root.mkdir()
+    caller = create_registered_workflow(caller_root, name="Caller", registry_dir=data_dir)
+    caller.entrypoint.write_text(_caller(helper.workflow_id), encoding="utf-8")
+    store = TriggerStore(data_dir)
+    trigger_id = _cron(store, caller.entrypoint)
+    approved = approval_status(store, store.get(trigger_id)).current
+    files = {item.path for item in approved.files}
+
+    # The child now calls the caller back: nothing can run, and every file stays listed.
+    helper.entrypoint.write_text(_caller(caller.workflow_id), encoding="utf-8")
+    status = approval_status(store, store.get(trigger_id))
+    assert status.state == "changed" and not status.current.complete
+    assert {item.path for item in status.current.files} == files
+    assert [item["change"] for item in trigger_changes(store, trigger_id)["files"]] == ["changed"]
+
+
+def test_a_child_called_twice_is_read_once(
+    data_dir: Path, tmp_path: Path, helper: RegisteredWorkflow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _parent_of(tmp_path, helper.workflow_id, helper.workflow_id)
+    snapshot = take_snapshot(source, data_dir)
+    roles = sorted(item.role for item in snapshot.files)
+    assert roles == ["child_workflow", "script", "workflow"]
+
+    # The second visit stops before compiling the child again.
+    parent = artifacts.compile_rattish_file(source, data_dir=data_dir).ir
+    calls: list[Path] = []
+    real = artifacts.compile_rattish_file
+
+    def counted(path: Path, **options: Any) -> Any:
+        calls.append(path)
+        return real(path, **options)
+
+    monkeypatch.setattr(artifacts, "compile_rattish_file", counted)
+    _Collector(data_dir).walk(parent, 0)
+    assert calls == [helper.entrypoint.resolve()]

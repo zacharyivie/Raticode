@@ -4,8 +4,8 @@ import CommitDiff from "./CommitDiff.jsx";
 import { WorktreeSetupNotice } from "./WorktreeSetup.jsx";
 import { canDecide, decisionText, runChangesApi, worktreeStateText } from "../lib/runChanges.js";
 import { mergeStatus, patchSize } from "../lib/ticketReview.js";
+import { plural } from "../lib/numbers.js";
 
-const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
 const BUTTON = "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50";
 const TONES = {
   ok: "bg-emerald-50 text-emerald-800 dark:bg-emerald-900/30 dark:text-emerald-200",

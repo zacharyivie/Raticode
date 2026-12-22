@@ -6,12 +6,11 @@ import { conversationRepository } from "./conversationRepository.js";
 import { loadConversationMessages } from "./conversationStorage.js";
 import { projectNameFromPath } from "./projects.js";
 import { remThreadWasCleared } from "./remHomeStore.js";
+import { THREAD_INDEX_KEY, dropIndexEntries, putIndexEntries, readThreadIndex, readThreadMeta, removeThreadMeta, threadMessagesKey, threadMetaKey, writeThreadMeta } from "./threadStorage.js";
 import { turnAccount } from "./threadAccounts.js";
 import { ARCHIVE_GIT_LIMIT, threadIndexEntry } from "./threadActivity.js";
 import { samePath } from "./workspacePaths.js";
 import { dateTime } from "./timeText.js";
-
-const chatThreadsStorageKey = "gofer-flow-chat-threads";
 
 export function bumpChatThread(threads, threadId, now = new Date().toISOString(), patch = {}) {
   const thread = threads.find((item) => item.id === threadId);
@@ -23,28 +22,23 @@ export function threadReadPatch(unread, now = new Date().toISOString()) {
   return unread ? { unread: true } : { unread: false, readAt: now };
 }
 
-function chatThreadMetadataKey(id) { return `gofer-flow-chat-thread-meta:${id}`; }
-
 export function chatThreadIndex() {
+  const storage = window.localStorage;
   try {
-    const index = JSON.parse(window.localStorage.getItem(chatThreadsStorageKey) || "[]");
-    if (!Array.isArray(index)) return [];
+    const valid = readThreadIndex(storage);
     // One-time migration. Subsequent starts read metadata for only the first page.
-    const valid = index.filter((entry) => typeof entry?.id === "string");
     if (valid.some((entry) => typeof entry.title === "string")) {
       for (const entry of valid) {
-        if (typeof entry.title === "string") window.localStorage.setItem(chatThreadMetadataKey(entry.id), JSON.stringify(entry));
+        if (typeof entry.title === "string") writeThreadMeta(storage, entry.id, entry);
       }
-      const migrated = valid.map(threadIndexEntry);
-      migrated.sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
-      window.localStorage.setItem(chatThreadsStorageKey, JSON.stringify(migrated));
-      return migrated;
+      putIndexEntries(storage, valid.map(threadIndexEntry));
+      return readThreadIndex(storage);
     }
     if (valid.some(entry => entry.scopeIndexed !== true)) {
       // Archived entries need no scope lookup until the user opens them.
       const migrated = valid.map(entry => entry.scopeIndexed ? entry
         : threadIndexEntry(entry.archived ? entry : loadChatThread(entry.id) || entry));
-      window.localStorage.setItem(chatThreadsStorageKey, JSON.stringify(migrated));
+      storage.setItem(THREAD_INDEX_KEY, JSON.stringify(migrated));
       return migrated;
     }
     return valid;
@@ -52,10 +46,8 @@ export function chatThreadIndex() {
 }
 
 export function loadChatThread(id) {
-  try {
-    const thread = JSON.parse(window.localStorage.getItem(chatThreadMetadataKey(id)) || "null");
-    return thread?.id === id && typeof thread.title === "string" ? thread : null;
-  } catch { return null; }
+  const thread = readThreadMeta(window.localStorage, id);
+  return thread?.id === id && typeof thread.title === "string" ? thread : null;
 }
 
 export function loadAllChatThreads() { return loadChatThreads(Infinity); }
@@ -65,28 +57,21 @@ export function loadChatThreads(limit = 15) {
 }
 
 export function persistChatThreads(threads) {
-  const loadedIds = new Set(threads.map((thread) => thread.id));
-  const index = new Map([
-    ...threads.map(thread => [thread.id, threadIndexEntry(thread)]),
-    ...chatThreadIndex().filter((entry) => !loadedIds.has(entry.id)).map((entry) => [entry.id, entry]),
-  ]);
+  const storage = window.localStorage;
   for (const thread of threads) {
-    const key = chatThreadMetadataKey(thread.id);
+    const key = threadMetaKey(thread.id);
     const encoded = JSON.stringify(thread);
-    if (window.localStorage.getItem(key) !== encoded) {
-      window.localStorage.setItem(key, encoded);
+    if (storage.getItem(key) !== encoded) {
+      storage.setItem(key, encoded);
       archiveThreadFromStorage(thread.id, () => conversationRepository().all(thread.id));
     }
-    index.set(thread.id, threadIndexEntry(thread));
   }
-  const sorted = [...index.values()].sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
-  window.localStorage.setItem(chatThreadsStorageKey, JSON.stringify(sorted));
+  putIndexEntries(storage, threads.map(threadIndexEntry));
 }
 
 export function deleteStoredChatThread(id) {
-  const index = chatThreadIndex().filter((entry) => entry.id !== id);
-  window.localStorage.setItem(chatThreadsStorageKey, JSON.stringify(index));
-  window.localStorage.removeItem(chatThreadMetadataKey(id));
+  dropIndexEntries(window.localStorage, [id]);
+  removeThreadMeta(window.localStorage, id);
 }
 
 export function threadTitleFromMessage(message) {
@@ -112,7 +97,7 @@ export function archiveThreadFromStorage(threadId, messages, deleted = false) {
   const storage = window.localStorage;
   return scheduleConversationArchive(threadId, async () => {
     if (remThreadWasCleared(threadId)) return { skipped: true };
-    const thread = JSON.parse(storage.getItem(chatThreadMetadataKey(threadId)) || "null") || { id: threadId };
+    const thread = readThreadMeta(storage, threadId) || { id: threadId };
     return bridge.archive(thread, typeof messages === "function" ? await messages() : messages, deleted);
   }, { deleted });
 }
@@ -145,9 +130,7 @@ export async function archiveAllConversations() {
   for (const thread of chatThreadIndex()) await archiveThreadFromStorage(thread.id, () => conversationRepository().all(thread.id));
 }
 
-export function chatStorageKeyFor(threadId) {
-  return `gofer-flow-chat-thread:${threadId}`;
-}
+export const chatStorageKeyFor = threadMessagesKey;
 
 export function loadChatMessages(storageKey) {
   return loadConversationMessages(storageKey);

@@ -103,7 +103,7 @@ async function run() {
   const gecko = createGeckoWindow({
     dataDir,
     env,
-    x11Switch: true,
+    ozone: "x11",
     findProfiles: () => [],
     getWindow: () => window,
     log: (level, message) => console.log(`[${level}] ${message}`),

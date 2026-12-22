@@ -9,6 +9,7 @@ export const SETTINGS_SECTIONS = Object.freeze([
   { id: "browser", label: "Browser" },
   { id: "terminal", label: "Terminal" },
   { id: "providers", label: "Providers" },
+  { id: "secrets", label: "Secrets" },
   { id: "usage", label: "Usage" },
   { id: "assistant", label: "Rem" },
   { id: "memory", label: "Memory" },

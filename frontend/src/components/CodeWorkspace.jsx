@@ -11,7 +11,8 @@ import { reconcileEditorLifetimes, closeEditorLifetimes, acceptsEditorState, ret
 import { startPolling, shareInFlight } from "../lib/refresh.js";
 import { parseCommitDiffPath } from "../lib/commitDiff.js";
 import { viewedEditorPaths } from "../lib/browserMedia.js";
-import { OPEN_TERMINAL_TAB_EVENT, TERMINAL_TAB_PATH, isTerminalTabPath, terminalInEditor } from "../lib/workspaceLayout.js";
+import { OPEN_TERMINAL_TAB_EVENT, TERMINAL_TAB_PATH, isTerminalTabPath, newTerminalRequest, terminalInEditor } from "../lib/workspaceLayout.js";
+import { busyTerminalQuestion, busyTerminals, forgetTerminalTabs } from "../lib/terminalWorkspace.js";
 import CommitDiff from "./CommitDiff.jsx";
 import { installRemActions } from "../lib/editorRem.js";
 import { askRemAboutFiles, copyFilesForPaste } from "../lib/fileAttachments.js";
@@ -72,12 +73,16 @@ import IntegratedBrowser, { HtmlModeToggle } from "./IntegratedBrowser.jsx";
 import GeckoBrowser from "./GeckoBrowser.jsx";
 import { BrowserEngineBadge, BrowserFamilyChooser, BrowserGroupNewTab, BrowserTabNotice, BrowserWindowToggle, useBrowserEngineStatus } from "./BrowserTabControls.jsx";
 import { useBrowserHost } from "../lib/browserHost.js";
+import { browserApplicationKeybindings } from "../lib/browserShortcuts.js";
 import { browserFamilyChoices, geckoTabPath, groupBrowserTabPaths, groupedBrowserPaths, isGeckoWindowTab } from "../lib/browserTabs.js";
 import { pendingRemApprovals } from "../lib/browserUi.js";
 import { newRemApprovals, showBackgroundNotice } from "../lib/backgroundNotices.js";
 import { WEB_BROWSER_OPTIONS, webBrowserEngine } from "../lib/browserEngines.js";
 
 import { textEditorSessions, discardedSessionPaths, codeCloseProtection } from "../lib/codeEditorSessions.js";
+import { ViewSkeleton } from "./ViewSkeleton.jsx";
+import { withSetValue, withoutSetValue } from "../lib/sets.js";
+import { closedTabRecords, pushClosedTabs, rememberReopenedViewState, skippedTabsNotice, takeReopenedViewState } from "../lib/closedEditorTabs.js";
 export { FILE_AUTOSAVE_DELAY_MS, codeCloseProtection, hasUnsavedCodeChanges, applyCodeFilesystemChange } from "../lib/codeEditorSessions.js";
 
 const TerminalWorkspace = lazy(() => import("./TerminalWorkspace.jsx"));
@@ -114,6 +119,9 @@ const CodeWorkspace = forwardRef(function CodeWorkspace({
   // Shares the tab in front of Raticode (gecko)'s own window with Rem.
   onShareGeckoTab,
   onReopenClosedBrowserTab,
+  // Puts a closed file or workflow tab back (closedEditorTabs.js). Returns false
+  // when it can't, such as a workflow that is gone.
+  onReopenClosedTab,
   onDocumentStateChange,
   onActiveDocumentStateChange,
   onNewFile,
@@ -160,8 +168,13 @@ const CodeWorkspace = forwardRef(function CodeWorkspace({
   const toggleBrowserWindow = useCallback(() => {
     void (browserHost.poppedOut ? browserHost.popIn() : browserHost.popOut());
   }, [browserHost]);
+  // A short notice under the tab bar: a browser that can't open a tab, or closed
+  // tabs Reopen closed tab skipped.
   const [browserNotice, setBrowserNotice] = useState(null);
   const dismissBrowserNotice = useCallback(() => setBrowserNotice(null), []);
+  // The code editor's closed file and workflow tabs, newest last (Reopen closed tab).
+  const closedTabsRef = useRef([]);
+  const [closedTabCount, setClosedTabCount] = useState(0);
   const textEditorRefs = useRef(new Map());
   const workspaceRef = useRef(null);
   const tabMenuRef = useRef(null);
@@ -221,6 +234,7 @@ const CodeWorkspace = forwardRef(function CodeWorkspace({
   }, [active, physicalPathsKey]);
 
   const [browserViewStates, setBrowserViewStates] = useState({});
+  const applicationKeybindings = useMemo(() => browserApplicationKeybindings(settings.keybindings), [settings.keybindings]);
   const openBrowserTabList = useMemo(() => openPaths.filter((path) => browserTabs[path]).map((path) => {
     const metadata = browserViewTabMetadata(browserTabs[path], browserViewStates[path]);
     return { path, url: metadata?.url || "", title: metadata?.title || "" };
@@ -377,7 +391,21 @@ const CodeWorkspace = forwardRef(function CodeWorkspace({
     });
   }, [currentVirtualDocument, currentPath, fileStates, onActiveDocumentStateChange]);
 
-  const finishClosingWorkspacePaths = useCallback((targets, discardRattish = false) => {
+  // Closing the Terminal tab ends its terminals, so they don't come back next time. A
+  // Terminal location switch keeps them, to show them in the new place.
+  const finishClosingWorkspacePaths = useCallback((targets, discardRattish = false, { keepTerminalTabs = false } = {}) => {
+    if (!keepTerminalTabs && targets.some(isTerminalTabPath)) forgetTerminalTabs();
+    if (!browserVariant) {
+      const records = closedTabRecords(openPaths, targets,
+        (path) => workflowTabs[path] ? "workflow" : isVirtualTab(path, browserTabs, workflowTabs) || fileStates[path]?.missing ? "" : "file",
+        (path) => workflowTabs[path]
+          ? { workflowTab: { ...workflowTabs[path] } }
+          : { viewState: textEditorRefs.current.get(path)?.viewState?.() ?? null });
+      if (records.length) {
+        closedTabsRef.current = pushClosedTabs(closedTabsRef.current, records);
+        setClosedTabCount(closedTabsRef.current.length);
+      }
+    }
     closeEditorLifetimes(editorLifetimesRef.current, targets);
     setFileStates((current) => Object.fromEntries(
       Object.entries(current).filter(([path]) => !targets.includes(path)),
@@ -400,12 +428,21 @@ const CodeWorkspace = forwardRef(function CodeWorkspace({
     else for (const path of targets) onClosePath?.(path);
     if (discardRattish) onRattishDiscard?.();
     setTabMenu(null);
-  }, [onClosePath, onClosePaths, onRattishDiscard, workflowTabs]);
+  }, [browserTabs, browserVariant, fileStates, onClosePath, onClosePaths, onRattishDiscard, openPaths, workflowTabs]);
 
   const closeWorkspacePaths = useCallback(async (paths) => {
     const targets = [...new Set(paths)].filter((path) => openPaths.includes(path));
     if (!targets.length) return;
     if (onBeforeCloseWorkflowTabs && await onBeforeCloseWorkflowTabs(targets) === false) return;
+    // Closing the Terminal tab ends its terminals, so busy ones ask first.
+    if (targets.some(isTerminalTabPath)) {
+      const question = busyTerminalQuestion(await busyTerminals({ inEditor: true }), {
+        close: targets.length === 1 ? "Close the Terminal tab" : `Close ${targets.length} tabs`,
+        confirmLabel: "Stop and close",
+        label: "Close the Terminal tab",
+      });
+      if (question && !await confirm(question)) return;
+    }
     const dirtyPaths = targets.filter((path) => {
       if (workflowTabs[path] || (onBeforeCloseWorkflowTabs && rattishDocuments[path])) return false;
       if (openPaths.some(candidate => !targets.includes(candidate) && workflowTabs[candidate]?.sourcePath === path)) return false;
@@ -457,6 +494,33 @@ const CodeWorkspace = forwardRef(function CodeWorkspace({
     void closeWorkspacePaths([path]);
   }, [closeWorkspacePaths]);
 
+  // Reopens the newest closed tab that can come back. A file deleted since is skipped
+  // and named in a notice, and so is a tab that is open again already, silently.
+  const openPathsRef = useRef(openPaths);
+  openPathsRef.current = openPaths;
+  const reopenClosedTab = useCallback(async () => {
+    setTabMenu(null);
+    const skipped = [];
+    while (closedTabsRef.current.length) {
+      const record = closedTabsRef.current.at(-1);
+      closedTabsRef.current = closedTabsRef.current.slice(0, -1);
+      if (openPathsRef.current.includes(record.path)) continue;
+      if (record.kind === "file") {
+        const info = await Promise.resolve(window.goferDesktop?.workspace?.getPathInfo?.(record.path)).catch(() => null);
+        if (info?.exists === false) { skipped.push(fileName(record.path)); continue; }
+        rememberReopenedViewState(record.path, record.viewState);
+      }
+      if (onReopenClosedTab?.(record) === false) {
+        rememberReopenedViewState(record.path, null);
+        skipped.push(record.workflowTab?.name || fileName(record.path));
+        continue;
+      }
+      break;
+    }
+    setClosedTabCount(closedTabsRef.current.length);
+    setBrowserNotice(skipped.length ? { tone: "error", text: skippedTabsNotice(skipped) } : null);
+  }, [onReopenClosedTab]);
+
   useEffect(() => {
     if (!tabMenu) return undefined;
     function dismissMenu(event) {
@@ -492,14 +556,16 @@ const CodeWorkspace = forwardRef(function CodeWorkspace({
   }, [navigationRequest]);
 
   // Settings > Layout can open every terminal in one editor tab. A reopened
-  // tab starts a new terminal workspace, so its request count restarts.
+  // tab starts a new terminal workspace, so its list of requests starts over.
   const editorTerminal = terminalInEditor(settings);
-  const [terminalRequest, setTerminalRequest] = useState(0);
+  const [terminalRequests, setTerminalRequests] = useState([]);
   const terminalTabRef = useRef(null);
-  terminalTabRef.current = ({ newTerminal = false, background = false } = {}) => {
+  terminalTabRef.current = ({ newTerminal = false, background = false, ...detail } = {}) => {
     const open = openPaths.includes(TERMINAL_TAB_PATH);
-    if (newTerminal) setTerminalRequest((current) => open ? current + 1 : 1);
-    else if (!open) setTerminalRequest(0);
+    if (newTerminal) {
+      const request = newTerminalRequest(detail);
+      setTerminalRequests((current) => open ? [...current, request] : [request]);
+    } else if (!open) setTerminalRequests([]);
     if (!open) onOpenPathsChange?.([...openPaths, TERMINAL_TAB_PATH]);
     if (!background) onActivePathChange?.(TERMINAL_TAB_PATH);
   };
@@ -513,7 +579,7 @@ const CodeWorkspace = forwardRef(function CodeWorkspace({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useEffect(() => {
-    if (!editorTerminal && openPaths.includes(TERMINAL_TAB_PATH)) finishClosingWorkspacePaths([TERMINAL_TAB_PATH]);
+    if (!editorTerminal && openPaths.includes(TERMINAL_TAB_PATH)) finishClosingWorkspacePaths([TERMINAL_TAB_PATH], false, { keepTerminalTabs: true });
   }, [editorTerminal, finishClosingWorkspacePaths, openPaths]);
 
   useImperativeHandle(
@@ -527,6 +593,8 @@ const CodeWorkspace = forwardRef(function CodeWorkspace({
       closeActive: () => {
         closeWorkspacePath(currentPath);
       },
+      reopenClosedTab,
+      closedTabCount: () => closedTabsRef.current.length,
       revealDiagnostic: (diagnostic) =>
         textEditorRefs.current.get(sourcePath)?.revealDiagnostic?.(diagnostic),
       applyReplacement: (diagnostic, replacement, expected) =>
@@ -543,7 +611,7 @@ const CodeWorkspace = forwardRef(function CodeWorkspace({
         ? onWorkflowTabAction?.(workflowTabs[currentPath], "save")
         : textEditorRefs.current.get(currentPath)?.save?.(),
     }),
-    [closeWorkspacePath, currentPath, sourcePath, workflowTabs, onWorkflowTabAction, fileStates, browserViewStates, browserTabs],
+    [closeWorkspacePath, currentPath, sourcePath, workflowTabs, onWorkflowTabAction, fileStates, browserViewStates, browserTabs, reopenClosedTab],
   );
 
   useEffect(() => {
@@ -562,14 +630,16 @@ const CodeWorkspace = forwardRef(function CodeWorkspace({
       || target === hostDocument
       || target === hostDocument.body
       || target === hostDocument.documentElement;
-    if (!targetIsDocument && !workspaceRef.current?.contains(target)) return;
-    if (target?.closest?.("[role='dialog'], [role='menu'], [data-terminal-workspace]")) return;
     const action = codeWorkspaceShortcutAction(event, {
       active,
       browserActive: Boolean(browserTabs[currentPath]),
       currentPath,
+      reopensClosedTabs: !browserVariant,
       settings,
     });
+    // Reopen closed tab works wherever focus is while the code editor shows.
+    if (!targetIsDocument && !workspaceRef.current?.contains(target) && action !== "reopen-closed-tab") return;
+    if (target?.closest?.("[role='dialog'], [role='menu'], [data-terminal-workspace]")) return;
     if (!action || (["find", "suppress-find"].includes(action) && !textEditorRefs.current.get(currentPath))) return;
     // The Browser plugin has no files to create, save or wrap.
     if (browserVariant && ["new", "save", "toggle-word-wrap"].includes(action)) return;
@@ -585,6 +655,10 @@ const CodeWorkspace = forwardRef(function CodeWorkspace({
       return;
     }
     if (action === "suppress-find") return;
+    if (action === "reopen-closed-tab") {
+      void reopenClosedTab();
+      return;
+    }
     if (action === "find") {
       textEditorRefs.current.get(currentPath)?.runCommand?.("edit.find");
       return;
@@ -626,9 +700,9 @@ const CodeWorkspace = forwardRef(function CodeWorkspace({
     onActivePathChange?.(path);
     setTabMenu({
       groupPaths,
-      left: Math.max(8, Math.min(requestedLeft, window.innerWidth - 184)),
+      left: Math.max(8, Math.min(requestedLeft, window.innerWidth - 216)),
       path,
-      top: Math.max(8, Math.min(requestedTop, window.innerHeight - (isLocalFileTab(path) ? 400 : 276))),
+      top: Math.max(8, Math.min(requestedTop, window.innerHeight - (isLocalFileTab(path) ? 400 : 276) - (browserVariant ? 0 : 28))),
     });
   }
 
@@ -869,10 +943,11 @@ const CodeWorkspace = forwardRef(function CodeWorkspace({
               <button type="button" className="rounded border border-line px-4 py-2 text-xs text-ink hover:bg-slate-100 focus-visible:outline-brand" onClick={() => finishClosingWorkspacePaths([path])}>Close Tab</button>
             </section>
           ) : isTerminalTabPath(path) ? (
-            <Suspense fallback={<p role="status" className="p-3 text-xs text-muted">Loading terminal...</p>}>
+            <Suspense fallback={<ViewSkeleton label="Loading the terminal" shape="lines" />}>
               <TerminalWorkspace
                 active={active && selected}
-                newTerminalRequest={terminalRequest}
+                inEditor
+                newTerminalRequests={terminalRequests}
                 projectRoot={terminalProjectRoot}
                 settings={settings}
                 theme={theme}
@@ -903,9 +978,9 @@ const CodeWorkspace = forwardRef(function CodeWorkspace({
               onActivateTab={onActivePathChange}
               onAskRem={browserTab?.private ? undefined : onAskRemAboutPage}
               onOpenFile={onOpenPath ? (filePath) => onOpenPath(filePath) : undefined}
-              onReopenClosedTab={onReopenClosedBrowserTab}
+              onReopenClosedTab={browserVariant ? onReopenClosedBrowserTab : () => void reopenClosedTab()}
               onShareWithRem={onShareBrowserTab}
-              applicationKeybindings={settings.keybindings}
+              applicationKeybindings={applicationKeybindings}
               clientId={browserTab ? path : `html:${path}`}
               dragActive={Boolean(draggedPath)}
               focusLocationOnCreate={browserTab?.focusLocation === true}
@@ -1065,6 +1140,7 @@ const CodeWorkspace = forwardRef(function CodeWorkspace({
       onDropCapture={browserVariant ? undefined : openDroppedFiles}
     >
       {fileDropActive ? <div aria-label="Open dropped files" className="absolute inset-0 z-50 grid place-items-center border-2 border-brand bg-canvas/90 text-sm text-ink">Drop files to open new tabs</div> : null}
+      {!browserVariant && browserNotice ? <div className="border-b border-line [&>*]:border-t-0"><BrowserTabNotice notice={browserNotice} onDismiss={dismissBrowserNotice} /></div> : null}
       {fileDropError ? <div role="alert" className="flex items-center gap-2 border-b border-line px-3 py-2 text-xs text-red-700"><span className="flex-1">{fileDropError}</span><button type="button" aria-label="Dismiss file drop error" onClick={() => setFileDropError("")}><X size={13} /></button></div> : null}
       {hiddenApproval ? (
         <div role="alert" className="absolute bottom-3 right-3 z-40 flex max-w-sm items-center gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-ink shadow-lg">
@@ -1159,7 +1235,7 @@ const CodeWorkspace = forwardRef(function CodeWorkspace({
         <PopupMenu
           menuRef={tabMenuRef}
           aria-label={`${fileName(tabMenu.path)} tab actions`}
-          className="fixed z-[100] w-44 rounded-md border border-line bg-white p-1 text-[11px] text-ink shadow-lg"
+          className="fixed z-[100] w-52 rounded-md border border-line bg-white p-1 text-[11px] text-ink shadow-lg"
           style={{ left: tabMenu.left, top: tabMenu.top }}
           onClose={(options) => {
             setTabMenu(null);
@@ -1246,6 +1322,19 @@ const CodeWorkspace = forwardRef(function CodeWorkspace({
           >
             Close all
           </button>
+          {browserVariant ? null : <>
+            <div className="my-1 border-t border-line" role="separator" />
+            <button
+              className="flex h-7 w-full items-center gap-2 rounded px-2 text-left hover:bg-slate-100 disabled:cursor-default disabled:text-muted disabled:hover:bg-transparent"
+              disabled={!closedTabCount}
+              role="menuitem"
+              type="button"
+              onClick={() => void reopenClosedTab()}
+            >
+              <span className="flex-1">Reopen closed tab</span>
+              <span className="text-[10px] text-muted">{formatKeybinding(settingBinding(settings, "editor.reopenClosedTab"))}</span>
+            </button>
+          </>}
         </PopupMenu>
       ) : null}
       {unsavedClosePrompt ? (
@@ -1739,6 +1828,8 @@ const TextCodeEditor = forwardRef(function TextCodeEditor({
       discardedSessionPaths.add(path);
       textEditorSessions.delete(path);
     },
+    // The cursor, selection and scroll position, kept when the tab closes.
+    viewState: () => editorRef.current?.saveViewState?.() ?? null,
     revealDiagnostic: (diagnostic) => {
       const monaco = monacoRef.current;
       const model = modelRef.current;
@@ -1929,7 +2020,7 @@ const TextCodeEditor = forwardRef(function TextCodeEditor({
         editableRef.current = true;
         savedContentRef.current = session.savedContent;
         savedVersionRef.current = session.content === session.savedContent ? model.getAlternativeVersionId() : null;
-        editor.restoreViewState(session.viewState);
+        editor.restoreViewState(takeReopenedViewState(path) ?? session.viewState);
         setState({
           content: session.content,
           dirty: session.content !== session.savedContent,
@@ -1961,6 +2052,9 @@ const TextCodeEditor = forwardRef(function TextCodeEditor({
       model.setValue(content);
       savedVersionRef.current = model.getAlternativeVersionId();
       if (!comparisonOnly && !initialGitBaseline?.binary) textEditorSessions.set(path, { content, savedContent: content, viewState: null });
+      // A tab brought back by Reopen closed tab opens where its cursor and scroll were.
+      const reopenedViewState = takeReopenedViewState(path);
+      if (reopenedViewState) editor.restoreViewState(reopenedViewState);
       setState({ content, dirty: false, error: "", loading: false, saving: false });
       setCommands(editorCommandMetadata(editor));
       revealEditorLocation(editor, navigationRequestRef.current);
@@ -2334,6 +2428,7 @@ export function codeWorkspaceShortcutAction(event, options = {}) {
   ) return event.shiftKey ? "previous-tab" : "next-tab";
   if (!options.browserActive && options.currentPath
     && matchesCommand(event, options.settings, "editor.find", options.platform)) return "find";
+  if (options.reopensClosedTabs && matchesCommand(event, options.settings, "editor.reopenClosedTab", options.platform)) return "reopen-closed-tab";
   if (matchesCommand(event, options.settings, "file.new")) return "new";
   if (matchesCommand(event, options.settings, "file.save") && options.currentPath) return "save";
   if (matchesCommand(event, options.settings, "file.close") && options.currentPath) return "close";
@@ -2610,18 +2705,6 @@ export function duplicateTabFolder(path, openPaths) {
   const name = fileName(path);
   if (openPaths.filter((candidate) => fileName(candidate) === name).length < 2) return "";
   return String(path ?? "").split(/[\\/]/).filter(Boolean).at(-2) ?? "";
-}
-
-function withSetValue(current, value) {
-  const next = new Set(current);
-  next.add(value);
-  return next;
-}
-
-function withoutSetValue(current, value) {
-  const next = new Set(current);
-  next.delete(value);
-  return next;
 }
 
 export default CodeWorkspace;

@@ -38,6 +38,15 @@ These are source problems. Fix them before you look at credentials or installed 
 
 Each diagnostic has a stable code, a severity and a source location. JSON output includes `ok`, the source path, cache information and the diagnostic list. A warning can appear alongside `ok: true`, so read the list even when the check passes.
 
+Warnings point at a workflow that runs but may not do what you meant:
+
+| Code | Meaning |
+| --- | --- |
+| `RATTISH_ROUTE_TARGET_AUTO_STARTS` | A route target without `needs` also runs when the workflow starts. |
+| `RATTISH_APPROVAL_ROUTE_IGNORES_ANSWER` | A route from an approval gate has no condition, or its `when` doesn't read the gate's output, so it also runs after a rejection. The suggestion is `TARGET when node.GATE.output.approved` (from 0.8.0). |
+
+Every code is listed in `diagnostics.md` in the installed Rattish spec folder, the `docsRoot` that `Raticode rattish docs --format json` prints.
+
 ### Fix hints
 
 ::: info Changed in 0.6.0

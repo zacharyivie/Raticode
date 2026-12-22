@@ -190,12 +190,15 @@ async function main() {
   peer.role = "desktop";
   state.peers = [peer];
   await evaluate(`window.goferDesktop = { workspace: { selectPath: async () => '/approved/project', pathGrantForApi: () => 'test-folder-grant' } }; true`);
-  await wait("document.body.textContent.includes('Desktop work')");
+  // The phone guard's description names Desktop work too, so wait for the desktop's own
+  // switch rather than the words: the first switch on the page can be the guard's.
+  const hostThreads = "document.querySelector('input[role=switch][aria-label^=\"Run threads from this desktop\"]')";
+  await wait(`document.body.textContent.includes('Desktop work') && Boolean(${hostThreads})`);
   // The other desktop may run threads here only after this explicit opt-in.
-  assert.equal(await evaluate("document.querySelector('input[role=switch]').checked"), false);
-  await evaluate("document.querySelector('input[role=switch]').click()");
+  assert.equal(await evaluate(`${hostThreads}.checked`), false);
+  await evaluate(`${hostThreads}.click()`);
   await wait("document.querySelector('label[aria-busy=true] [role=status]')?.textContent === 'Saving…'");
-  await wait("document.querySelector('input[role=switch]').checked === true");
+  await wait(`${hostThreads}.checked === true`);
   await wait("!document.querySelector('label[aria-busy=true]') && !document.body.textContent.includes('Saving…')");
   assert.deepEqual(actions.at(-1), { action: "host_threads", device_id: peer.device_id, enabled: true });
   await expand("Desktop work");
@@ -367,7 +370,8 @@ async function main() {
   assert.equal(state.peers.length, 0);
   assert.equal(await evaluate("Boolean(document.querySelector('[aria-label=\"Revoked devices\"]'))"), false);
   await evaluate("Array.from(document.querySelectorAll('input[role=switch]')).at(-1).click()");
-  await wait("document.body.textContent.includes('Turn on after Tailscale is installed')");
+  // Turned off, the Tailscale area folds back behind its Set up button.
+  await wait("Array.from(document.querySelectorAll('[aria-label=\"Away from home with Tailscale\"] button')).some(b => b.textContent === 'Set up')");
   assert.deepEqual(actions.at(-1), { action: "tailnet", enabled: false });
   assert.deepEqual(errors, []);
   console.log("Pairing UI: draft editing, QR/identity consent, fleet opt-in and revocation, stable request retry, and no local secret persistence passed.");

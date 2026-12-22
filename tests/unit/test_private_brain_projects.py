@@ -127,7 +127,7 @@ class _Store:
         self.config = config
 
     @contextmanager
-    def connect(self) -> Iterator[None]:
+    def read(self) -> Iterator[None]:
         yield None
 
     def setting(self, _db: None, name: str) -> dict[str, Any]:
@@ -156,7 +156,7 @@ def test_one_project_turned_private_leaves_rems_context_with_the_other(
         return []
 
     monkeypatch.setattr(server_module, "workflow_listing", workflows)
-    monkeypatch.setattr(server_module, "list_workflow_payloads", lambda _d: {"workflows": []})
+    monkeypatch.setattr(server_module, "reused_workflow_payloads", lambda _d: {"workflows": []})
     monkeypatch.setattr(server.chat_jobs, "active_snapshot", lambda: [])
 
     def seen() -> set[str]:

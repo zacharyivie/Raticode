@@ -20,6 +20,8 @@ from typing import Any
 
 import pytest
 
+from gofer.subscriptions.tool_trace import normalize_tool_trace
+from gofer.ui import chat
 from gofer.ui import rem_ticket_evidence as ticket_evidence
 from gofer.ui import rem_ui_review as ui_review
 from gofer.ui.rem_home import RemHome
@@ -147,6 +149,19 @@ def test_a_changed_file_the_worker_made_a_fifo_or_link_never_stalls_or_leads_the
     assert found == ["real.mjs"]
 
 
+def test_a_python_file_of_blank_lines_is_read_at_once_and_indented_imports_still_count(
+    tmp_path: Path,
+):
+    # A worker controls every changed file's text. Before, `^\s*` ran the line anchor
+    # across all the blank lines after it: 40,000 newlines took about 7 seconds with the
+    # GIL held, and a 200 KB file about 3 minutes, stalling the whole backend.
+    (tmp_path / "blank.py").write_text("\n" * 60_000 + "x = 1\n")
+    (tmp_path / "app.py").write_text("def main():\n\timport tkinter\n")
+    finished, found = _finishes(lambda: ui_review.ui_files(["blank.py", "app.py"], tmp_path), [])
+    assert finished, "a file of blank lines stalled the screenshot check"
+    assert found == ["app.py"]
+
+
 def test_this_modules_own_text_doesnt_count_as_screen_code():
     top = Path(__file__).resolve().parents[2]
     assert ui_review.ui_files(["src/gofer/ui/rem_ui_review.py"], top) == []
@@ -253,6 +268,54 @@ def test_a_pass_counts_only_for_an_image_in_the_runs_folders_that_the_reviewer_o
         ).action
         == "repair"
     )
+
+
+def test_only_a_tool_that_shows_an_image_counts_as_a_look(tmp_path: Path):
+    """The gate counts only the image-showing calls each provider has (opened). A tool
+    search, a skill, an MCP search or any Codex MCP call that succeeds and names the
+    screenshot used to count, as nothing on the old list of non-looking tools named it."""
+    shot = tmp_path / "evidence" / "board.png"
+    shot.parent.mkdir()
+    shot.write_bytes(PNG)
+
+    def claude_call(name: str, value: dict[str, Any]) -> list[dict[str, Any]]:
+        state = chat._ClaudeTraceState()
+        block = {"type": "tool_use", "id": f"toolu_{name}", "name": name, "input": value}
+        result = {"type": "tool_result", "tool_use_id": block["id"], "content": str(shot)}
+        traces: list[dict[str, Any]] = []
+        for record in (
+            {"type": "assistant", "message": {"id": "m", "content": [block]}},
+            {"type": "user", "message": {"content": [result]}},
+        ):
+            traces += chat._claude_trace_entries(record, state)
+        return [normalize_tool_trace(t) for t in traces]
+
+    def codex_mcp(tool: str) -> list[dict[str, Any]]:
+        item = {
+            "type": "mcp_tool_call",
+            "id": f"mcp-{tool}",
+            "server": "files",
+            "tool": tool,
+            "arguments": {"path": str(shot)},
+            "result": {"content": [{"type": "text", "text": "ok"}]},
+            "status": "completed",
+        }
+        traces = chat._codex_trace_entries({"type": "item.completed", "item": item})
+        return [normalize_tool_trace(t) for t in traces]
+
+    calls = {
+        "ToolSearch": claude_call("ToolSearch", {"query": str(shot)}),
+        "Skill": claude_call("Skill", {"skill": "frontend-design", "args": str(shot)}),
+        "MCP search": claude_call("mcp__second_brain__search", {"query": str(shot)}),
+        "Codex MCP read_file": codex_mcp("read_file"),
+        "Codex MCP search": codex_mcp("search"),
+    }
+    for name, traces in calls.items():
+        # Each call finished and succeeded, so only what the tool is decides.
+        assert traces[-1]["status"] in {"completed", "complete"}, name
+        assert ui_review.opened(str(shot), traces) is False, name
+    # The same file shown by Claude Code's Read still counts.
+    assert ui_review.opened(str(shot), claude_call("Read", {"file_path": str(shot)}))
 
 
 def claude_read(call: str, path: Path | str) -> list[dict[str, Any]]:
@@ -495,6 +558,35 @@ def test_a_final_screenshot_swapped_after_the_review_is_never_kept(
     assert secret.read_bytes() == PNG + b"key"
 
 
+@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="needs O_NOFOLLOW")
+def test_the_final_screenshot_is_never_written_through_a_link_the_worker_made(tmp_path: Path):
+    source = tmp_path / "shot.png"
+    source.write_bytes(PNG)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    # The worker replaced its evidence folder with a link to another folder.
+    scratch = tmp_path / "turn-scratch" / "run-execute"
+    scratch.mkdir(parents=True)
+    (scratch / "evidence").symlink_to(elsewhere, target_is_directory=True)
+    assert ui_review.keep_final(str(source), scratch / "evidence") is None
+    assert not any(elsewhere.iterdir())
+    # Or the run's whole scratch folder with a link.
+    linked_scratch = tmp_path / "turn-scratch" / "other-execute"
+    linked_scratch.symlink_to(elsewhere, target_is_directory=True)
+    assert ui_review.keep_final(str(source), linked_scratch / "evidence") is None
+    assert not any(elsewhere.iterdir())
+    # A file where the evidence folder goes is refused as well.
+    filed = tmp_path / "turn-scratch" / "filed-execute"
+    filed.mkdir()
+    (filed / "evidence").write_text("not a folder")
+    assert ui_review.keep_final(str(source), filed / "evidence") is None
+    # A real folder, missing scratch folder included, still gets the screenshot.
+    fresh = tmp_path / "turn-scratch" / "fresh-execute" / "evidence"
+    kept = ui_review.keep_final(str(source), fresh)
+    assert kept == fresh / "final-ui-screenshot.png"
+    assert kept.read_bytes() == PNG
+
+
 # The worker's and reviewer's instructions -------------------------------------------------
 
 
@@ -672,6 +764,35 @@ def test_ugly_screenshots_send_the_work_back_and_the_accepted_one_becomes_eviden
     assert f"Final screenshot of the reviewed UI: [final-ui-screenshot.png](<{kept}>)" in body
 
 
+def test_a_reviewers_screenshots_survive_its_turn_when_the_turn_also_gets_a_background_file(
+    home: RemHome,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """REM-1213, REM-1214 and REM-1220: each turn got its recalled background as a file
+    in the run's folder for its role, the folder that also holds the reviewer's
+    screenshots. The turn's end removed that whole folder, so the gate never found the
+    screenshots the reviewer opened and sent back "without a screenshot it could show"
+    until the repeat stopped the run. The screenshots now stay until the gate settles."""
+    recalled = [{"history": [{"id": f"m-{n}", "body": "note " * 400}]} for n in range(12)]
+    monkeypatch.setattr(
+        home, "_delegation_context", lambda run, config: {"recalled_context": recalled}
+    )
+    root = project(tmp_path)
+    calls = wire(home, root, [{"result": "pass", "problems": []}])
+    run = run_task(home, root)
+    # Every turn got a background file in its run folder.
+    assert "background-" in calls["work"][0]["agent_instructions"]
+    assert "background-" in calls["review"][0]
+    assert run["state"] == "succeeded", (run.get("finish_recap"), run.get("review_feedback"))
+    assert len(calls["work"]) == 1 and len(calls["review"]) == 1
+    record = stored(home)
+    kept = Path(record["ui_screenshot"]["path"])
+    assert kept.read_bytes() == PNG
+    # The review's step is settled: the reviewer's folder and its background file are gone.
+    assert not (home.data_dir / "rem-work" / "turn-scratch" / f"{record['id']}-verify").exists()
+
+
 def test_screenshots_that_keep_failing_block_the_run_with_nothing_kept(
     home: RemHome,  # noqa: F811
     tmp_path: Path,
@@ -832,9 +953,9 @@ def test_a_reviewer_without_an_emulator_that_opened_nothing_still_sends_the_work
     assert run["state"] == "blocked", run
     # Sent back once; the same send-back again stops the run.
     assert len(calls["work"]) == 2
-    assert "couldn't check the changed UI from screenshots" in calls["work"][1]["messages"][-1][
-        "body"
-    ]
+    assert (
+        "couldn't check the changed UI from screenshots" in calls["work"][1]["messages"][-1]["body"]
+    )
 
 
 def test_linked_screenshots_the_review_never_opened_never_send_the_work_back(

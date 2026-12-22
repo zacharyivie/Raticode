@@ -104,12 +104,16 @@ def test_groups_keep_the_members_they_had_when_typed_out_by_hand() -> None:
         "JSON_LINE_ADDITIONAL_PROVIDERS": {"cursor", "opencode"},
         "ACP_PERMISSION_MODE_PROVIDERS": {"antigravity", "grok"},
         "UNSANDBOXED_EFFORT_PROVIDERS": {"cursor", "copilot", "antigravity", "grok"},
+        "SPEED_SETTING_PROVIDERS": {"codex", "claude_code"},
         "TOOL_TRACE_EDIT_PROVIDERS": {"codex", "claude_code"},
         "STDIN_PROMPT_PROVIDERS": {"codex", "claude_code"},
+        "LONG_TOOL_CALL_PROVIDERS": {"codex", "claude_code"},
         "RESUME_OPTION_PROVIDERS": {"claude_code", "cursor"},
         "NATIVE_FORK_PROVIDERS": {"claude_code", "codex", "opencode"},
         "COMMAND_LINE_USAGE_PROVIDERS": {"claude_code", "antigravity"},
         "SIGN_IN_USAGE_PROVIDERS": {"cursor", "opencode"},
+        # Added later, with MCP servers' workflow secrets.
+        "MCP_SECRET_PROVIDERS": {"claude_code", "codex", "copilot", "cursor"},
     }
     groups = {
         name: value
@@ -140,3 +144,37 @@ def test_provider_groups_imports_nothing_from_gofer() -> None:
     ]
     assert imported
     assert not [name for name in imported if name.split(".")[0] == "gofer"]
+
+
+def test_provider_label_names_a_provider_from_its_id() -> None:
+    assert provider_groups.provider_label("claude-code") == "Claude Code"
+    assert provider_groups.provider_label("claude_code") == "Claude Code"
+    assert provider_groups.provider_label(" Codex ") == "Codex"
+    assert provider_groups.provider_label("grok") == "Grok"
+    assert provider_groups.provider_label("copilot") == "GitHub Copilot"
+    assert provider_groups.provider_label("nope", default="The provider") == "The provider"
+    assert provider_groups.provider_label("Some-Provider") == "Some-Provider"
+    assert provider_groups.provider_label("", default="Claude Code") == "Claude Code"
+    assert set(provider_groups.CLI_PROVIDERS) <= set(provider_groups.PROVIDER_LABELS)
+
+
+def test_provider_names_are_written_only_in_provider_groups() -> None:
+    # rattish.provider_fallback.provider_label formats a step summary; it looks up no name.
+    found = []
+    for path in sorted(SOURCE.rglob("*.py")):
+        if path == GROUPS_MODULE:
+            continue
+        source = path.read_text("utf-8")
+        where = path.relative_to(SOURCE.parent.parent)
+        if '"GitHub Copilot"' in source:
+            found.append(f"{where}: types out the name GitHub Copilot")
+        if path.name == "provider_fallback.py":
+            continue
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.FunctionDef) and node.name in {
+                "provider_name",
+                "provider_label",
+                "provider_display_name",
+            }:
+                found.append(f"{where}:{node.lineno}: defines {node.name}")
+    assert not found, "Use gofer.core.provider_groups.provider_label: " + "; ".join(found)

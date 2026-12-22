@@ -1,6 +1,7 @@
 // The node inspector's form fields, path and text file dialogs, field diagnostics and
 // approval reply fields.
 import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useCopied } from "../lib/useCopied.js";
 import { Check, Copy, ExternalLink, Eye, FilePenLine, FileText, FolderOpen, Loader2, X } from "lucide-react";
 import { isUrlPath, joinPath, resolveDisplayPath } from "../lib/displayPaths.js";
 import { isExactReference } from "../lib/rattishFieldEditors.js";
@@ -87,6 +88,26 @@ export function approvalReplyMode(approval) {
   return approval?.reply === "optional" || approval?.reply === "required" ? approval.reply : "none";
 }
 
+// What one answer runs next, as the backend worked it out when the gate started waiting:
+// "Then: publish", or "Then: the run ends" when no route fires. The phone's Approvals card
+// uses the same words. Empty when the approval has no next list, such as an older run's.
+export function approvalNextLine(approval, answer, option = null) {
+  const step = (approval?.next ?? []).find(
+    (item) => item.answer === answer && (answer !== "option" || item.option === option),
+  );
+  if (!step) return "";
+  const targets = [
+    ...(step.runs ?? []),
+    ...(step.mayRun ?? []).map((target) => `${target} (may run)`),
+  ].join(", ");
+  return `${answer === "timeout" ? "If time runs out" : "Then"}: ${targets || "the run ends"}`;
+}
+
+export function ApprovalNextLine({ text }) {
+  if (!text) return null;
+  return <p className="break-words text-xs leading-5 text-slate-600">{text}</p>;
+}
+
 // A gate's typed reply: shown only when the workflow asks for one.
 export function ApprovalReplyField({ approval, compact = false, onChange, value }) {
   const mode = approvalReplyMode(approval);
@@ -120,28 +141,30 @@ export function ApprovalOptionButtons({ approval, compact = false, disabled, onC
       {approval.options.map((option) => {
         const reject = rejecting.has(option);
         return (
-          <button
-            key={option}
-            className={
-              compact
-                ? `h-8 min-w-0 truncate rounded-md border px-2 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
-                    reject
-                      ? "border-red-200 bg-red-50 text-red-700 hover:bg-red-100"
-                      : "border-line bg-white text-ink hover:border-brand hover:bg-brand/5"
-                  }`
-                : `flex min-h-12 min-w-0 items-center justify-center rounded-md border px-4 py-2 text-base font-semibold shadow-sm transition disabled:cursor-not-allowed disabled:opacity-50 ${
-                    reject
-                      ? "border-red-300 bg-red-50 text-red-700 hover:bg-red-100"
-                      : "border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
-                  }`
-            }
-            disabled={disabled}
-            title={reject ? `Answer ${option} (counts as a rejection)` : `Answer ${option}`}
-            type="button"
-            onClick={() => onChoose(option)}
-          >
-            <span className="truncate">{option}</span>
-          </button>
+          <div key={option} className="min-w-0 space-y-1">
+            <button
+              className={
+                compact
+                  ? `h-8 w-full min-w-0 truncate rounded-md border px-2 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                      reject
+                        ? "border-red-200 bg-red-50 text-red-700 hover:bg-red-100"
+                        : "border-line bg-white text-ink hover:border-brand hover:bg-brand/5"
+                    }`
+                  : `flex min-h-12 w-full min-w-0 items-center justify-center rounded-md border px-4 py-2 text-base font-semibold shadow-sm transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                      reject
+                        ? "border-red-300 bg-red-50 text-red-700 hover:bg-red-100"
+                        : "border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
+                    }`
+              }
+              disabled={disabled}
+              title={reject ? `Answer ${option} (counts as a rejection)` : `Answer ${option}`}
+              type="button"
+              onClick={() => onChoose(option)}
+            >
+              <span className="truncate">{option}</span>
+            </button>
+            <ApprovalNextLine text={approvalNextLine(approval, "option", option)} />
+          </div>
         );
       })}
     </div>
@@ -307,6 +330,7 @@ export function DraftFieldMessage({ id, state }) {
 }
 
 export function TextField({
+  list,
   commitOnBlur = false,
   description,
   diagnostics = [],
@@ -420,6 +444,7 @@ export function TextField({
         {fieldHelp.help}
         <span className="relative mt-1 block">
           <input
+            list={list}
             aria-describedby={describedBy}
             aria-labelledby={fieldHelp.labelledBy}
             aria-invalid={
@@ -644,7 +669,7 @@ export function PathPickerDialog({ currentPath, label, onClose, onSelect }) {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [parent, setParent] = useState(null);
-  const [pathCopied, setPathCopied] = useState(false);
+  const { copied: pathCopied, copy: copyToClipboard } = useCopied({ resetMs: 1400 });
   const [selectedPath, setSelectedPath] = useState(currentPath ?? "");
   const titleLabel = typeof label === "string" && label.trim() ? label : "path";
 
@@ -674,13 +699,7 @@ export function PathPickerDialog({ currentPath, label, onClose, onSelect }) {
   async function copyCurrentPath() {
     if (!directory) return;
 
-    try {
-      await navigator.clipboard.writeText(directory);
-      setPathCopied(true);
-      window.setTimeout(() => setPathCopied(false), 1400);
-    } catch (copyError) {
-      setError(copyError instanceof Error ? copyError.message : "Unable to copy path");
-    }
+    if (!(await copyToClipboard(directory))) setError("Unable to copy path");
   }
 
   async function openCurrentPath() {
@@ -855,13 +874,14 @@ export function PathPickerDialog({ currentPath, label, onClose, onSelect }) {
           <button
             className="h-8 rounded-md border border-line bg-white px-2 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
             disabled={loading}
+            title="Open Raticode's data folder"
             type="button"
             onClick={async () => {
               const dataDir = await window.goferDesktop.getDataDir();
               loadDirectory(dataDir);
             }}
           >
-            Gofer data
+            Data folder
           </button>
           <button
             className="h-8 rounded-md border border-line bg-white px-2 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"

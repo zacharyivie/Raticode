@@ -53,6 +53,7 @@ from gofer.cli.client import (
 )
 from gofer.cli.commands.api import complete_api_path, complete_method
 from gofer.cli.main import app
+from tests.helpers.stand_ins import free_port
 from tests.helpers.unix_sockets import skip_without_unix_sockets
 
 runner = CliRunner()
@@ -82,12 +83,6 @@ def _sockets_available() -> bool:
         return True
     except OSError:
         return False
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
 
 
 def _invoke(*args: str, env: dict[str, str] | None = None, stdin: str | None = None) -> Any:
@@ -539,6 +534,8 @@ SECRET_OPTION_EXCEPTIONS = {
     # The name of a stored secret, not its value.
     ("provider profile create", "--api-key-secret"),
     ("provider profile edit", "--api-key-secret"),
+    # HEADER=SECRET: a header and a stored secret's name.
+    ("rem mcp add", "--secret-header"),
     # Caps on how many AI tokens self-work may use, not sign-in tokens.
     ("selfwork set", "--session-token-limit"),
     ("selfwork set", "--daily-token-limit"),
@@ -839,11 +836,44 @@ def test_api_refuses_remote_endpoints_before_connecting(backend: dict[str, Any])
 
 
 def test_unreachable_backend_exits_6(tmp_path: Path) -> None:
-    port = _free_port()
+    port = free_port()
     write_api_files(tmp_path, url=f"http://127.0.0.1:{port}", token="t", pid=2**22 + 7)
     result = _invoke("api", "GET", "/health", "--data-dir", str(tmp_path))
     assert result.exit_code == ExitCode.UNREACHABLE
     assert _envelope(result)["error"]["code"] == "unreachable"
+
+
+def test_a_rem_turn_with_no_backend_is_told_why_not_to_start_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A worker turn gets no endpoint file or token, so the CLI falls back to the default
+    # address. Nothing listens there (a backend on this computer must not answer the test).
+    import gofer.cli.client as client_module
+
+    monkeypatch.setattr(client_module, "DEFAULT_URL", f"http://127.0.0.1:{free_port()}")
+    monkeypatch.setenv("RATICODE_AGENT_SESSION", "1")
+    result = _invoke("tickets", "list", "--data-dir", str(tmp_path))
+    assert result.exit_code == ExitCode.UNREACHABLE, result.stdout + result.stderr
+    error = _envelope(result)["error"]
+    assert error["code"] == "unreachable"
+    assert "This Rem turn can't reach Raticode's backend" in error["message"]
+    assert "rem, tickets, usage, api and selfwork commands don't work" in error["message"]
+    assert "`Raticode rattish docs`" in error["message"]
+    assert "serve --headless" not in error["message"]
+
+    # From the user's own terminal the advice to start a backend stays.
+    monkeypatch.delenv("RATICODE_AGENT_SESSION")
+    outside = _invoke("tickets", "list", "--data-dir", str(tmp_path))
+    assert outside.exit_code == ExitCode.UNREACHABLE
+    assert "serve --headless" in _envelope(outside)["error"]["message"]
+    assert "Rem turn" not in _envelope(outside)["error"]["message"]
+
+    # A turn pointed at an address on purpose gets the usual message.
+    monkeypatch.setenv("RATICODE_AGENT_SESSION", "1")
+    monkeypatch.setenv("RATICODE_URL", f"http://127.0.0.1:{free_port()}")
+    pointed = _invoke("tickets", "list", "--data-dir", str(tmp_path))
+    assert pointed.exit_code == ExitCode.UNREACHABLE
+    assert "Rem turn" not in _envelope(pointed)["error"]["message"]
 
 
 def test_a_stale_endpoint_file_never_sends_the_token_to_whatever_holds_the_port(

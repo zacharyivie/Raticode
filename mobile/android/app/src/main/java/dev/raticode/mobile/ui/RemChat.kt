@@ -41,6 +41,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.isTraversalGroup
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -281,7 +282,10 @@ internal fun remRows(messages: List<RemMessage>, today: LocalDate = LocalDate.no
         if (current != null) day = current
         val lead = if (key != null) groups!!.known[key] ?: message else message
         // Another Rem's message starts a new run, with its own picture and name.
-        val first = newDay || Rems.startsRun(previous?.role, previous?.remId.orEmpty(), lead.role, lead.remId)
+        // A self-work thread's first message starts a run too, with its picture and no rule, so the line naming its thread
+        // ([RemConversations.selfWorkLine]) stays with it rather than with the message before.
+        val first = newDay || Rems.startsRun(previous?.role, previous?.remId.orEmpty(), lead.role, lead.remId) ||
+            RemConversations.selfWorkLine(lead, null) != null
         if (key == null) {
             rows.add(MessageRow(message, first, at?.let { messageStamp(it, today, use24Hour) }, follows = !first && message.role != "user", quote = groups == null))
             previous = message
@@ -335,7 +339,8 @@ internal fun messagesAfter(messages: List<RemMessage>, seenId: String): Int =
  * [onEditUnread] puts your message Rem hasn't read back in the message box to change it, and Take back beside it asks
  * the desktop to drop it; both show only under such a message ([RemRich.unreadActions]) and with this set.
  * [onThreadRead] marks a conversation thread read when its replies are open and on screen with the app in the foreground
- * ([RemConversations.readInChat]); null when the desktop can't take the change.
+ * ([RemConversations.readInChat]); null when the desktop can't take the change. [onOpenConversation] opens a conversation
+ * thread by its first message's ID, for "7 more tasks" under it; without it, that line opens the replies in the chat.
  */
 @RequiresApi(29)
 @Composable
@@ -343,8 +348,10 @@ internal fun RemConversation(client: LiveClient, home: RemHome, onTask: (String)
                              onFollowUp: ((String) -> Unit)? = null, onReply: ((RemReference) -> Unit)? = null,
                              showRequest: Pair<String, Int>? = null, onEditHeld: ((LiveClient.RemHeld) -> Unit)? = null,
                              foundRequest: Pair<String, Int>? = null, foundWords: List<String> = emptyList(),
+                             onHiddenResult: (String) -> Unit = {},
                              onEdit: ((RemRich.Edit) -> Unit)? = null, onEditUnread: ((RemMessage) -> Unit)? = null,
-                             filter: String? = null, onThreadRead: ((String) -> Unit)? = null) {
+                             filter: String? = null, onThreadRead: ((RemConversationThread) -> Unit)? = null,
+                             onOpenConversation: ((String) -> Unit)? = null) {
     val list = rememberLazyListState()
     val today = LocalDate.now()
     val use24Hour = use24HourClock()
@@ -384,13 +391,9 @@ internal fun RemConversation(client: LiveClient, home: RemHome, onTask: (String)
     // Each task start card's result: the update its run finished with, for Go to result.
     val results = remember(everything) { RemRich.taskResults(everything) }
     // Edit under your last message whose reply you cancelled, while nothing of yours waits on this phone.
-    val editable = if (onEdit != null && client.remUnsent == null && client.remHeld == null) RemRich.editableCancelledRequest(messages, home) else ""
-    var exportId by rememberSaveable { mutableStateOf<String?>(null) }
-    val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        exportId?.let { id -> if (uri != null) client.exportFile(id, uri) }
-        exportId = null
-    }
-    val open = rememberFileOpener(client) { id, name -> exportId = id; exporter.launch(name) }
+    val editable = if (onEdit != null && client.remUnsent.isEmpty() && client.remHeld == null) RemRich.editableCancelledRequest(messages, home) else ""
+    val save = rememberRemFileSaver(client)
+    val open = rememberFileOpener(client, save)
     // Follow new messages only while you're at the end; reading further up is never interrupted.
     // Saved with the scroll position, so coming back from Tasks or a task finds the chat where you left it.
     var pinned by rememberSaveable { mutableStateOf(true) }
@@ -405,12 +408,16 @@ internal fun RemConversation(client: LiveClient, home: RemHome, onTask: (String)
             if (atEnd) { unseen = 0; seenId = newestId }
         }
     }
+    val refused = client.remUnsent
+    val pending = remember(client.remQueued, refused, home.messages) {
+        RemSend.pending(client.remQueued, refused.values.map { it.message }, home.messages.mapTo(HashSet()) { it.id })
+    }
     val last = rows.size + (if (progress) 1 else 0) + (if (remOthers.isNotEmpty()) 1 else 0) + (if (lanes) 1 else 0) +
-        (if (client.remUnsent != null) 1 else 0) + (if (client.remHeld != null) 1 else 0)
+        pending.size + (if (client.remHeld != null) 1 else 0)
     // The reply as it is written: small deltas from a desktop that sends them, else the whole draft in rem.home.
     val draft = client.remDraft.ifBlank { home.draftReply }
-    LaunchedEffect(newestId, progress, others.size, draft.length / 200, client.remUnsent, client.remHeld) {
-        if (rows.isEmpty()) return@LaunchedEffect
+    LaunchedEffect(newestId, progress, others.size, draft.length / 200, refused, client.remHeld, pending.size) {
+        if (last == 0) return@LaunchedEffect
         if (pinned) { scrollToEnd(list, last); seenId = newestId } else unseen = messagesAfter(messages, seenId)
     }
     // A reply of yours opens its group, so what you sent and the answers to it show where you are reading. A new
@@ -431,7 +438,19 @@ internal fun RemConversation(client: LiveClient, home: RemHome, onTask: (String)
     // as opening it from Conversations does: once per new message, so Mark as unread sticks until the next one.
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
     val foreground = lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
-    val groupOfRow = remember(rows) { rows.filterIsInstance<MessageRow>().filter { it.group.isNotBlank() }.associate { it.key to it.group } }
+    val groupOfRow = remember(rows, groups, home.conversationThreads) {
+        val threads = home.conversationThreads.orEmpty().associateBy { it.id }
+        val openedReplies = rows.filterIsInstance<MessageRow>().filter { it.group.isNotBlank() }
+            .groupBy({ it.group }, { it.message })
+        buildMap {
+            for ((id, replies) in openedReplies) {
+                val thread = threads[id] ?: continue
+                val root = groups.known[id] ?: continue
+                val target = RemConversations.readTarget(thread, listOf(root) + replies) ?: continue
+                if (target != id) put(target, id)
+            }
+        }
+    }
     val shownGroups by remember(groupOfRow) { derivedStateOf { list.layoutInfo.visibleItemsInfo.mapNotNullTo(HashSet()) { groupOfRow[it.key] } } }
     val seenThreads = remember { HashMap<String, String>() }
     val markRead by rememberUpdatedState(onThreadRead)
@@ -439,15 +458,7 @@ internal fun RemConversation(client: LiveClient, home: RemHome, onTask: (String)
         val mark = markRead ?: return@LaunchedEffect
         RemConversations.readInChat(home.conversationThreads.orEmpty(), shownGroups, seenThreads, foreground).forEach(mark)
     }
-    // The keyboard opening, or the message box growing, shortens the chat from below; at the end, it stays at the end.
-    val latestLast by rememberUpdatedState(last)
-    LaunchedEffect(list) {
-        var height = 0
-        snapshotFlow { list.layoutInfo.viewportSize.height }.collect { now ->
-            if (now in 1 until height && pinned && !list.isScrollInProgress) scrollToEnd(list, latestLast)
-            height = now
-        }
-    }
+    KeepEndOnShrink(list, pinned, last)
     // Where the message with [id] is, opening the group of replies it is in first; -1 when it isn't in the phone's part.
     val reveal: suspend (String) -> Int = { id ->
         val key = if (grouped) groups.keyOf(id)?.takeIf { it != id } else null
@@ -465,12 +476,18 @@ internal fun RemConversation(client: LiveClient, home: RemHome, onTask: (String)
     var marked by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(foundRequest) {
         val id = foundRequest?.first ?: return@LaunchedEffect
-        val index = reveal(id).takeIf { it >= 0 } ?: return@LaunchedEffect
+        // A different Rem's reply can still be in a visible group. Only widen the filter
+        // when the loaded message has no row even after opening its replies.
+        val index = reveal(id)
+        if (index < 0) {
+            if (filter != null && loaded.any { it.id == id }) onHiddenResult(id)
+            return@LaunchedEffect
+        }
         pinned = false
         marked = id
         list.scrollToItem(index)
         // In a message taller than the chat, scroll on to about where the words are, once it has opened and laid out.
-        val body = messages.firstOrNull { it.id == id }?.body.orEmpty()
+        val body = groups.known[id]?.body.orEmpty()
         val at = foundWords.mapNotNull { word -> body.indexOf(word, ignoreCase = true).takeIf { it >= 0 } }.minOrNull()
         if (at != null && body.isNotEmpty()) {
             repeat(3) { withFrameNanos { } }
@@ -495,7 +512,7 @@ internal fun RemConversation(client: LiveClient, home: RemHome, onTask: (String)
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 20.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         item {
             RemEarlierRow(client, home)
-            if (messages.isEmpty()) RemWelcome(client.connected && client.desktopControl, onSuggest)
+            if (messages.isEmpty()) RemWelcome(client.desktopControl, onSuggest)
         }
         items(rows, key = { it.key }) { row ->
             when (row) {
@@ -503,19 +520,28 @@ internal fun RemConversation(client: LiveClient, home: RemHome, onTask: (String)
                     style = MaterialTheme.typography.labelSmall, color = LocalRemColors.current.muted)
                 is GroupRow -> FoundMark(row.root.id == marked) {
                     Column {
+                        RemConversations.selfWorkLine(row.root, home.conversationThreads)?.let { line ->
+                            SelfWorkThreadLine(line, onOpenConversation?.let { open -> { open(row.root.id) } })
+                        }
                         RemMessageRow(client, home, MessageRow(row.root, row.first, row.stamp, row.follows, quote = false), onTask, onThread, open, named = named,
                             live = row.root.id in liveWork, followUps = row.root.id == followUpsFor, newest = row.root.id == newestRem,
                             onFolded = { folded(row.key) }, onFollowUp = onFollowUp,
                             onReply = onReply?.let { reply -> { reply(RemRich.replyTarget(row.root)) } },
                             onShowResult = results[row.root.id]?.let { { show(it) } },
-                            reveal = foundRequest?.first == row.root.id) { id, name -> exportId = id; exporter.launch(name) }
-                        RemGroupSummary(home, row, onTask, onThread, onShow = { id -> show(id) }) {
+                            reveal = foundRequest?.first == row.root.id, onSave = save)
+                        RemGroupSummary(home, row, onTask, onThread, onShow = { id -> show(id) },
+                            onMore = { if (onOpenConversation != null) onOpenConversation(row.root.id) else { opened = opened + row.root.id } }) {
                             opened = if (row.open) opened - row.root.id else opened + row.root.id
                         }
                     }
                 }
                 // A reply in an open group sits in from the left, under its root's summary.
-                is MessageRow -> FoundMark(row.message.id == marked) { Box(Modifier.padding(start = if (row.group.isNotBlank()) GROUP_INDENT else 0.dp)
+                is MessageRow -> FoundMark(row.message.id == marked) { Column {
+                    // A self-work thread's first message on its own, before any reply, has its line too.
+                    if (row.group.isBlank()) RemConversations.selfWorkLine(row.message, home.conversationThreads)?.let { line ->
+                        SelfWorkThreadLine(line, onOpenConversation?.let { open -> { open(row.message.id) } })
+                    }
+                    Box(Modifier.padding(start = if (row.group.isNotBlank()) GROUP_INDENT else 0.dp)
                     .then(if (row.group.isNotBlank()) Modifier.testTag("remGroupReply") else Modifier)) { RemMessageRow(client, home, row, onTask, onThread, open, named = named,
                     live = row.message.id in liveWork, followUps = row.message.id == followUpsFor, newest = row.message.id == newestRem,
                     onFolded = { folded(row.key) }, onFollowUp = onFollowUp,
@@ -530,7 +556,7 @@ internal fun RemConversation(client: LiveClient, home: RemHome, onTask: (String)
                     } },
                     onEditUnread = onEditUnread?.takeIf { RemRich.unreadActions(row.message, home) }?.let { edit -> { edit(row.message) } },
                     onTakeBack = { client.takeBackRemMessage(row.message) }.takeIf { onEditUnread != null && RemRich.unreadActions(row.message, home) },
-                    reveal = foundRequest?.first == row.message.id) { id, name -> exportId = id; exporter.launch(name) } } }
+                    reveal = foundRequest?.first == row.message.id, onSave = save) } } }
                 // Closing from here brings the group's message back into view when it is above the chat.
                 is GroupEndRow -> RepliesHideEnd {
                     folded(row.root)
@@ -574,7 +600,12 @@ internal fun RemConversation(client: LiveClient, home: RemHome, onTask: (String)
                 }
             }
         }
-        client.remUnsent?.let { unsent -> item(key = "unsent") { RemUnsentRow(client, unsent, onSuggest, onReply, onEdit) } }
+        items(pending, key = { "queued-" + it.id }) { message ->
+            val unsent = refused[message.id]
+            if (unsent != null) RemUnsentRow(client, unsent, onSuggest, onReply, onEdit)
+            else RemQueuedRow(message.text, message.fileIds.map { id -> client.files.firstOrNull { it.id == id }?.name ?: "Attachment" },
+                message.refersTo?.let { id -> home.messages.firstOrNull { it.id == id } }?.let(RemRich::replyTarget), RemSend.queuedNote(client.connected))
+        }
         client.remHeld?.let { held -> item(key = "held") { RemHeldRow(client, held, onEditHeld) } }
     }
     // Straight to the very end, however far up: an animated scroll stopped short while the rows it passed measured.
@@ -690,23 +721,59 @@ private fun RemReadNow(client: LiveClient, home: RemHome) {
 @Composable
 private fun RemUnsentRow(client: LiveClient, unsent: LiveClient.RemUnsent, onSuggest: (String) -> Unit, onReply: ((RemReference) -> Unit)?,
                          onEdit: ((RemRich.Edit) -> Unit)?) {
-    Column(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalAlignment = Alignment.End) {
+    val message = unsent.message
+    var retrying by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().padding(top = 10.dp).semantics { isTraversalGroup = true }, horizontalAlignment = Alignment.End) {
         Surface(color = LocalRemColors.current.bubble.copy(alpha = .6f), contentColor = LocalRemColors.current.bubbleInk,
             shape = RoundedCornerShape(18.dp, 18.dp, 6.dp, 18.dp), modifier = Modifier.fillMaxWidth(.82f).wrapContentWidth(Alignment.End)) {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 unsent.replyTo?.let { ReplyQuote(it) }
-                Text(unsent.text.ifBlank { "Attached files" }, style = MaterialTheme.typography.bodyLarge)
+                Text(message.text.ifBlank { "Attached files" }, style = MaterialTheme.typography.bodyLarge)
             }
         }
         Text("Didn't send: ${unsent.detail}", Modifier.padding(top = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
             style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
         Row {
             // Files that didn't finish uploading are gone from this phone, so only Edit can send it again.
-            val retry = unsent.fileIds.all { id -> client.files.any { it.id == id && it.state == "available" } }
-            if (retry) TextButton(onClick = { client.sendRemMessage(unsent.text, unsent.fileIds, replyTo = unsent.replyTo, edit = unsent.edit) }, enabled = client.connected) { Text("Try again") }
+            val retry = message.fileIds.all { id -> client.files.any { it.id == id && it.state == "available" } }
+            // Offline it waits on this phone, like any message sent from the box.
+            if (retry) TextButton(enabled = !retrying, onClick = {
+                retrying = true
+                client.sendRemMessage(message.text, message.fileIds, replyTo = unsent.replyTo, edit = unsent.edit,
+                    onCommitted = { client.dismissRemUnsent(message.id) }, onFailed = { retrying = false })
+            }) { Text("Try again") }
             // Edit keeps the reply link, and the earlier message it edits, with the words.
-            TextButton(onClick = { onSuggest(unsent.text); unsent.replyTo?.let { onReply?.invoke(it) }; unsent.edit?.let { onEdit?.invoke(it) }; client.dismissRemUnsent() }) { Text("Edit") }
+            TextButton(enabled = !retrying, onClick = {
+                onSuggest(message.text)
+                unsent.replyTo?.let { onReply?.invoke(it) }
+                unsent.edit?.let { onEdit?.invoke(it) }
+                client.dismissRemUnsent(message.id)
+            }) { Text("Edit") }
         }
+    }
+}
+
+/**
+ * Your message in this phone's outbox: sent from the box, not yet in the desktop's chat. Offline it waits here as
+ * "Queued on phone", like a thread's message, and goes once the phone reconnects.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun RemQueuedRow(text: String, files: List<String>, replyTo: RemReference?, note: String) {
+    Column(Modifier.fillMaxWidth().padding(top = 10.dp).testTag("remQueued"), horizontalAlignment = Alignment.End) {
+        Surface(color = LocalRemColors.current.bubble.copy(alpha = .6f), contentColor = LocalRemColors.current.bubbleInk,
+            shape = RoundedCornerShape(18.dp, 18.dp, 6.dp, 18.dp), modifier = Modifier.fillMaxWidth(.82f).wrapContentWidth(Alignment.End)) {
+            Column(Modifier.padding(horizontal = 14.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                replyTo?.let { ReplyQuote(it) }
+                if (text.isNotBlank()) Text(text, style = MaterialTheme.typography.bodyLarge)
+                if (files.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    files.forEach { name -> Text(name, Modifier.background(LocalRemColors.current.bubble, RoundedCornerShape(8.dp)).padding(horizontal = 8.dp, vertical = 4.dp),
+                        style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                }
+            }
+        }
+        Text(note, Modifier.padding(top = 4.dp).semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.labelSmall,
+            color = LocalRemColors.current.muted)
     }
 }
 
@@ -786,9 +853,16 @@ private fun RemMessageRow(client: LiveClient, home: RemHome, row: MessageRow, on
                     }
                 }
             }
-            // Rem handed it to another Rem on its own: one small line, no message from Rem.
-            Rems.routedNote(message.routedTo, message.autoRouted, home.rems, home.remsFormer).takeIf { it.isNotEmpty() }?.let {
-                Text(it, Modifier.padding(top = 3.dp, end = 4.dp).testTag("remAutoRouted"), style = MaterialTheme.typography.labelSmall, color = colors.muted)
+            // Rem handed it to another Rem on its own, or you sent it on: one small line, no message from Rem, with Send to… beside it.
+            Rems.routedNote(message.routedTo, message.autoRouted, home.rems, home.remsFormer, message.routeGuess, message.sentByYou).takeIf { it.isNotEmpty() }?.let { note ->
+                val choices = Rems.sendToChoices(message, home)
+                Row(Modifier.fillMaxWidth(.82f).padding(top = 3.dp, end = 4.dp), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                    Text(note, Modifier.weight(1f, fill = false).testTag("remAutoRouted"), style = MaterialTheme.typography.labelSmall, color = colors.muted,
+                        textAlign = TextAlign.End)
+                    if (choices.isNotEmpty()) RemSendTo(choices, enabled = client.connected && "rem.home" !in client.desktopBusy) { remId ->
+                        client.desktopAction(RemHome.SEND_TO, Rems.sendToParams(message, remId))
+                    }
+                }
             }
             if (message.state == "failed") Text("Not delivered", Modifier.padding(top = 4.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
             // Sent and held by the desktop until Rem reads it with any others; it has no place to reply to yet.
@@ -833,7 +907,7 @@ private fun RemMessageRow(client: LiveClient, home: RemHome, row: MessageRow, on
                 // A self-work report shows its numbers as a table in place of its text.
                 val reportStats = message.selfWorkReport?.takeIf { it.stats.isNotEmpty() }
                 if (reportStats != null) SelfWorkReportStats(reportStats)
-                else if (body.isNotBlank()) FoldableText(startOpen = newest, toggleColor = MaterialTheme.colorScheme.primary, onFolded = onFolded, reveal = reveal) { SelectionContainer { ChatMarkdown(body, source = source, mentions = message.fileMentions) } }
+                else if (body.isNotBlank()) FoldableText(startOpen = newest, toggleColor = MaterialTheme.colorScheme.primary, onFolded = onFolded, reveal = reveal) { SelectionContainer { ChatMarkdown(body, source = source, mentions = message.fileMentions, images = message.imageMode) } }
                 RemDetails(message.details, source, message.fileMentions)
                 // From Usage › Verified work, on the card only: the report's text, which Rem reads back, leaves it out.
                 message.selfWorkReport?.takeIf { it.stats.isEmpty() }?.verifiedLine?.takeIf { it.isNotBlank() }?.let {
@@ -841,17 +915,7 @@ private fun RemMessageRow(client: LiveClient, home: RemHome, row: MessageRow, on
                 }
                 message.selfWorkReport?.takeIf { it.items.isNotEmpty() }?.let { SelfWorkReportList(it, onTask, onThread) }
                 message.result?.let { RemResultCard(client, it, message.id, onThread) }
-                // Several pictures are a grid of equal tiles that open as one set to swipe through; one picture shows
-                // large. Videos and other files keep their rows, and pictures or videos that are gone are listed last.
-                val files = ChatMedia.group(message.files, { it.name }) { file -> client.files.firstOrNull { it.id == file.id }?.state }
-                if (files.pictures.size > 1) RemPictureGrid(client, files.pictures, onSave, onOpen)
-                else files.pictures.forEach { file -> RemMediaFile(client, file, MediaKind.IMAGE, onOpen) { OfferedFile(client, file, onSave, onOpen) } }
-                files.rows.forEach { file ->
-                    val kind = ChatMedia.kind(file.name)
-                    if (kind != null) RemMediaFile(client, file, kind, onOpen) { OfferedFile(client, file, onSave, onOpen) }
-                    else OfferedFile(client, file, onSave, onOpen)
-                }
-                if (files.gone.isNotEmpty()) GoneFilesLine(files.gone.map { it.name })
+                if (message.files.isNotEmpty()) RemReplyFiles(client, message.files, save = onSave, open = onOpen)
                 message.work?.let { work -> WorkCard(home, work, onTask, onThread, live, onShowResult) }
                 // The question this update brings, with Rem's recommendation and Use this while it waits.
                 message.work?.decision?.let { RemDecisionChatCard(client, home, it) }
@@ -860,7 +924,7 @@ private fun RemMessageRow(client: LiveClient, home: RemHome, row: MessageRow, on
                 PhoneActionCards(message.phoneActions, colors.muted, rememberPhoneActionOpener(), rememberContactPicker())
                 RemMemoryNoteView(client, message)
                 RemResultActions(client, home, message, live)
-                if (message.linkedFiles.isNotEmpty()) LinkedFileTiles(message.linkedFiles, source)
+                if (message.linkedFiles.isNotEmpty()) LinkedFileTiles(message.linkedFiles, source, compact = true)
                 if (followUps) RemFollowUps(message.suggestions, onFollowUp)
             }
             // The stamp and the message's ⋯ menu (Reply, Copy, model and time) share one line.
@@ -915,6 +979,23 @@ private val OpenGroupsSaver = androidx.compose.runtime.saveable.Saver<Set<String
 private const val PAST_THE_END = 1_000_000
 
 /**
+ * The keyboard opening, or the message box growing, shortens [list] from below; while [pinned] at its end, it stays at
+ * the end, the bottom of its last row [last].
+ */
+@Composable
+internal fun KeepEndOnShrink(list: androidx.compose.foundation.lazy.LazyListState, pinned: Boolean, last: Int) {
+    val atEnd by rememberUpdatedState(pinned)
+    val latestLast by rememberUpdatedState(last)
+    LaunchedEffect(list) {
+        var height = 0
+        snapshotFlow { list.layoutInfo.viewportSize.height }.collect { now ->
+            if (now in 1 until height && atEnd && !list.isScrollInProgress) scrollToEnd(list, latestLast)
+            height = now
+        }
+    }
+}
+
+/**
  * Shows the very end of the chat, the bottom of its last row [last], however tall that row is and however far up the
  * chat was. Rows measure as they come into view, so the end is checked again for a few frames.
  */
@@ -928,24 +1009,60 @@ internal suspend fun scrollToEnd(list: androidx.compose.foundation.lazy.LazyList
 }
 
 /**
- * Under a message with replies: every task its group carries, as it stands now, the files its messages link, once
- * each, and "N replies", which shows or hides them. A task card leads where it does elsewhere; [onShow] scrolls to a message.
+ * What a conversation's first message lists of its replies, as on the desktop: the [TASKS] other tasks heard from most
+ * recently, newest first, and the files their messages show, with those Rem's own answers show, at most the newest
+ * [FILES]. The root's own task counts as shown, since its card is the root. [moreTasks] and [moreFiles] count the rest,
+ * which the conversation thread shows. [tasks] come with the one heard from last at the end, [files] oldest first.
+ */
+internal data class GroupPreview(val tasks: List<RemGroupTask>, val moreTasks: Int, val files: List<RemLinkedFile>, val moreFiles: Int) {
+    companion object {
+        const val TASKS = 3
+        const val FILES = 6
+
+        fun of(root: RemMessage, tasks: List<RemGroupTask>, files: List<RemLinkedFile>): GroupPreview {
+            val own = root.work?.taskId.orEmpty()
+            val others = tasks.filter { it.work.taskId != own }
+            val shown = others.takeLast(TASKS).reversed()
+            val ids = shown.mapTo(HashSet()) { it.work.taskId }.apply { if (own.isNotBlank()) add(own) }
+            // A file no task's message shows, or one from a computer that doesn't say, stays listed.
+            val newest = files.filter { file -> file.taskIds.isEmpty() || file.taskIds.any { it in ids } }.takeLast(FILES)
+            return GroupPreview(shown, others.size - shown.size, newest, files.size - newest.size)
+        }
+
+        fun moreTasks(count: Int) = if (count == 1) "1 more task" else "$count more tasks"
+        fun moreFiles(count: Int) = if (count == 1) "1 more file" else "$count more files"
+    }
+}
+
+/**
+ * Under a message with replies: the 3 other tasks its group heard from most recently, as they stand now, one short row
+ * each, and their messages' files as small chips ([GroupPreview]), each followed by "7 more tasks" or "4 more files" when
+ * there are more, which opens the conversation ([onMore]); then "N replies", which shows or hides them. A task row opens
+ * its task; [onShow] scrolls to a message.
  */
 @Composable
 private fun RemGroupSummary(home: RemHome, row: GroupRow, onTask: (String) -> Unit, onThread: (String) -> Unit, onShow: (String) -> Unit,
-                            onToggle: () -> Unit) {
+                            onMore: () -> Unit, onToggle: () -> Unit) {
     val muted = LocalRemColors.current.muted
+    val preview = remember(row.root, row.tasks, row.files) { GroupPreview.of(row.root, row.tasks, row.files) }
     Column(Modifier.fillMaxWidth().padding(start = GROUP_INDENT, top = 4.dp).testTag("remGroupSummary"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (row.tasks.isNotEmpty()) {
+        if (preview.tasks.isNotEmpty()) {
             Text("Tasks", style = MaterialTheme.typography.labelMedium, color = muted, modifier = Modifier.semantics { heading() })
-            row.tasks.forEach { task ->
-                WorkCard(home, task.work, onTask, onThread, live = true,
-                    onResult = task.messageId.takeIf { it.isNotBlank() && it != row.root.id }?.let { id -> { onShow(id) } })
+            Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.surface, modifier = Modifier.widthIn(max = 520.dp),
+                border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
+                Column {
+                    preview.tasks.forEachIndexed { index, task ->
+                        if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Box(Modifier.testTag("remGroupTask")) { GroupTaskRow(home, task.work, onTask) }
+                    }
+                }
             }
+            if (preview.moreTasks > 0) GroupMore(GroupPreview.moreTasks(preview.moreTasks), "remGroupMoreTasks", onMore)
         }
-        if (row.files.isNotEmpty()) {
+        if (preview.files.isNotEmpty()) {
             Text("Files", style = MaterialTheme.typography.labelMedium, color = muted, modifier = Modifier.semantics { heading() })
-            LinkedFileTiles(row.files, LinkSource.of("rem", null, row.root.id))
+            LinkedFileTiles(preview.files, LinkSource.of("rem", null, row.root.id), compact = true)
+            if (preview.moreFiles > 0) GroupMore(GroupPreview.moreFiles(preview.moreFiles), "remGroupMoreFiles", onMore)
         }
         // While its conversation thread is unread, "3 replies" has a dot and TalkBack hears "3 replies, new".
         val new = !row.open && RemConversations.unread(home.conversationThreads, row.root.id)
@@ -960,6 +1077,50 @@ private fun RemGroupSummary(home: RemHome, row: GroupRow, onTask: (String) -> Un
                 Box(Modifier.testTag("remRepliesNew")) { UnreadDot() }
             }
         }
+    }
+}
+
+/** One of the newest tasks under a conversation's first message: its glyph, title and where it stands, in one row. */
+@Composable
+private fun GroupTaskRow(home: RemHome, work: RemWork, onTask: (String) -> Unit) {
+    val task = home.tasks.firstOrNull { it.id == work.taskId }
+    val use24Hour = use24HourClock()
+    val activity = task?.takeIf { work.taskAvailable }?.let { RemTaskStatus.activity(it, RemTaskStatus.formatter(use24Hour)) }
+    val opens = work.taskId.isNotBlank() && work.taskAvailable
+    Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).clickable(enabled = opens, onClickLabel = "Open task") { onTask(work.taskId) }
+        .padding(horizontal = 10.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (task != null && activity != null) StatusIcon(taskGlyph(activity, task.type), toneColor(activity.tone), spinning = activity.spinning, size = 16.dp)
+        Text(task?.title ?: work.title.ifBlank { "Task" }, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        (workStatus(work, task, use24Hour) ?: work.state.takeIf { it.isNotBlank() }?.let { RemTaskStatus.run(it).label })?.let {
+            Text(it, style = MaterialTheme.typography.labelSmall, maxLines = 1,
+                color = activity?.tone?.takeIf { tone -> tone != RemTaskStatus.Tone.NEUTRAL }?.let { tone -> toneColor(tone) } ?: MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+/**
+ * "Self-work · Improve UX quality" above the first message of the thread self-work keeps for one objective
+ * ([RemConversations.selfWorkLine]), lined up with the message's text. Tapping it opens the conversation ([onOpen]); with no
+ * Conversations screen (an older desktop) it is only a label.
+ */
+@Composable
+private fun SelfWorkThreadLine(line: String, onOpen: (() -> Unit)?) {
+    val muted = LocalRemColors.current.muted
+    Row(Modifier.padding(start = GROUP_INDENT - 6.dp, top = 6.dp).heightIn(min = if (onOpen != null) 40.dp else 0.dp)
+        .then(if (onOpen != null) Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClickLabel = "Open conversation", role = Role.Button, onClick = onOpen) else Modifier)
+        .padding(horizontal = 6.dp, vertical = 2.dp).testTag("remSelfWorkLine").semantics(mergeDescendants = true) {},
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        Icon(ThreadIcons.Target, null, Modifier.size(13.dp), tint = MaterialTheme.colorScheme.primary)
+        Text(line, style = MaterialTheme.typography.labelMedium, color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/** "7 more tasks" or "4 more files" under the first few: opens the conversation, which shows them all. */
+@Composable
+private fun GroupMore(label: String, tag: String, onOpen: () -> Unit) {
+    TextButton(onClick = onOpen, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+        modifier = Modifier.heightIn(min = 40.dp).testTag(tag)) {
+        Text(label, style = MaterialTheme.typography.labelLarge, color = LocalRemColors.current.muted)
     }
 }
 
@@ -1057,6 +1218,33 @@ internal fun FileChip(name: String, size: Long, onOpen: (() -> Unit)? = null, tr
     }
 }
 
+/** The chat and each open conversation keep one Save destination across all their message rows. */
+@RequiresApi(29)
+@Composable
+internal fun rememberRemFileSaver(client: LiveClient): (String, String) -> Unit {
+    var exportId by rememberSaveable { mutableStateOf<String?>(null) }
+    val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        exportId?.let { id -> if (uri != null) client.exportFile(id, uri) }
+        exportId = null
+    }
+    return { id, name -> exportId = id; exporter.launch(name) }
+}
+
+/** Files Rem sent in one message, with a shared picture viewer and a line for unavailable media. */
+@RequiresApi(29)
+@Composable
+internal fun RemReplyFiles(client: LiveClient, sent: List<RemFile>, save: (String, String) -> Unit, open: (String, String) -> Unit) {
+    val files = ChatMedia.group(sent, { it.name }) { file -> client.files.firstOrNull { it.id == file.id }?.state }
+    if (files.pictures.size > 1) RemPictureGrid(client, files.pictures, save, open)
+    else files.pictures.forEach { file -> RemMediaFile(client, file, MediaKind.IMAGE, open) { OfferedFile(client, file, save, open) } }
+    files.rows.forEach { file ->
+        val kind = ChatMedia.kind(file.name)
+        if (kind != null) RemMediaFile(client, file, kind, open) { OfferedFile(client, file, save, open) }
+        else OfferedFile(client, file, save, open)
+    }
+    if (files.gone.isNotEmpty()) GoneFilesLine(files.gone.map { it.name })
+}
+
 /**
  * A file Rem sent to this phone. Tapping its name downloads it when needed and then opens it; Download,
  * Save and Open stay beside it. A file that has expired or failed can't be opened and says so.
@@ -1103,10 +1291,12 @@ internal enum class SentFileTap {
 }
 
 /**
- * Links a Rem message to its task and work thread. The links stay after a finished one-time task leaves the
- * task list; once the desktop has removed the task or thread, opening it says so. A start card whose run has finished
- * ends with Go to result ([onResult]), which scrolls to the update the run finished with, as a reply's quote does. It
- * isn't there while the run works again, such as fixing what its review found.
+ * Links a Rem message to its task and work thread, kept short as a conversation grows: the task's glyph, title and where
+ * it stands, then one line with Open work thread and Go to result. The arrow beside the title shows the run's steps. The
+ * links stay after a finished one-time task leaves the task list; once the desktop has removed the task or thread,
+ * opening it says so. A start card whose run has finished offers Go to result ([onResult]), which scrolls to the update
+ * the run finished with, as a reply's quote does. It isn't there while the run works again, such as fixing what its
+ * review found.
  */
 @Composable
 private fun WorkCard(home: RemHome, work: RemWork, onTask: (String) -> Unit, onThread: (String) -> Unit, live: Boolean = true,
@@ -1114,17 +1304,19 @@ private fun WorkCard(home: RemHome, work: RemWork, onTask: (String) -> Unit, onT
     val task = home.tasks.firstOrNull { it.id == work.taskId }
     val run = listOfNotNull(task?.activeRun, task?.lastRun).plus(task?.runs.orEmpty()).firstOrNull { it.id == work.runId }
     val use24Hour = use24HourClock()
-    Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surface,
+    var steps by rememberSaveable(work.runId) { mutableStateOf(false) }
+    val hasSteps = live && run != null && RemRich.steps(run.state, reachedCheck = run.verificationThreadId.isNotBlank(), step = run.step).isNotEmpty()
+    Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.surface,
         border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), modifier = Modifier.widthIn(max = 520.dp)) {
         Column {
             val opens = work.taskId.isNotBlank() && work.taskAvailable
             Row(Modifier.fillMaxWidth().clickable(enabled = opens, onClickLabel = "Open task") { onTask(work.taskId) }
-                .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 // The task's glyph and colored status, as in the task list, while the card is the live one.
                 val current = task?.takeIf { live && work.taskAvailable }
                 val activity = current?.let { RemTaskStatus.activity(it, RemTaskStatus.formatter(use24Hour)) }
-                if (current != null && activity != null) StatusIcon(taskGlyph(activity, current.type), toneColor(activity.tone), spinning = activity.spinning, size = 18.dp)
+                if (current != null && activity != null) StatusIcon(taskGlyph(activity, current.type), toneColor(activity.tone), spinning = activity.spinning, size = 16.dp)
                 Column(Modifier.weight(1f)) {
                     Text(task?.title ?: work.title.ifBlank { "Task" }, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     (if (live) workStatus(work, task, use24Hour) else "Latest update below")?.let {
@@ -1133,27 +1325,33 @@ private fun WorkCard(home: RemHome, work: RemWork, onTask: (String) -> Unit, onT
                                 ?: MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                if (opens) Icon(ThreadIcons.ChevronRight, null, Modifier.size(16.dp))
+                if (hasSteps) IconButton(onClick = { steps = !steps }, Modifier.size(40.dp).testTag("remWorkSteps")
+                    .semantics { stateDescription = if (steps) "Expanded" else "Collapsed" }) {
+                    Icon(if (steps) ThreadIcons.ChevronUp else ThreadIcons.ChevronDown, if (steps) "Hide progress" else "Show progress", Modifier.size(16.dp))
+                }
+                else if (opens) Icon(ThreadIcons.ChevronRight, null, Modifier.padding(end = 6.dp).size(16.dp))
             }
-            if (live && run != null) Box(Modifier.padding(start = 12.dp, end = 12.dp, bottom = 8.dp)) { RemProgress(run) }
+            if (hasSteps && steps && run != null) Box(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 6.dp)) { RemProgress(run) }
             // The board tickets this task created, worked on or changed.
             val refs = TicketMentions.cardTickets(work, run)
-            if (refs.isNotEmpty()) {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                TicketPillRow(refs, LocalRemTickets.current, "Tickets for ${task?.title ?: work.title}", modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
-            }
-            if (work.threadId.isNotBlank() && work.threadAvailable) {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                TextButton(onClick = { onThread(work.threadId) }, Modifier.padding(horizontal = 4.dp)) { Text("Open work thread") }
-            }
-            if (onResult != null && run?.active != true) {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                val title = task?.title ?: work.title.ifBlank { "this task" }
-                TextButton(onClick = onResult, Modifier.padding(horizontal = 4.dp).testTag("remGoToResult")
-                    .semantics { contentDescription = "Go to result for $title" }) {
-                    Icon(ThreadIcons.ArrowDown, null, Modifier.size(16.dp))
+            if (refs.isNotEmpty()) TicketPillRow(refs, LocalRemTickets.current, "Tickets for ${task?.title ?: work.title}", modifier = Modifier.padding(horizontal = 6.dp))
+            val thread = work.threadId.isNotBlank() && work.threadAvailable
+            val result = onResult != null && run?.active != true
+            if (thread || result) Row(Modifier.padding(start = 2.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                val small = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                if (thread) TextButton(onClick = { onThread(work.threadId) }, contentPadding = small, modifier = Modifier.heightIn(min = 40.dp)) {
+                    Icon(ThreadIcons.Threads, null, Modifier.size(14.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Go to result")
+                    Text("Open work thread", style = MaterialTheme.typography.labelMedium)
+                }
+                if (result) {
+                    val title = task?.title ?: work.title.ifBlank { "this task" }
+                    TextButton(onClick = onResult, contentPadding = small, modifier = Modifier.heightIn(min = 40.dp).testTag("remGoToResult")
+                        .semantics { contentDescription = "Go to result for $title" }) {
+                        Icon(ThreadIcons.ArrowDown, null, Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Go to result", style = MaterialTheme.typography.labelMedium)
+                    }
                 }
             }
         }
@@ -1211,10 +1409,18 @@ private fun SelfWorkStatTable(rows: List<RemSelfWorkStat>, tag: String) {
 private fun SelfWorkReportList(report: RemSelfWorkReport, onTask: (String) -> Unit, onThread: (String) -> Unit) {
     var all by rememberSaveable(report.periodId) { mutableStateOf(false) }
     var open by rememberSaveable(report.periodId + ":tasks") { mutableStateOf(report.stats.isEmpty()) }
-    if (!open) {
-        TextButton(onClick = { open = true }, Modifier.testTag("remSelfWorkTasks")) { Text("Tasks (${report.items.size})") }
-        return
+    val size = report.items.size
+    val total = report.counts["tasks_total"]?.takeIf { it >= size }
+    val omitted = report.counts["attention_omitted"] ?: 0
+    TextButton(onClick = { open = !open }, Modifier.testTag("remSelfWorkTasks")
+        .semantics { stateDescription = if (open) "Expanded" else "Collapsed" }) {
+        Text(if (total != null) "Tasks ($size of $total listed)" else "Tasks ($size)")
+        Spacer(Modifier.width(4.dp))
+        Icon(if (open) ThreadIcons.ChevronUp else ThreadIcons.ChevronDown, null, Modifier.size(16.dp))
     }
+    if (omitted > 0) Text("$omitted failed or blocked ${if (omitted == 1) "task" else "tasks"} omitted",
+        style = MaterialTheme.typography.bodySmall, color = toneColor(RemTaskStatus.Tone.ATTENTION))
+    if (!open) return
     val shown = if (all) report.items else report.items.take(SELF_WORK_REPORT_SHOWN)
     Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surface,
         border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -1243,7 +1449,7 @@ private fun SelfWorkReportList(report: RemSelfWorkReport, onTask: (String) -> Un
             if (report.items.size > SELF_WORK_REPORT_SHOWN) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 TextButton(onClick = { all = !all }, Modifier.padding(horizontal = 4.dp).testTag("remSelfWorkReportMore")) {
-                    Text(if (all) "Show fewer" else "Show all ${report.items.size}")
+                    Text(if (all) "Show fewer" else "Show ${size - SELF_WORK_REPORT_SHOWN} more")
                 }
             }
         }
@@ -1266,10 +1472,26 @@ internal fun fileBytes(size: Long): String = when {
 }
 
 /**
+ * How Rem's message box sends a message: [LiveClient.sendRemMessage] in the app, holding it on this phone while its files
+ * upload and queueing it in the encrypted outbox while offline. A test gives its own to see what was sent.
+ */
+internal fun interface RemSender {
+    fun send(text: String, fileIds: List<String>, replyTo: RemReference?, edit: RemRich.Edit?, onCommitted: () -> Unit, onFailed: () -> Unit)
+}
+
+/** The app's [RemSender]. */
+@RequiresApi(29)
+internal fun LiveClient.remSender() = RemSender { text, files, replyTo, edit, onCommitted, onFailed ->
+    sendRemMessage(text, files, replyTo = replyTo, hold = true, edit = edit, onCommitted = onCommitted, onFailed = onFailed)
+}
+
+/**
  * The same message bar as threads: attach files, type, send. Files upload over the encrypted Wi-Fi link; Send doesn't
  * wait for them, and the message goes once they have arrived. [restored] are files of a waiting message taken back
  * with Edit; they return as chips, then [onRestored] runs. [edit] is your message taken back with Edit after Cancel:
  * its files show as chips, and while it is still the one to edit the box says so, with × to send a new message instead.
+ * In an opened conversation thread [threadReply] is its first message: a message with no other [replyTo] replies to it,
+ * so it joins the thread, and the box says [Rems.threadHint] meanwhile.
  */
 @RequiresApi(29)
 @OptIn(ExperimentalLayoutApi::class)
@@ -1277,7 +1499,8 @@ internal fun fileBytes(size: Long): String = when {
 internal fun RemComposer(client: LiveClient, home: RemHome?, draft: String, replyTo: RemReference? = null, onReplyTo: (RemReference?) -> Unit = {},
                          onShowReply: (String) -> Unit = {}, restored: List<String> = emptyList(), onRestored: () -> Unit = {},
                          handoff: RemHandoff? = null, onHandoffTaken: () -> Unit = {}, edit: RemRich.Edit? = null,
-                         onEdit: (RemRich.Edit?) -> Unit = {}, focusRequest: Int = 0, onDraft: (String) -> Unit) {
+                         onEdit: (RemRich.Edit?) -> Unit = {}, focusRequest: Int = 0, threadReply: RemReference? = null,
+                         sender: RemSender = remember(client) { client.remSender() }, onDraft: (String) -> Unit) {
     // Kept files go only to a desktop that takes them; the notice shows only while sending would replace the message.
     val kept = edit?.files.orEmpty().takeIf { RemRich.editTaken(edit, home) }.orEmpty()
     // What the box says while sending would replace a message; once Rem has read an unread one meanwhile, Send waits.
@@ -1324,7 +1547,7 @@ internal fun RemComposer(client: LiveClient, home: RemHome?, draft: String, repl
     } }
     val room = AttachPlan.room(attachments.size + kept.size, reader.waiting.size)
     val focus = remember { FocusRequester() }
-    // Each new [focusRequest] (Reply on the Conversations screen) puts the cursor here.
+    // Each new [focusRequest] (Reply in an opened conversation thread) puts the cursor here.
     LaunchedEffect(focusRequest) { if (focusRequest > 0) runCatching { focus.requestFocus() } }
     // Words put here from elsewhere leave the cursor after them, ready for the question; typing keeps the cursor where it is.
     var field by remember { mutableStateOf(TextFieldValue(draft, TextRange(draft.length))) }
@@ -1436,13 +1659,19 @@ internal fun RemComposer(client: LiveClient, home: RemHome?, draft: String, repl
             RemMentionList(mentionMatches, ::complete)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 AttachButton(canAttach, room, onPicked = { reader.add(it) }, onNotice = { notice = it })
-                OutlinedTextField(field, ::typed, Modifier.weight(1f).focusRequester(focus).testTag("remComposer").semantics { contentDescription = "Message Rem" },
+                // Replying to the thread itself, not one of its messages, the box says so, as on the desktop.
+                val inThread = threadReply != null && replyTo == null
+                val several = home?.severalRems == true
+                OutlinedTextField(field, ::typed, Modifier.weight(1f).focusRequester(focus).testTag("remComposer")
+                    .semantics { contentDescription = if (inThread) Rems.THREAD_HINT else "Message Rem" },
                     placeholder = { Text(RemSend.placeholder(client.connected, held, replying, attachments.isNotEmpty() || kept.isNotEmpty(),
-                        home?.severalRems == true), maxLines = 1, overflow = TextOverflow.Ellipsis) }, shape = MaterialTheme.shapes.large, maxLines = 4, textStyle = MaterialTheme.typography.bodyLarge)
+                        several, idle = if (inThread) Rems.threadHint(several) else Rems.hint(several)), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    shape = MaterialTheme.shapes.large, maxLines = 4, textStyle = MaterialTheme.typography.bodyLarge)
                 FilledIconButton(onClick = {
                     val words = draft
                     val sent = attachments
                     val linked = replyTo
+                    val target = linked ?: threadReply
                     val edited = edit
                     // An edit replaces the message only while it is still the one to edit; otherwise it goes as a new message.
                     val outgoing = if (edited != null && edited != editing) edited.without(stopEditing = true) else edited
@@ -1450,7 +1679,7 @@ internal fun RemComposer(client: LiveClient, home: RemHome?, draft: String, repl
                     // replies or this one is still on its way; the messages go in the order sent.
                     onDraft(""); attachments = emptyList(); if (linked != null) onReplyTo(null); if (edited != null) onEdit(null); notice = null
                     sending = sending + sent
-                    client.sendRemMessage(words, sent, replyTo = linked, hold = true, edit = outgoing,
+                    sender.send(words, sent, target, outgoing,
                         onCommitted = { sending = sending - sent.toSet() },
                         onFailed = {
                             // Not queued: it comes back ahead of anything typed since, so nothing is lost.
@@ -1460,7 +1689,7 @@ internal fun RemComposer(client: LiveClient, home: RemHome?, draft: String, repl
                             if (currentReply == null && linked != null) onReplyTo(linked)
                             if (currentEdit == null && edited != null) onEdit(edited)
                         })
-                }, enabled = RemSend.canSend(client.connected, held, ready, reader.waiting.isNotEmpty(), editNotice?.canSend != false,
+                }, enabled = RemSend.canSend(held, ready, reader.waiting.isNotEmpty(), editNotice?.canSend != false,
                     draft.isNotBlank() || attachments.isNotEmpty() || kept.isNotEmpty()),
                     shape = MaterialTheme.shapes.medium, modifier = Modifier.size(48.dp).semantics { contentDescription = "Send" }) {
                     Icon(ThreadIcons.Send, null, Modifier.size(20.dp))

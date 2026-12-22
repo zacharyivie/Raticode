@@ -1,8 +1,10 @@
 import { apiJson } from "./api.js";
+import { coerceWorkflowParameters } from "./workflowRunSetup.js";
 
 // Test sets for Rattish workflows: the Studio Tests panel's API calls and the pure
 // helpers behind its case editor. The backend owns validation; these helpers only
-// turn the editor's text fields into a case and back.
+// turn the editor's fields into a case and back, typing declared inputs as the Run
+// dialog does.
 
 export const CHECK_TYPES = [
   ["text", "Text match"],
@@ -40,6 +42,8 @@ export const workflowTestsApi = {
   result: (workflowId, resultId) => send(`${base(workflowId)}/results/${encodeURIComponent(resultId)}`),
   stop: (workflowId, resultId) => send(`${base(workflowId)}/results/${encodeURIComponent(resultId)}/stop`, { method: "POST", body: {} }),
   estimate: (workflowId, options = {}) => send(`${base(workflowId)}/estimate`, { method: "POST", body: options ?? {} }),
+  // Add to tests: an unsaved case with a run's saved inputs and trigger events.
+  caseFromRun: (workflowId, runId) => send(`${base(workflowId)}/case-from-run/${encodeURIComponent(runId)}`),
 };
 
 // Provider capabilities use runtime IDs (claude_code); Rattish sources use claude-code.
@@ -182,9 +186,43 @@ export function newCheckDraft(type) {
   return draft;
 }
 
-function checkFromDraft(draft, index) {
+// Edits that turn one text into the other: insert, delete or replace one character.
+function editDistance(a, b) {
+  let previous = Array.from({ length: b.length + 1 }, (_, at) => at);
+  for (let i = 1; i <= a.length; i += 1) {
+    const row = [i];
+    for (let j = 1; j <= b.length; j += 1) {
+      row[j] = Math.min(previous[j] + 1, row[j - 1] + 1, previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    previous = row;
+  }
+  return previous[b.length];
+}
+
+const TARGET_KINDS = { outputs: ["an output", "outputs"], nodes: ["a step", "steps"] };
+
+// Why a Looks at path names an output or step the workflow doesn't have, naming the closest
+// real one, or "". targets is the Tests payload's list, or null while the workflow doesn't
+// compile, when nothing is checked. Steps after the name (.key, [0]) aren't checked.
+export function targetProblem(target, targets) {
+  if (!Array.isArray(targets)) return "";
+  const match = /^([^.[\]]+)\.([^.[\]]+)/.exec(target.trim());
+  const kind = match && TARGET_KINDS[match[1]];
+  if (!kind) return "";
+  const named = `${match[1]}.${match[2]}`;
+  if (targets.includes(named)) return "";
+  const candidates = targets.filter((item) => item.startsWith(`${match[1]}.`));
+  if (!candidates.length) return `${named} isn't ${kind[0]} of this workflow, which has no ${kind[1]}.`;
+  const lowered = named.toLowerCase();
+  const closest = candidates.reduce((best, item) => (editDistance(lowered, item.toLowerCase()) < editDistance(lowered, best.toLowerCase()) ? item : best));
+  return `${named} isn't ${kind[0]} of this workflow; did you mean ${closest}?`;
+}
+
+function checkFromDraft(draft, index, targets) {
   const where = `Check ${index + 1}`;
   const check = { type: draft.type };
+  const problem = targetProblem(draft.target, targets);
+  if (problem) return { error: `${where}: ${problem}` };
   if (draft.label.trim()) check.label = draft.label.trim();
   if (draft.target.trim() && draft.target.trim() !== "outputs") check.target = draft.target.trim();
   if (draft.type === "text") {
@@ -232,42 +270,91 @@ function checkFromDraft(draft, index) {
   return { check };
 }
 
-export function draftFromCase(testCase) {
+// inputSpecs are the workflow's declared inputs (the Tests payload's inputs), or null
+// while it doesn't compile. Each declared input gets a field; the rest stay JSON text.
+export function draftFromCase(testCase, inputSpecs = null) {
+  const inputs = isPlainObject(testCase?.inputs) ? testCase.inputs : {};
+  const inputValues = {};
+  const otherInputs = {};
+  for (const [name, value] of Object.entries(inputs)) {
+    if (inputSpecs && Object.hasOwn(inputSpecs, name)) inputValues[name] = value;
+    else otherInputs[name] = value;
+  }
   return {
     id: testCase?.id ?? "",
     name: testCase?.name ?? "",
-    inputs: JSON.stringify(testCase?.inputs ?? {}, null, 2),
+    inputSpecs,
+    inputValues,
+    otherInputs: inputSpecs && !Object.keys(otherInputs).length ? "" : JSON.stringify(otherInputs, null, 2),
+    // The Other inputs box shows while the workflow doesn't compile or the case has keys it doesn't declare.
+    showOtherInputs: !inputSpecs || Object.keys(otherInputs).length > 0,
+    // Saving keeps the file's key order and an input that was an empty string.
+    inputOrder: Object.keys(inputs),
+    emptyInputs: Object.keys(inputValues).filter((name) => inputValues[name] === ""),
     expectStatus: testCase?.expectStatus ?? "passed",
     checks: (testCase?.checks ?? []).map((check) => draftFromCheck(check)),
-    // The form has no field for trigger events; keep the file's list as it is.
+    // The form shows how many trigger events there are and can remove them, not edit them.
     triggerEvents: Array.isArray(testCase?.triggerEvents) ? testCase.triggerEvents : undefined,
   };
 }
 
-// Turns an edited case back into test-set JSON, or explains the first problem.
-export function caseFromDraft(draft, otherIds = []) {
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+// The case's inputs from the form: typed field values, then the Other inputs JSON.
+function inputsFromDraft(draft) {
+  const specs = draft.inputSpecs ?? {};
+  let other;
+  try {
+    other = draft.otherInputs.trim() ? JSON.parse(draft.otherInputs) : {};
+  } catch {
+    other = null;
+  }
+  if (!isPlainObject(other)) {
+    return { error: "Other inputs must be a JSON object, like {\"topic\": \"cats\"}." };
+  }
+  const taken = Object.keys(other).find((name) => Object.hasOwn(specs, name));
+  if (taken) return { error: `${taken} has its own field, so take it out of Other inputs.` };
+  // A case that expects the run to fail may leave a required input out on purpose.
+  const checked = draft.expectStatus === "passed"
+    ? specs
+    : Object.fromEntries(Object.entries(specs).map(([name, spec]) => [name, { ...spec, required: false }]));
+  const { errors, parameters } = coerceWorkflowParameters({ inputs: checked }, draft.inputValues);
+  if (Object.keys(errors).length) {
+    return { error: "Fix the inputs marked above.", inputErrors: errors };
+  }
+  const typed = {};
+  for (const [name, value] of Object.entries(parameters)) {
+    if (value === undefined || (value === "" && !draft.emptyInputs.includes(name))) continue;
+    typed[name] = value;
+  }
+  const all = { ...typed, ...other };
+  const inputs = {};
+  for (const name of [...draft.inputOrder, ...Object.keys(all)]) {
+    if (Object.hasOwn(all, name) && !Object.hasOwn(inputs, name)) inputs[name] = all[name];
+  }
+  return { inputs };
+}
+
+// Turns an edited case back into test-set JSON, or explains the first problem. targets
+// (the Tests payload's) let it refuse a check that looks at an output or step that isn't there.
+export function caseFromDraft(draft, otherIds = [], targets = null) {
   const id = draft.id.trim();
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id)) {
     return { error: "The case ID must start with a letter or digit and use only letters, digits, dots, dashes and underscores." };
   }
   if (otherIds.includes(id)) return { error: `Another case already uses the ID ${id}.` };
-  let inputs;
-  try {
-    inputs = draft.inputs.trim() ? JSON.parse(draft.inputs) : {};
-  } catch {
-    return { error: "Inputs must be a JSON object, like {\"topic\": \"cats\"}." };
-  }
-  if (!inputs || typeof inputs !== "object" || Array.isArray(inputs)) {
-    return { error: "Inputs must be a JSON object, like {\"topic\": \"cats\"}." };
-  }
+  const converted = inputsFromDraft(draft);
+  if (converted.error) return converted;
   const testCase = { id };
   if (draft.name.trim()) testCase.name = draft.name.trim();
-  testCase.inputs = inputs;
+  testCase.inputs = converted.inputs;
   if (Array.isArray(draft.triggerEvents)) testCase.triggerEvents = draft.triggerEvents;
   if (draft.expectStatus !== "passed") testCase.expectStatus = draft.expectStatus;
   const checks = [];
   for (const [index, checkDraft] of draft.checks.entries()) {
-    const converted = checkFromDraft(checkDraft, index);
+    const converted = checkFromDraft(checkDraft, index, targets);
     if (converted.error) return { error: converted.error };
     checks.push(converted.check);
   }
@@ -283,9 +370,19 @@ export function nextCaseId(cases) {
   }
 }
 
-// Starting inputs for a new case: each declared workflow input with its default or "".
-export function starterInputs(previousCase) {
-  return previousCase?.inputs ? { ...previousCase.inputs } : {};
+// Starting inputs for a new case: each declared workflow input that has a default, set to it.
+export function starterInputs(inputSpecs) {
+  const inputs = {};
+  for (const [name, spec] of Object.entries(inputSpecs ?? {})) {
+    if (spec.default !== undefined && spec.default !== null) inputs[name] = spec.default;
+  }
+  return inputs;
+}
+
+// "1 trigger event", "3 trigger events".
+export function triggerEventCount(events) {
+  const count = events?.length ?? 0;
+  return `${count} trigger ${count === 1 ? "event" : "events"}`;
 }
 
 export function isRunning(result) {

@@ -10,8 +10,17 @@ the callback the command runs, or in a ``refusals`` block (``_backend.refusals``
 from __future__ import annotations
 
 import ast
+import json
 import textwrap
 from pathlib import Path
+from typing import Any
+
+import pytest
+from typer.testing import CliRunner
+
+from gofer.cli.client import AGENT_SESSION_ENVS
+from gofer.cli.commands import _backend, _resources
+from gofer.cli.main import app
 
 ROOT = Path(__file__).resolve().parents[2]
 CLI = ROOT / "src" / "gofer" / "cli"
@@ -157,3 +166,77 @@ def test_the_check_finds_a_bare_raise_and_allows_handled_ones():
         ("leaks", 26),
         ("leaks", 28),
     ]
+
+
+# Path segments and JSON files ----------------------------------------------------
+
+
+def _invoke(monkeypatch, tmp_path: Path, *argv: str) -> tuple[int, dict[str, Any]]:
+    """Run the CLI against a port nothing listens on: a refusal must come before it."""
+    for name in AGENT_SESSION_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    token = tmp_path / "token"
+    token.write_text("x", encoding="utf-8")
+    token.chmod(0o600)
+    monkeypatch.setenv("RATICODE_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("RATICODE_TOKEN_FILE", str(token))
+    result = CliRunner().invoke(app, [*argv, "--format", "json"])
+    if result.exception and not isinstance(result.exception, SystemExit):
+        raise result.exception
+    return result.exit_code, json.loads(result.stdout)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("rattish", "start", ""),
+        ("rattish", "logs", ""),
+        ("rattish", "logs", "nightly", "a/b"),
+        ("rattish", "stop", ""),
+        ("rattish", "stop", "nightly", "--run", ""),
+        ("rattish", "approve", "", "run-1", "gate"),
+        ("rattish", "runs", "land", ""),
+    ],
+)
+def test_a_workflow_command_refuses_a_blank_or_slashed_id(monkeypatch, tmp_path, argv):
+    # Quoting a blank ID built /workflows//run and sent it to the backend.
+    code, payload = _invoke(monkeypatch, tmp_path, *argv)
+    assert code == 2, payload
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "invalid_input"
+    assert payload["error"]["message"] == "Give an ID."
+
+
+@pytest.mark.parametrize(
+    "content,message",
+    [
+        ("{not json", "isn't valid JSON"),
+        ('{"ok": false, "command": "x", "data": null}', "holds a failed command's output"),
+        # A saved envelope is unwrapped, so its data is what gets checked.
+        ('{"ok": true, "command": "x", "data": {"triggers": "no"}}', "needs a triggers list"),
+    ],
+)
+def test_triggers_apply_reads_its_file_with_the_shared_reader(
+    monkeypatch, tmp_path, content, message
+):
+    file = tmp_path / "triggers.json"
+    file.write_text(content, encoding="utf-8")
+    code, payload = _invoke(
+        monkeypatch, tmp_path, "rattish", "triggers", "apply", "w", "-f", str(file)
+    )
+    assert code == 2, payload
+    assert payload["error"]["code"] == "invalid_input"
+    assert message in payload["error"]["message"]
+
+
+def test_the_shared_reader_unwraps_an_envelope_only_when_asked(tmp_path):
+    file = tmp_path / "saved.json"
+    file.write_text('{"ok": true, "command": "x", "data": {"a": 1}, "error": null}', "utf-8")
+    assert _backend.read_json_file(file, unwrap_envelope=True) == {"a": 1}
+    assert _backend.read_json_file(file)["command"] == "x"
+
+
+def test_the_helpers_keep_one_quoter_and_one_reader():
+    assert not hasattr(_resources, "quote")
+    assert "read_backend_json(" in (COMMANDS / "_resources.py").read_text(encoding="utf-8")
+    assert _backend.segment("a b") == "a%20b"

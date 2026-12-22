@@ -28,6 +28,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from gofer.core.provider_groups import provider_label
 from gofer.core.usage_ledger import usage_db
 from gofer.utils.instants import stored_instant
 from gofer.utils.paths import get_data_dir
@@ -133,10 +134,8 @@ def window_kind(window: dict[str, Any]) -> str | None:
 
 def account_name(account: dict[str, Any]) -> str:
     """How the alert names an account: the provider, and the profile when there is one."""
-    from gofer.core.provider_usage import PROVIDER_LABELS
-
     provider = str(account.get("provider") or "")
-    name = PROVIDER_LABELS.get(provider) or str(account.get("label") or provider or "Provider")
+    name = provider_label(provider, default=str(account.get("label") or provider or "Provider"))
     profile = account.get("profile")
     return f"{name} ({profile})" if profile else name
 

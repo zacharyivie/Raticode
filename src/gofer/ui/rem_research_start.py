@@ -55,31 +55,30 @@ def last_report(
 
     Runs from before the angle was recorded match on their title instead.
     """
+    # Only the fields it checks: a run's body also holds its traces, often hundreds of KB.
     rows = db.execute(
-        "SELECT body FROM runs WHERE json_extract(body, '$.self_work.kind')='research' "
+        "SELECT json_extract(body, '$.state'), json_extract(body, '$.self_work'), "
+        "json_extract(body, '$.recipe.title'), json_extract(body, '$.artifacts'), "
+        "json_extract(body, '$.started_at'), json_extract(body, '$.created_at') FROM runs "
+        "WHERE json_extract(body, '$.self_work.kind')='research' "
         "AND json_extract(body, '$.self_work.target')=? ORDER BY " + NEWEST_RUN + " LIMIT ?",
         (target, RUNS_SCANNED),
     )
-    for (body,) in rows:
-        run = json.loads(body)
-        started = run.get("self_work") or {}
-        same = (
-            started.get("angle") == angle
-            if "angle" in started
-            else (run.get("recipe") or {}).get("title") == title
-        )
-        if not same or run.get("state") in ACTIVE | {"paused"}:
+    for state, self_work, recipe_title, artifacts, started_at, created_at in rows:
+        started = json.loads(self_work) if self_work else {}
+        same = started.get("angle") == angle if "angle" in started else recipe_title == title
+        if not same or state in ACTIVE | {"paused"}:
             continue
         saved = [
             str(a["path"])
-            for a in run.get("artifacts") or []
+            for a in json.loads(artifacts or "[]")
             if a.get("path") and not a.get("superseded") and Path(str(a["path"])).is_file()
         ]
         if saved:
             return {
                 "report": saved[-1],
                 "commit": str(started.get("commit") or ""),
-                "started_at": str(run.get("started_at") or run.get("created_at") or ""),
+                "started_at": str(started_at or created_at or ""),
             }
     return None
 

@@ -15,6 +15,8 @@ from gofer.social.service import SocialError, SocialService
 from gofer.ui.tool_server import TOOL_FAILURE_HINT, ToolServer
 
 SERVER_NAME = "social"
+# list_posts answers with at most this many posts and says when more match.
+MCP_LIST_LIMIT = 50
 INSTRUCTIONS = """Raticode social tools let you propose social media posts for the user to review.
 You can only propose. The user approves each post in the Posts dashboard; nothing you call
 approves or publishes, and a chat "okay" is not an approval. Call social_rules first for
@@ -175,7 +177,15 @@ class SocialActions:
             if name == "list_posts":
                 state = arguments.get("state")
                 posts = self.service.list_posts(state=state if isinstance(state, str) else None)
-                return {"posts": [_summary(post) for post in posts[:50]]}
+                result: dict[str, Any] = {
+                    "posts": [_summary(post) for post in posts[:MCP_LIST_LIMIT]]
+                }
+                if len(posts) > MCP_LIST_LIMIT:
+                    result["more"] = (
+                        f"More posts match than the {MCP_LIST_LIMIT} most recently changed "
+                        "shown here. Pass state, such as proposed, to see fewer."
+                    )
+                return result
             if name == "read_post":
                 post = self.service.get(str(arguments.get("post_id") or ""), events=True)
                 result = _summary(post)

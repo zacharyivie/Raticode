@@ -15,7 +15,7 @@ from typer.testing import CliRunner
 
 from gofer.cli.main import app
 from gofer.rattish.run_service import new_run_id, run_rattish_file
-from gofer.rattish.trigger_defaults import format_run_time, parse_run_time
+from gofer.rattish.trigger_defaults import parse_run_time
 from gofer.rattish.trigger_service import TriggerEngine, run_in_process
 from gofer.rattish.triggers import (
     DEFAULT_MAX_RUN_SECONDS,
@@ -23,6 +23,7 @@ from gofer.rattish.triggers import (
     TriggerStore,
     utc_now,
 )
+from gofer.utils.duration_text import format_run_time
 from tests.unit.test_rattish_triggers import (
     START,
     FakeRuns,
@@ -43,13 +44,6 @@ Node wait:
   type: bash-command
   command: sleep 600
 """
-
-
-@pytest.fixture
-def data_dir(tmp_path: Path) -> Path:
-    path = tmp_path / "data"
-    path.mkdir()
-    return path
 
 
 @pytest.fixture

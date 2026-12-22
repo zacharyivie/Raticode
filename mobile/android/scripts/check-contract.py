@@ -8,13 +8,13 @@ v2 = Path(__file__).resolve().parents[3] / 'src' / 'gofer' / 'devices' / 'protoc
 if not v2.is_dir():
     raise SystemExit(f'{v2} is missing. Run this from a full checkout of the repository.')
 validators2 = {}
-for name in ('event', 'invitation', 'frame', 'session'):
+for name in ('event', 'invitation', 'frame', 'session', 'live'):
     schema = json.loads((v2 / f'{name}.schema.json').read_text())
     Draft202012Validator.check_schema(schema)
     validators2[name] = Draft202012Validator(schema)
 count2 = 0
 for path in sorted((v2 / 'fixtures').glob('*.json')):
-    kind = path.stem if path.stem in ('invitation', 'frame', 'session') else 'event'
+    kind = 'live' if path.stem.startswith('live.') else path.stem if path.stem in ('invitation', 'frame', 'session') else 'event'
     validators2[kind].validate(json.loads(path.read_text()))
     count2 += 1
 negative2 = 0
@@ -23,6 +23,14 @@ for kind, fixture, mutations in (
                         lambda e: e.update(direction='phone_to_desktop'), lambda e: e.update(extra=True)]),
     ('session', 'session', [lambda e: e.update(secret='A'*43), lambda e: e.update(mode='pair'),
                             lambda e: e.update(responder_role='controller')]),
+    # Live records carry no envelope, no paths and no commands; audio and pictures stay bounded.
+    ('live', 'live.control', [lambda e: e.update(control='type'), lambda e: e.update(sequence=1),
+                              lambda e: e.update(session='x' * 129), lambda e: e.update(command='sh')]),
+    ('live', 'live.audio', [lambda e: e.update(data='A' * 8535), lambda e: e.update(data='AA=='),
+                            lambda e: e.update(purpose='always'), lambda e: e.update(id='6f1c2a8e-3b4d-4c5e-9f60-718293a4b5c6')]),
+    ('live', 'live.computer', [lambda e: e['state'].update(queue=[{'text': 'x', 'running': False}] * 33),
+                               lambda e: e['state'].update(voice_source='tablet'), lambda e: e['state'].update(screenshot='AA')]),
+    ('live', 'live.preview', [lambda e: e.update(jpeg='A' * 60001), lambda e: e.update(width=4096)]),
     ('event', 'job.submit', [lambda e: e.update(thread_id=None), lambda e: e.update(type='shell.exec'),
                            lambda e: e['payload'].update(command='sh'), lambda e: e.update(request_id=None)]),
     ('event', 'fleet.snapshot', [lambda e: e['payload']['devices'][0].update(status='connected'),
@@ -36,12 +44,42 @@ for kind, fixture, mutations in (
                                             lambda e: e['payload']['approvals'][0].update(reply='maybe')]),
     ('event', 'approval.resolve.choice', [lambda e: e['payload'].update(choice=''), lambda e: e['payload'].update(choice='x' * 61)]),
     ('event', 'approval.request.choices', [lambda e: e['payload'].update(include_choices='yes')]),
+    # What each answer runs next: a fixed answer kind and bounded node names, nothing else.
+    ('event', 'approval.request.next', [lambda e: e['payload'].update(include_next='yes')]),
+    ('event', 'approval.snapshot.next', [lambda e: e['payload']['approvals'][0]['next'][0].update(answer='maybe'),
+                                         lambda e: e['payload']['approvals'][0]['next'][0].pop('may_run'),
+                                         lambda e: e['payload']['approvals'][0]['next'][0].update(runs=['']),
+                                         lambda e: e['payload']['approvals'][0]['next'][0].update(command='sh'),
+                                         lambda e: e['payload']['approvals'][0].update(next=[{'answer': 'reject', 'runs': [], 'may_run': []}] * 11)]),
     ('event', 'thread.snapshot.resources', [lambda e: e['payload']['resources'][0].update(command='/bin/sh'),
                                             lambda e: e['payload']['resources'][0].update(kind='shell')]),
     # Desktop control names operations from a fixed list and never a thread or path field.
     ('event', 'desktop.read', [lambda e: e['payload'].update(op='files.read'), lambda e: e.update(thread_id=e['request_id']),
                                lambda e: e['payload'].update(path='/etc/passwd')]),
     ('event', 'desktop.action', [lambda e: e['payload'].update(op='terminal.run'), lambda e: e['payload'].pop('params')]),
+    ('event', 'desktop.read.rem-conversation-search', [
+        lambda e: e['payload']['params'].update(mine='yes'),
+        lambda e: e['payload']['params'].update(before=0),
+        lambda e: e['payload']['params'].update(query='x' * 201)]),
+    ('event', 'desktop.read.rem-conversation-history', [
+        lambda e: e['payload']['params'].update(root_id=''),
+        lambda e: e['payload']['params'].update(before=''),
+        lambda e: e['payload']['params'].update(through='another')]),
+    # A conversation read can omit its sequence for older phones, but a supplied one must be positive.
+    ('event', 'desktop.action.rem-conversation-thread', [lambda e: e['payload']['params'].update(read_seq=0),
+                                                       lambda e: e['payload']['params'].update(read_seq=True),
+                                                       lambda e: e['payload']['params'].update(read_seq='42'),
+                                                       lambda e: e['payload']['params'].update(title='New', expected_title=''),
+                                                       lambda e: e['payload']['params'].update(title='New', expected_title=1),
+                                                       lambda e: e['payload']['params'].update(title='', expected_title='x' * 201)]),
+    ('event', 'desktop.action.rem-conversation-reads', [
+        lambda e: e['payload']['params'].update(reads=[]),
+        lambda e: e['payload']['params'].update(reads=[{'root_id': str(i), 'read_seq': 1} for i in range(61)]),
+        lambda e: e['payload']['params']['reads'][0].pop('read_seq'),
+        lambda e: e['payload']['params']['reads'][0].update(read_seq=False),
+        lambda e: e['payload']['params']['reads'][0].update(read_seq=0),
+        lambda e: e['payload']['params']['reads'][0].update(root_id=''),
+        lambda e: e['payload']['params']['reads'][0].update(pinned=True)]),
     # A tapped file link is a desktop action like the others, never a thread event or a read.
     ('event', 'desktop.action.files-link', [lambda e: e['payload'].update(op='files.read'), lambda e: e.update(thread_id=e['request_id']),
                                             lambda e: e.update(type='desktop.read')]),
@@ -51,6 +89,11 @@ for kind, fixture, mutations in (
     ('event', 'desktop.read.files-text', [lambda e: e['payload'].update(op='files.write'), lambda e: e.update(type='desktop.action')]),
     ('event', 'desktop.action.files-open', [lambda e: e['payload'].update(op='files.rename'), lambda e: e.update(type='desktop.read'),
                                             lambda e: e.update(thread_id=e['request_id'])]),
+    # A task edit names a catalog project and the revision it saw, never a folder, and leaves a Custom schedule alone.
+    ('event', 'desktop.action.rem-task-edit', [lambda e: e['payload']['params'].update(project_dir='/etc'),
+                                               lambda e: e['payload']['params'].pop('expected_revision'),
+                                               lambda e: e['payload']['params'].update(schedule={'kind': 'cron', 'cron': '* * * * *'}),
+                                               lambda e: e['payload']['params'].update(criteria=['x' * 601])]),
     # A workflow run carries typed inputs as named values, and no other fields.
     ('event', 'desktop.action.workflows-run-inputs', [lambda e: e['payload']['params'].update(inputs=['staging']),
                                                       lambda e: e['payload']['params'].update(command='sh'),
@@ -75,6 +118,19 @@ for kind, fixture, mutations in (
                                                             lambda e: e['payload']['params']['provider_accounts'].update({'Claude Code': 'work'}),
                                                             lambda e: e['payload']['params']['provider_accounts'].update(codex=['work']),
                                                             lambda e: e['payload']['params'].update(provider_accounts='work')]),
+    # An added Rem can keep a colour alone or send all four choices together.
+    ('event', 'desktop.action.rem-rems-change', [lambda e: e['payload']['params']['picture_parts'].update(version=2),
+                                                 lambda e: e['payload']['params']['picture_parts'].pop('face'),
+                                                 lambda e: e['payload']['params']['picture_parts'].update(ears='unknown'),
+                                                 lambda e: e['payload']['params']['picture_parts'].update(fur='rem'),
+                                                 lambda e: e['payload']['params']['picture_parts'].update(background='#123456'),
+                                                 lambda e: e['payload']['params']['picture_parts'].update(extra=True)]),
+    # A Rem's fallback providers are provider IDs and models only, never a command; Stop using fallback model is only true.
+    ('event', 'desktop.action.rem-rems-fallbacks', [lambda e: e['payload']['params']['fallback_providers'][0].update(command='sh'),
+                                                    lambda e: e['payload']['params']['fallback_providers'][0].update(provider='Claude Code'),
+                                                    lambda e: e['payload']['params']['fallback_providers'].append({'model': 'gpt-5.5'}),
+                                                    lambda e: e['payload']['params'].update(fallback_providers=[{'provider': 'codex'}] * 11),
+                                                    lambda e: e['payload']['params'].update(stop_fallback=False)]),
     # When self-work stops: bounded text and a clock time the desktop resolves, never an instant the phone worked out without its offset, a command or a folder.
     ('event', 'desktop.action.selfwork-stop', [lambda e: e['payload']['params'].update(condition='x' * 501),
                                                lambda e: e['payload']['params'].update(no_later_than={'time': '24:00'}),
@@ -83,6 +139,12 @@ for kind, fixture, mutations in (
                                                lambda e: e['payload']['params'].update(clear='everything'),
                                                lambda e: e['payload']['params'].update(expected_revision='3'),
                                                lambda e: e['payload']['params'].update(project='/home/me/site')]),
+    # End now and Cancel name one window and cancel it, nothing else: no new window or schedule from here.
+    ('event', 'desktop.action.selfwork-window', [lambda e: e['payload']['params'].update(action='schedule'),
+                                                 lambda e: e['payload']['params'].pop('window_id'),
+                                                 lambda e: e['payload']['params'].update(window_id=''),
+                                                 lambda e: e['payload']['params'].update(end={'at': '2026-12-10T23:00:00Z'}),
+                                                 lambda e: e['payload'].pop('params')]),
     # Objectives name one of Rem's projects by its ID, never a folder, with bounded text and a known action.
     ('event', 'desktop.action.selfwork-objectives', [lambda e: e['payload']['params'].update(project='/home/me/site'),
                                                      lambda e: e['payload']['params'].update(project_id='/home/me/site'),

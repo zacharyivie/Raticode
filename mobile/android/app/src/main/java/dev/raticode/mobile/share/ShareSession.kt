@@ -215,13 +215,13 @@ class ShareSession(app: Application) : AndroidViewModel(app) {
         // Stop watching after a while so a share left in the background doesn't keep the phone polling. The message
         // stays in the encrypted outbox, and Rem's chat shows whether the desktop took it.
         val (_, refusal) = withTimeoutOrNull(ACCEPT_MS) {
-            snapshotFlow { home() to client.remRefusal }.first { (home, refusal) -> refusal?.first == request || VoiceLogic.accepted(home, request) }
+            snapshotFlow { home() to client.remUnsent[request] }.first { (home, refusal) -> refusal != null || VoiceLogic.accepted(home, request) }
         } ?: run { watching = false; step = "Queued on this phone. It goes to Rem when your desktop is reachable; Rem's chat shows when it arrives."; return null }
         watching = false
-        if (refusal?.first == request) {
-            client.dismissRemUnsent()
+        if (refusal != null) {
+            client.dismissRemUnsent(request)
             forgetUploads()
-            return "Rem didn't take it: ${refusal.second}"
+            return "Rem didn't take it: ${refusal.detail}"
         }
         phase = Phase.SENT
         return null

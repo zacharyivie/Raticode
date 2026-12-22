@@ -9,6 +9,8 @@
 // command-line trigger (`--toggle-dictation`, for desktops that block app shortcuts) is
 // ignored.
 
+const { linuxSession } = require("./linux-session.cjs");
+
 const TOGGLE_FLAG = "--toggle-dictation";
 
 // Settings bindings use KeyboardEvent.code names; Electron accelerators use their own.
@@ -82,12 +84,10 @@ function toAccelerator(binding, platform = process.platform) {
  *   Raticode asks the desktop to add the shortcut: see linux-shortcuts.cjs. x11 says
  *   whether Raticode runs as an X11 app.
  */
-function shortcutSupport({ platform = process.platform, env = process.env, ozonePlatform = "" } = {}) {
+function shortcutSupport({ platform = process.platform, env = process.env, ozone = "" } = {}) {
   if (platform !== "linux") return { kind: "native" };
-  const wayland = Boolean(env.WAYLAND_DISPLAY) || env.XDG_SESSION_TYPE === "wayland";
+  const { wayland, x11 } = linuxSession({ env, ozone });
   if (!wayland) return { kind: "native" };
-  const hint = String(env.ELECTRON_OZONE_PLATFORM_HINT || "").toLowerCase();
-  const x11 = ozonePlatform === "x11" || (!ozonePlatform && hint === "x11");
   return { kind: "desktop", x11 };
 }
 

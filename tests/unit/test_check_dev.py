@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from collections.abc import Iterator, Sequence
@@ -126,6 +127,8 @@ def test_the_list_keeps_the_repo_wide_checks_found_by_nightly_failures(check_dev
         # 42e4a055 landed a hand-written temp-and-rename in worktree_setup.py that this
         # guard refuses; nothing the change touched imports the guard's test.
         "tests/unit/test_file_writes_guard.py",
+        # efa098e3 committed 23 generated VitePress cache files that .gitignore leaves out.
+        "tests/unit/test_tracked_files.py",
     } <= set(check_dev.REPO_WIDE_TESTS)
 
 
@@ -204,6 +207,37 @@ def test_protocol_compat_skips_with_a_reason_when_no_tag_exists(tmp_path: Path) 
     assert strict.returncode == 1
     assert "No v* tags found" in strict.stderr
     assert "Traceback" not in strict.stderr + skipped.stderr
+
+
+def test_protocol_compat_checks_released_live_records_against_the_live_schema(
+    tmp_path: Path,
+) -> None:
+    script = tmp_path / "scripts/check-protocol-compat.py"
+    script.parent.mkdir()
+    shutil.copyfile(ROOT / "scripts" / script.name, script)
+    protocol = Path("src/gofer/devices/protocol/v2")
+    fixtures = tmp_path / protocol / "fixtures"
+    fixtures.mkdir(parents=True)
+    for schema in (ROOT / protocol).glob("*.schema.json"):
+        shutil.copyfile(schema, fixtures.parent / schema.name)
+    watch = fixtures / "live.watch.json"
+    shutil.copyfile(ROOT / protocol / "fixtures" / watch.name, watch)
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "add", str(protocol))
+    git(tmp_path, "commit", "-qm", "release with live records")
+    git(tmp_path, "tag", "v1.0.0")
+
+    def check() -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, str(script)], capture_output=True, text=True)
+
+    valid = check()
+    assert valid.returncode == 0, valid.stderr
+    # Requiring a new field must still fail for the released record.
+    schema_path = fixtures.parent / "live.schema.json"
+    schema_path.write_text('{"required": ["new_field"]}', encoding="utf-8")
+    incompatible = check()
+    assert incompatible.returncode == 1
+    assert "live.watch" in incompatible.stderr and "new_field" in incompatible.stderr
 
 
 def test_checks_cover_lint_types_tests_and_website_docs(check_dev: Any) -> None:
@@ -858,6 +892,115 @@ def test_frontend_reads_follow_path_join_and_path_resolve(check_dev: Any) -> Non
     }
 
 
+APP_JSX = "frontend/src/pages/App.jsx"
+APP_JSX_URL_READERS = (
+    "frontend/src/lib/appHooks.test.mjs",
+    "frontend/src/lib/chatThreads.test.mjs",
+    "frontend/src/lib/viewPreload.test.mjs",
+)
+TICKET_BOARD_CSS = "frontend/src/components/TicketBoard.css"
+TICKET_BOARD_CONTRAST = "frontend/src/lib/ticketBoardContrast.test.mjs"
+
+
+def test_changing_app_jsx_selects_the_tests_that_read_it_by_import_meta_url(
+    check_dev: Any, tmp_path: Path
+) -> None:
+    readers = {test: (ROOT / test).read_text(encoding="utf-8") for test in APP_JSX_URL_READERS}
+    files = {
+        APP_JSX: "",
+        **readers,
+        # Not reads of App.jsx: a URL that isn't relative to the test's module, and
+        # another file in the same folder.
+        "frontend/src/lib/cwd.test.mjs": 'fs.readFileSync(new URL("../pages/App.jsx", base));\n',
+        "frontend/src/lib/other.test.mjs": (
+            'fs.readFileSync(new URL("../pages/Other.jsx", import.meta.url));\n'
+        ),
+    }
+    repo = _frontend_repo(tmp_path, files, [APP_JSX])
+    check = check_dev.frontend_tests_check(repo, "base", "node")
+    assert check.outcome is None
+    assert _frontend_selected(check) == [
+        test.removeprefix("frontend/") for test in sorted(APP_JSX_URL_READERS)
+    ]
+    # The real tree reads App.jsx the same way.
+    assert set(APP_JSX_URL_READERS) <= set(check_dev.frontend_tests_importing(ROOT, {APP_JSX}))
+
+
+def test_changing_ticket_board_css_selects_its_contrast_test(
+    check_dev: Any, tmp_path: Path
+) -> None:
+    files = {
+        TICKET_BOARD_CSS: "",
+        TICKET_BOARD_CONTRAST: (ROOT / TICKET_BOARD_CONTRAST).read_text(encoding="utf-8"),
+    }
+    repo = _frontend_repo(tmp_path, files, [TICKET_BOARD_CSS])
+    check = check_dev.frontend_tests_check(repo, "base", "node")
+    assert _frontend_selected(check) == ["src/lib/ticketBoardContrast.test.mjs"]
+    real = check_dev.frontend_tests_importing(ROOT, {TICKET_BOARD_CSS})
+    assert TICKET_BOARD_CONTRAST in real
+
+
+def test_a_template_url_with_a_folder_prefix_reads_every_file_in_that_folder(
+    check_dev: Any, tmp_path: Path
+) -> None:
+    files = {
+        "frontend/src/components/ChatPane.jsx": "",
+        "frontend/src/components/rem/RemCard.jsx": "",
+        "frontend/src/lib/components.test.mjs": (
+            "fs.readFileSync(new URL(`../components/${file}`, import.meta.url));\n"
+        ),
+        "frontend/src/lib/own.test.mjs": (
+            "readFileSync(new URL(`./${file}`, import.meta.url), 'utf8');\n"
+        ),
+    }
+    repo = _frontend_repo(tmp_path, files, ["frontend/src/components/ChatPane.jsx"])
+    check = check_dev.frontend_tests_check(repo, "base", "node")
+    assert _frontend_selected(check) == ["src/lib/components.test.mjs"]
+
+    # A file in a subfolder isn't in the folder the template names.
+    git(repo, "branch", "deep-base")
+    (repo / "frontend/src/components/rem/RemCard.jsx").write_text("// edited\n")
+    git(repo, "commit", "-q", "-am", "edit")
+    result = check_dev.run_check(check_dev.frontend_tests_check(repo, "deep-base"), repo, {})
+    assert result.skip_reason is not None and "no frontend test file" in result.skip_reason
+
+    # The real chatThreads test reads the components folder this way.
+    real = check_dev.frontend_tests_importing(ROOT, {"frontend/src/components/ChatPane.jsx"})
+    assert "frontend/src/lib/chatThreads.test.mjs" in real
+
+
+def test_frontend_reads_follow_read_file_sync_of_an_import_meta_url(check_dev: Any) -> None:
+    test_file = "frontend/src/lib/x.test.mjs"
+    source = "\n".join(
+        [
+            'fs.readFileSync(new URL("../pages/App.jsx", import.meta.url), "utf8")',
+            "readFileSync(new URL('./store.js?raw#top', import.meta.url))",
+            "fs.readFileSync( new URL( `../components/TicketBoard.css` , import.meta.url ) )",
+            "fs.readFileSync(new URL(`../components/${file}`, import.meta.url))",
+            "fs.readFileSync(new URL(`./${file}`, import.meta.url))",
+            'fs.readFileSync(new URL("../../../tests/fixtures/a.json", import.meta.url))',
+            # Not reads with a fixed path: no fixed folder, a URL with a scheme, an
+            # absolute path, another base and a URL that's built but not read here.
+            "fs.readFileSync(new URL(`${file}.js`, import.meta.url))",
+            'fs.readFileSync(new URL("file:///etc/passwd", import.meta.url))',
+            'fs.readFileSync(new URL("/etc/passwd", import.meta.url))',
+            'fs.readFileSync(new URL("./base.js", base))',
+            'const COMPONENTS = new URL("../components/", import.meta.url);',
+            # Outside a template, ${ is plain text.
+            'fs.readFileSync(new URL("./a${b}.js", import.meta.url))',
+        ]
+    )
+    assert check_dev.frontend_reads(test_file, source) == {
+        "frontend/src/pages/App.jsx",
+        "frontend/src/lib/store.js",
+        "frontend/src/components/TicketBoard.css",
+        "frontend/src/components/",
+        "frontend/src/lib/",
+        "tests/fixtures/a.json",
+        "frontend/src/lib/a${b}.js",
+    }
+
+
 def test_adding_a_file_where_a_guard_reads_selects_the_guard(
     check_dev: Any, tmp_path: Path
 ) -> None:
@@ -1033,3 +1176,30 @@ def test_find_node_uses_the_nvmrc_version_when_nvm_has_it(check_dev: Any, tmp_pa
     node.write_text("")
     assert check_dev.find_node(tmp_path, env) == str(node)
     assert check_dev.find_node(tmp_path / "no-checkout", env) == "node"
+
+
+def test_checks_run_with_the_nvmrc_node_first_on_path(check_dev: Any, tmp_path: Path) -> None:
+    (tmp_path / ".nvmrc").write_text("22.23.4\n")
+    node = tmp_path / "nvm/versions/node/v22.23.4/bin/node"
+    node.parent.mkdir(parents=True)
+    node.write_text("")
+    base = {"NVM_DIR": str(tmp_path / "nvm"), "PATH": os.pathsep.join(["/nvm/v20/bin", "/usr/bin"])}
+
+    env = check_dev.check_env(tmp_path, base)
+
+    assert env["PATH"].split(os.pathsep) == [str(node.parent), "/nvm/v20/bin", "/usr/bin"]
+    assert base["PATH"] == os.pathsep.join(["/nvm/v20/bin", "/usr/bin"])
+
+
+def test_checks_keep_path_without_the_nvmrc_node(check_dev: Any, tmp_path: Path) -> None:
+    (tmp_path / ".nvmrc").write_text("22.23.4\n")
+    base = {"NVM_DIR": str(tmp_path / "nvm"), "PATH": "/usr/bin", "FORCE_COLOR": "1"}
+
+    env = check_dev.check_env(tmp_path, base)
+
+    assert env["PATH"] == "/usr/bin"
+    assert "FORCE_COLOR" not in env
+    assert env["NO_COLOR"] == "1"
+    assert env["PYTHONPATH"] == str(tmp_path / "src")
+    bare = check_dev.check_env(tmp_path, {"NVM_DIR": str(tmp_path / "nvm")})
+    assert "PATH" not in bare

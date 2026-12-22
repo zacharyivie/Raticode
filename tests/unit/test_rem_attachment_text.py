@@ -82,10 +82,23 @@ def test_html_reads_as_text_with_headings_lists_and_table_rows():
     )
     assert text.startswith("Title: Plan\n\n## 01 Steps")
     assert "color:red" not in text and "alert" not in text and "Chart caption" not in text
-    assert "- First\n- Second bold" in text
-    assert "See the page (https://example.com/x) and top." in text
+    assert "- First\n- Second **bold**" in text
+    assert "See [the page](https://example.com/x) and top." in text
     assert "| A | B |\n| --- | --- |\n| 1 \\| 2 | three words |" in text
-    assert "  indented\n    code" in text
+    assert "```\n  indented\n    code\n```" in text
+
+
+def test_html_keeps_the_whole_page_with_its_chrome_and_images():
+    text = html_to_text(
+        "<html><body><header>Report header</header><nav>Contents</nav>"
+        "<main><p><b>Ledger</b>13 Nov <img alt=' A  chart '></p></main>"
+        "<aside>Side note</aside><footer>Made by Raticode</footer>"
+        "<template>Template text</template></body></html>"
+    )
+    assert text == (
+        "Report header\n\nContents\n\n**Ledger** 13 Nov [image: A chart]\n\n"
+        "Side note\n\nMade by Raticode"
+    )
 
 
 def test_an_html_report_sent_as_text_plain_is_read_in_full(tmp_path: Path):
@@ -99,7 +112,7 @@ def test_an_html_report_sent_as_text_plain_is_read_in_full(tmp_path: Path):
     assert described["text_chars"] == len(described["text"]) < ATTACHMENT_TEXT_LIMIT
     text = described["text"]
     assert text.startswith("Title: Rem token efficiency\n\n# Where Rem's tokens go")
-    assert "Code measured dev = test" in text
+    assert "**Code measured** dev = test" in text
     assert "## 05 The proposals" in text
     assert "| G · Proposal G | ~8k chars | △ Planned · riskier |" in text
     assert ".card{" not in text and "secret" not in text

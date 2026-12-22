@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; img-src data:">
+<title>RT Computer Use</title>
+<!-- computer-overlay.js reads window.computerOverlay from computer-overlay-preload.cjs.
+     Images come only as data: addresses the main process loaded through the backend. -->
+<style>
+  html, body { margin: 0; background: transparent; overflow: hidden; font: 13px/1.35 system-ui, "Segoe UI", Roboto, sans-serif; user-select: none; color: #f4f4f5; }
+  .bar { box-sizing: border-box; margin: 4px; border-radius: 16px; background: rgba(24, 24, 27, .95); border: 1px solid rgba(255, 255, 255, .16);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, .4); padding: 8px 8px 8px 14px; }
+  .row { display: flex; align-items: center; gap: 10px; min-height: 38px; }
+  .dot { flex: none; width: 11px; height: 11px; border-radius: 50%; background: #22d3ee; animation: pulse 1.4s ease-in-out infinite; }
+  [data-paused="true"] .dot { background: #f59e0b; animation: none; }
+  [data-waiting="true"] .dot { background: #a78bfa; }
+  /* Live voice's microphone delivers no sound: amber, still, beside the words that say so. */
+  [data-mic="problem"] .dot { background: #f59e0b; animation: none; }
+  [data-mic="problem"] #who { color: #fbbf24; font-weight: 600; }
+  /* Muted live voice: a still gray dot and a struck-through microphone. */
+  [data-muted="true"] .dot { background: #71717a; animation: none; }
+  [data-muted="true"] #who { color: #fca5a5; font-weight: 600; }
+  .text { flex: 1; min-width: 0; }
+  .title { font-size: 11px; letter-spacing: .02em; color: #a1a1aa; }
+  .status { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .hint { font-size: 11px; color: #fbbf24; }
+  button { flex: none; font: inherit; font-size: 12px; color: #f4f4f5; background: rgba(255, 255, 255, .1); border: 1px solid rgba(255, 255, 255, .2);
+    border-radius: 12px; padding: 5px 12px; cursor: pointer; }
+  button:hover { background: rgba(255, 255, 255, .2); }
+  button:focus-visible { outline: 2px solid #22d3ee; outline-offset: 1px; }
+  button.stop { background: #b91c1c; border-color: #ef4444; font-weight: 600; }
+  button.stop:hover { background: #dc2626; }
+  button.allow { background: #15803d; border-color: #22c55e; }
+  button.mic, button.icon { display: grid; place-items: center; width: 34px; height: 30px; padding: 0; }
+  button.icon svg { width: 14px; height: 14px; fill: currentColor; stroke: none; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  button.mic svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  button.mic .off, button.mic[aria-pressed="true"] .on { display: none; }
+  button.mic[aria-pressed="true"] .off { display: block; }
+  button.mic[aria-pressed="true"] { color: #fecaca; background: rgba(239, 68, 68, .22); border-color: #f87171; }
+  button.mic[aria-pressed="true"]:hover { background: rgba(239, 68, 68, .34); }
+  button[hidden], .approvals:empty, .bar[hidden], .hint[hidden] { display: none; }
+  .message { display: flex; align-items: flex-start; gap: 4px; margin: 6px 0 3px 21px; }
+  .message[hidden] { display: none; }
+  .reply { flex: 1; min-width: 0; max-height: 240px; overflow: auto; overflow-wrap: anywhere; line-height: 1.5; padding-right: 6px;
+    scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, .25) transparent; user-select: text; }
+  .reply[data-failed="true"] { color: #fda4af; }
+  /* Live voice's instruction queue: one quiet line until the user opens it. */
+  .queue { margin: 2px 5px 0 21px; }
+  .queue[hidden], .queue-list[hidden] { display: none; }
+  button.queue-toggle { display: flex; align-items: center; gap: 6px; max-width: 100%; padding: 3px 8px 3px 4px; margin-left: -4px;
+    background: none; border-color: transparent; border-radius: 8px; color: #a1a1aa; font-size: 12px; }
+  button.queue-toggle:hover { background: rgba(255, 255, 255, .08); color: #e4e4e7; }
+  .chevron { flex: none; width: 0; height: 0; border-style: solid; border-width: 4px 0 4px 6px; border-color: transparent transparent transparent currentColor;
+    transition: transform .12s ease-out; }
+  [aria-expanded="true"] > .chevron { transform: rotate(90deg); }
+  .queue-list { margin: 4px 0 2px; padding: 0 4px 0 0; list-style: none; counter-reset: step; max-height: 132px; overflow: auto; display: grid; gap: 4px; }
+  .queue-list li { counter-increment: step; display: flex; gap: 8px; align-items: baseline; color: #d4d4d8; overflow-wrap: anywhere; }
+  .queue-list li::before { content: counter(step); flex: none; min-width: 14px; text-align: right; font-size: 11px; color: #71717a; font-variant-numeric: tabular-nums; }
+  .queue-list li[data-state="running"] { color: #f4f4f5; }
+  .now { flex: none; font-size: 10px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: #082f49; background: #22d3ee; border-radius: 6px; padding: 1px 5px; }
+  .queue-list .empty { color: #a1a1aa; }
+  .queue-list .empty::before { content: none; }
+  button.dismiss { width: 20px; height: 20px; padding: 0; border-radius: 50%; border-color: transparent; background: transparent;
+    color: #a1a1aa; font-size: 15px; line-height: 18px; }
+  button.dismiss:hover { background: rgba(255, 255, 255, .14); color: #f4f4f5; }
+  .approvals { margin-top: 8px; display: grid; gap: 6px; max-height: 120px; overflow: auto; }
+  .approval { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 10px; background: rgba(255, 255, 255, .07); }
+  .approval.warning { background: #422f18; color: #fde6bc; border: 1px solid #966525; }
+  .warning button.allow { color: #ffedc9; background: #593915; border-color: #e9ad50; }
+  .approval p { flex: 1; margin: 0; min-width: 0; overflow-wrap: anywhere; }
+  .approval-words { flex: 1; min-width: 0; display: grid; gap: 3px; }
+  .approval-words p { flex: none; }
+  .approval-note { font-size: 12px; line-height: 1.4; color: #c7d2fe; }
+  .approvals[data-first-use="true"] { max-height: 230px; margin: 4px 6px 6px 21px; }
+  .approvals[data-first-use="true"] .approval { flex-wrap: wrap; padding: 0; background: none; }
+  .approvals[data-first-use="true"] p { flex: 0 0 100%; line-height: 1.5; color: #e4e4e7; margin-bottom: 5px; }
+  button.preferred { background: #22d3ee; border-color: transparent; color: #082f49; font-weight: 600; }
+  button.preferred:hover { background: #67e8f9; }
+  .mark, .arrow { position: absolute; }
+  .arrow { inset: 0; width: 100%; height: 100%; }
+  .ring { position: absolute; transform: translate(-50%, -50%); box-sizing: border-box; width: 72px; height: 72px; border-radius: 50%; border: 4px solid #22d3ee; box-shadow: 0 0 0 3px rgba(8, 47, 73, .55);
+    animation: grow .5s ease-out; }
+  /* The click ring can be gone before the teaching mark's fade-in finishes. */
+  [data-kind="pointer"] .ring { border-width: 3px; animation: none; }
+  [data-kind="arrow"] .ring, .mark:not([data-kind="arrow"]) .arrow { display: none; }
+  .arrow { fill: #f472b6; stroke: #521635; stroke-width: 3; stroke-linejoin: round; }
+  .label { position: absolute; box-sizing: border-box; width: max-content; overflow-wrap: anywhere; text-wrap: balance;
+    padding: 4px 8px; border-radius: 8px; background: rgba(24, 24, 27, .95); font-weight: 600; font-size: 12px; }
+  .label:empty { display: none; }
+  /* Rem's reply as Markdown (computer-overlay-markdown.js). */
+  .reply > :first-child { margin-top: 0; }
+  .reply > :last-child { margin-bottom: 0; }
+  .reply p, .reply ul, .reply ol, .reply pre, .reply blockquote, .reply .table, .reply hr { margin: 0 0 7px; }
+  .reply .heading { font-weight: 700; color: #fafafa; margin: 10px 0 4px; line-height: 1.3; }
+  .reply .h1 { font-size: 16px; }
+  .reply .h2 { font-size: 15px; }
+  .reply .h3 { font-size: 14px; }
+  .reply .h4, .reply .h5, .reply .h6 { font-size: 13px; color: #e4e4e7; }
+  .reply ul, .reply ol { padding-left: 20px; }
+  .reply li { margin: 2px 0; padding-left: 2px; }
+  .reply li > p { margin: 0; }
+  .reply li > ul, .reply li > ol { margin: 2px 0 0; }
+  .reply ul > li::marker { color: #22d3ee; }
+  .reply ol > li::marker { color: #a1a1aa; font-variant-numeric: tabular-nums; }
+  .reply strong { color: #fafafa; }
+  .reply del { color: #a1a1aa; }
+  .reply a { color: #67e8f9; text-decoration: underline; text-decoration-color: rgba(103, 232, 249, .4); text-underline-offset: 2px; cursor: pointer; }
+  .reply a:hover { text-decoration-color: currentColor; }
+  .reply a:focus-visible { outline: 2px solid #22d3ee; outline-offset: 1px; border-radius: 3px; }
+  .reply code { font: 12px/1.45 ui-monospace, "JetBrains Mono", "DejaVu Sans Mono", monospace; background: rgba(255, 255, 255, .09);
+    border-radius: 5px; padding: 1px 5px; }
+  .reply pre { background: rgba(0, 0, 0, .35); border: 1px solid rgba(255, 255, 255, .1); border-radius: 8px; padding: 7px 9px;
+    max-height: 150px; overflow: auto; white-space: pre; overflow-wrap: normal; }
+  .reply pre code { background: none; padding: 0; }
+  .reply blockquote { border-left: 3px solid rgba(34, 211, 238, .55); padding: 1px 0 1px 10px; color: #d4d4d8; }
+  .reply hr { border: 0; border-top: 1px solid rgba(255, 255, 255, .14); }
+  .reply .table { overflow-x: auto; }
+  .reply table { border-collapse: collapse; font-size: 12px; min-width: 60%; }
+  .reply th, .reply td { border: 1px solid rgba(255, 255, 255, .14); padding: 3px 8px; text-align: left; vertical-align: top; }
+  .reply th { background: rgba(255, 255, 255, .06); font-weight: 600; }
+  button.media-load { display: block; max-width: 100%; margin: 2px 0; text-align: left; overflow-wrap: anywhere;
+    font-size: 12px; line-height: 1.4; color: #d4d4d8; border-style: dashed; border-radius: 8px; padding: 5px 10px; }
+  button.media-load:disabled { cursor: progress; opacity: .7; }
+  .reply a.picture { display: inline-block; max-width: 100%; margin: 2px 0; text-decoration: none; }
+  .reply a.picture img { display: block; max-width: 100%; max-height: 180px; border-radius: 8px; object-fit: contain; background: rgba(255, 255, 255, .04); }
+  .reply a.video { display: flex; gap: 10px; align-items: center; margin: 6px 0 2px; padding: 6px; border-radius: 10px; text-decoration: none;
+    color: inherit; background: rgba(255, 255, 255, .06); border: 1px solid rgba(255, 255, 255, .1); }
+  .reply a.video:hover { background: rgba(255, 255, 255, .11); }
+  .thumb { position: relative; flex: none; width: 112px; height: 63px; border-radius: 6px; overflow: hidden; background: #27272a; }
+  .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .play { position: absolute; left: 50%; top: 50%; width: 28px; height: 20px; margin: -10px 0 0 -14px; border-radius: 6px; background: rgba(220, 38, 38, .92); }
+  .play::after { content: ""; position: absolute; left: 11px; top: 5px; border-style: solid; border-width: 5px 0 5px 8px; border-color: transparent transparent transparent #fff; }
+  .video-text { display: grid; gap: 2px; min-width: 0; }
+  .video-title { font-weight: 600; color: #f4f4f5; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .video-site { font-size: 11px; color: #a1a1aa; }
+  /* Rem's drawings: computer-overlay.js paints them on this canvas. */
+  #drawing { position: fixed; left: 0; top: 0; }
+  #drawing[hidden] { display: none; }
+  @keyframes pulse { 50% { opacity: .35; } }
+  @keyframes grow { from { opacity: .3; } }
+  @media (prefers-reduced-motion: reduce) { .dot, .ring { animation: none !important; } .chevron { transition: none; } }
+</style>
+</head>
+<body>
+  <div class="bar" id="bar" hidden>
+    <div class="row">
+      <span class="dot" aria-hidden="true"></span>
+      <div class="text" role="status" aria-live="polite">
+        <div class="title">RT Computer Use · <span id="who">Rem</span></div>
+        <div class="status" id="status">Rem is using your computer.</div>
+        <div class="hint" id="hint" hidden></div>
+        <div class="hint" id="watching" hidden>Your phone is watching the screen.</div>
+      </div>
+      <button type="button" id="thread" hidden>View thread</button>
+      <button type="button" class="icon" id="pause" title="Pause Rem (or say “pause”)" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg><span class="sr-only">Pause</span></button>
+      <button type="button" id="resume" hidden>Resume</button>
+      <button type="button" class="mic" id="mute" aria-label="Mute microphone" aria-pressed="false" title="Mute (M in Raticode)" hidden>
+        <svg class="on" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></svg>
+        <svg class="off" viewBox="0 0 24 24" aria-hidden="true"><path d="m2 2 20 20"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><path d="M12 19v3"/></svg>
+      </button>
+      <button type="button" class="stop" id="stop" title="Stop Rem (Esc Esc)">Stop</button>
+    </div>
+    <div class="queue" id="queue" hidden>
+      <button type="button" class="queue-toggle" id="queue-toggle" aria-expanded="false" aria-controls="queue-list">
+        <span class="chevron" aria-hidden="true"></span><span id="queue-summary">Queue</span>
+      </button>
+      <ol class="queue-list" id="queue-list" aria-label="Instruction queue" hidden></ol>
+    </div>
+    <div class="message" id="message" hidden>
+      <div class="reply" id="reply" role="status" dir="auto"></div>
+      <button type="button" class="dismiss" id="dismiss" title="Dismiss" aria-label="Dismiss message">&times;</button>
+    </div>
+    <div class="approvals" id="approvals" aria-label="Waiting for your OK"></div>
+  </div>
+  <div id="marks"></div>
+  <canvas id="drawing" aria-hidden="true" hidden></canvas>
+  <template id="mark">
+    <div class="mark">
+      <div class="ring" aria-hidden="true"></div>
+      <svg class="arrow" aria-hidden="true"><polygon></polygon></svg>
+      <div class="label"></div>
+    </div>
+  </template>
+  <script src="computer-overlay-markdown.js"></script>
+  <script src="computer-overlay.js"></script>
+</body>
+</html>

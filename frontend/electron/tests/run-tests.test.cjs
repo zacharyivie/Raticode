@@ -25,7 +25,7 @@ test("npm test uses the runner and test:serial keeps the one-process command for
   const scripts = JSON.parse(fs.readFileSync(path.join(frontend, "package.json"), "utf8")).scripts;
   assert.equal(scripts.test, "node electron/tests/run-tests.cjs");
   assert.match(scripts["test:serial"], /--experimental-test-isolation=none/);
-  for (const pattern of ["src/pages/App.test.mjs", "src/lib/*.test.mjs", "electron/tests/*.test.cjs", "electron/git-efficiency.test.cjs"]) {
+  for (const pattern of ["src/pages/App.test.mjs", "src/lib/*.test.mjs", "src/components/*.test.mjs", "electron/tests/*.test.cjs", "electron/git-efficiency.test.cjs"]) {
     assert.ok(scripts["test:serial"].includes(pattern), pattern);
   }
 });

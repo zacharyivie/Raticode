@@ -18,11 +18,19 @@ import mimetypes
 import os
 import re
 import stat
+import threading
 import time
-from functools import lru_cache
+from collections import OrderedDict
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import cache, lru_cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
+
+if TYPE_CHECKING:
+    from gofer.ui.rem_home import SensitivePlaces
 
 # A path starts at "/" or "~/" after a space, an opening bracket or quote, or Markdown
 # emphasis. A "/" after a letter, ":" or "/" belongs to a word or a web address.
@@ -36,6 +44,8 @@ _CANDIDATES = 48
 _CHECKS = 400
 # Existence is re-checked at most this often for the same text.
 _FRESH_SECONDS = 30
+# Linked files' resolved real paths kept across those periods, at most this many.
+_RESOLVED_MAX = 4096
 _LINE_SUFFIX = re.compile(r"(\.[^:/?#]+):[1-9]\d*(?::[1-9]\d*)?$")
 _SCHEME = re.compile(r"^[a-z][a-z\d+.-]*:", re.IGNORECASE)
 _WINDOWS_DRIVE = re.compile(r"^[a-z]:[\\/]", re.IGNORECASE)
@@ -285,6 +295,32 @@ def _is_file(candidate: str) -> bool:
         return False
 
 
+_batch_places: ContextVar[Callable[[Path | None], SensitivePlaces] | None] = ContextVar(
+    "linked_file_places", default=None
+)
+
+
+@contextmanager
+def linked_file_batch() -> Iterator[None]:
+    """Read protected folders once, only if a message misses the link cache and has a file.
+
+    Inside a batch that is already open this keeps that one, so a request that reads
+    several lists of messages (a chat window and its reply groups) builds them once.
+    """
+    from gofer.ui.rem_home import SensitivePlaces
+
+    if _batch_places.get() is not None:
+        yield
+        return
+    # Keep the batch out of _linked's cache key. Concurrent requests get their own.
+    token = _batch_places.set(cache(SensitivePlaces.build))
+    try:
+        yield
+    finally:
+        _batch_places.reset(token)
+
+
+@linked_file_batch()
 def with_file_mentions(
     messages: list[dict[str, Any]], data_dir: Path | None = None
 ) -> list[dict[str, Any]]:
@@ -311,6 +347,22 @@ def with_file_mentions(
     return result
 
 
+def _worker_reply(message: dict[str, Any]) -> bool:
+    return message.get("role") == "assistant" and message.get("kind") != "thought"
+
+
+def thread_has_file_links(messages: list[dict[str, Any]]) -> bool:
+    """Could a worker's reply gain or lose an attachment without a transcript edit?"""
+    return any(
+        os.path.isabs(path)
+        for message in messages
+        if _worker_reply(message)
+        for match in _MARKDOWN_LINK.finditer(_message_text(message))
+        for path in link_paths(match[1])
+    )
+
+
+@linked_file_batch()
 def with_thread_linked_files(
     messages: list[dict[str, Any]], data_dir: Path | None = None
 ) -> list[dict[str, Any]]:
@@ -321,11 +373,7 @@ def with_thread_linked_files(
     """
     result = []
     for message in messages:
-        linked = (
-            message_linked_files(message, data_dir)
-            if message.get("role") == "assistant" and message.get("kind") != "thought"
-            else []
-        )
+        linked = message_linked_files(message, data_dir) if _worker_reply(message) else []
         result.append({**message, "linked_files": linked} if linked else message)
     return result
 
@@ -392,18 +440,38 @@ def linked_files(
     more (rem_ui_review.worker_screenshots).
     """
     period = int(time.monotonic() // _FRESH_SECONDS)
-    found = _linked(text, str(data_dir) if data_dir else "", period, limit)
+    found, _ = _linked(text, str(data_dir) if data_dir else "", period, limit)
     return [dict(item) for item in found if dict(item)["path"] not in skip][:limit]
+
+
+def held_back_files(text: str, data_dir: Path | None, *, limit: int) -> list[str]:
+    """The files ``text`` links to that the sensitive-file rule held back, in order.
+
+    These are the links ``linked_files`` leaves without an attachment: existing regular
+    files in a credential store, with a secret-looking name or in Raticode's data folder.
+    The screenshot review reads them to tell a worker that its screenshots are in a place
+    Raticode can't attach, rather than that it never linked them
+    (rem_ui_review.collect_screenshots). Each is the path as the link writes it.
+    """
+    period = int(time.monotonic() // _FRESH_SECONDS)
+    _, held = _linked(text, str(data_dir) if data_dir else "", period, limit)
+    return list(held)[:limit]
 
 
 @lru_cache(maxsize=2048)
 def _linked(
     text: str, data_dir: str, _period: int, limit: int = LINKED_FILES_MAX
-) -> tuple[tuple[tuple[str, Any], ...], ...]:
-    from gofer.ui.rem_home import sensitive_path
+) -> tuple[tuple[tuple[tuple[str, Any], ...], ...], tuple[str, ...]]:
+    """The files ``text`` links to that may show as attachments, and the linked files the
+    sensitive-file rule holds back (held_back_files), each in order."""
+    from gofer.ui.rem_home import SensitivePlaces, sensitive_path
 
     found: list[tuple[tuple[str, Any], ...]] = []
+    held: list[str] = []
     seen: set[str] = set()
+    # A single message read outside a batch still shares one lookup across its links.
+    places: SensitivePlaces | None = None
+    data = Path(data_dir) if data_dir else None
     for match in _MARKDOWN_LINK.finditer(text):
         written = match[1]
         href = written[1:-1].strip() if written.startswith("<") else written
@@ -418,7 +486,12 @@ def _linked(
             if path in seen or not stat.S_ISREG(info.st_mode):
                 break
             seen.add(path)
-            if sensitive_path(Path(path).resolve(), Path(data_dir) if data_dir else None):
+            if places is None:
+                build = _batch_places.get() or SensitivePlaces.build
+                places = build(data)
+            if sensitive_path(_real_path(path, info), data, places=places):
+                if len(held) < limit:
+                    held.append(path)
                 break
             name = os.path.basename(path)
             found.append(
@@ -434,7 +507,41 @@ def _linked(
             break
         if len(found) >= limit * 2:
             break
-    return tuple(found)
+    return tuple(found), tuple(held)
+
+
+_resolved: OrderedDict[tuple[str, int, int, int], Path] = OrderedDict()
+_resolved_lock = threading.Lock()
+
+
+def _real_path(path: str, info: os.stat_result) -> Path:
+    """``Path(path).resolve()``, kept while ``path`` reaches the same unchanged file.
+
+    ``info`` is ``os.lstat(path)``. A symlinked parent pointed elsewhere reaches another
+    inode, and a new hard link or a rename changes the inode's ctime, so either is
+    resolved again. A kept path that no longer names that inode (a parent folder moved
+    and a link pointed after it) is resolved again too. Whether the real path is
+    protected is still asked each time, with the batch's protected places.
+    """
+    key = (path, info.st_dev, info.st_ino, info.st_ctime_ns)
+    with _resolved_lock:
+        real = _resolved.get(key)
+        if real is not None:
+            _resolved.move_to_end(key)
+    if real is not None:
+        try:
+            kept = os.lstat(real)
+        except (OSError, ValueError):
+            kept = None
+        if kept is not None and (kept.st_dev, kept.st_ino) == (info.st_dev, info.st_ino):
+            return real
+    real = Path(path).resolve()
+    with _resolved_lock:
+        _resolved[key] = real
+        _resolved.move_to_end(key)
+        while len(_resolved) > _RESOLVED_MAX:
+            _resolved.popitem(last=False)
+    return real
 
 
 def shown_paths(message: dict[str, Any]) -> frozenset[str]:

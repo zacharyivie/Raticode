@@ -91,6 +91,7 @@ from pathlib import Path
 from typing import Any
 
 from gofer.devices.desktop_control import Refused
+from gofer.utils.duration_text import format_run_time
 
 logger = logging.getLogger(__name__)
 
@@ -191,15 +192,6 @@ def _same(path: str | Path) -> str:
 
 def _count(number: int, noun: str) -> str:
     return f"{number} {noun}{'' if number == 1 else 's'}"
-
-
-def _duration(seconds: float) -> str:
-    whole = round(seconds)
-    if whole < 60:
-        return f"{whole} s"
-    if whole < 3600:
-        return f"{whole // 60} min {whole % 60} s"
-    return f"{whole // 3600} h {whole % 3600 // 60} min"
 
 
 def _compile(registered: Any, base: Path) -> dict[str, Any] | None:
@@ -584,8 +576,6 @@ def _gather_triggers(entrypoint: Path, base: Path) -> dict[str, Any]:
 
 def _time_limit_text(seconds: int | None) -> str:
     """A trigger's Time limit as the phone shows it."""
-    from gofer.rattish.trigger_defaults import format_run_time
-
     return f"Time limit: {format_run_time(seconds)}" if seconds else "No time limit"
 
 
@@ -1031,7 +1021,7 @@ class PhoneWorkflows:
         elif status == "running":
             summary = "Running"
         else:
-            summary = f"Took {_duration(seconds)}"
+            summary = f"Took {format_run_time(round(seconds))}"
         return {
             "run_id": _text(run.get("id"), 128),
             "status": status,

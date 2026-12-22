@@ -1,5 +1,8 @@
 package dev.raticode.mobile.live
 
+import dev.raticode.mobile.protocol.integer
+import dev.raticode.mobile.protocol.string
+import dev.raticode.mobile.protocol.uuid
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -89,20 +92,49 @@ object LiveJournal {
      * snapshot types, the received map otherwise. APPLY: the caller applies the payload and commits [next]. SKIPPED:
      * the payload failed IncomingValidation, so [next] holds the receipt and a cursor moved past it like a handled
      * event's and nothing from the payload; the caller commits [next] and keeps the connection. DUPLICATE: an event
-     * already recorded, nothing changed. Conflicting identities and out-of-order sequences still throw.
+     * already recorded, or one at or below the cursor, so already passed; nothing changed. Conflicting identities
+     * still throw.
+     *
+     * An event at or below the cursor comes back when the desktop replays from an older cursor, such as the one in a
+     * sync request this phone queued before its connection dropped. A read answer that old has left the recent
+     * window, so it can't be told from a new one by its ID. Throwing there ended the connection, the phone resent the
+     * same old request, the desktop replayed the same answer, and the phone reconnected every few seconds for good.
      */
     fun receive(next: JSONObject, event: JSONObject, id: String, sequence: Long, type: String): Receipt {
+        if (type != "sync.snapshot" && sequence <= next.optLong("cursor", -1)) return Receipt.DUPLICATE
         val readable = try { IncomingValidation.validate(event); true } catch (_: Exception) { false }
         val received = next.optJSONObject("received") ?: JSONObject().also { next.put("received", it) }
         val hash = dev.raticode.mobile.data.FileMetadata.digest(event.toString().toByteArray())
         if (type in SNAPSHOT_TYPES) { if (!recordRecent(next, id, hash)) return Receipt.DUPLICATE }
         else if (!recordReceived(received, id, hash)) return Receipt.DUPLICATE
-        require(type == "sync.snapshot" || sequence > next.optLong("cursor", -1))
         if (readable) return Receipt.APPLY
         // A handled sync.snapshot moves the cursor to its payload's through_sequence, which an unreadable one can't
         // be trusted for; the events it covers arrived before it and moved the cursor themselves.
         if (type != "sync.snapshot") next.put("cursor", sequence)
         return Receipt.SKIPPED
+    }
+
+    /**
+     * Records in [next] an event that passed [receive] but failed while it was applied, with the same receipt and cursor
+     * move as a SKIPPED one, so its resend is a duplicate. Returns false, changing nothing, when the envelope itself
+     * can't be read or the event is already recorded; the caller then ends the connection as before.
+     *
+     * Applying runs on a copy, so a failure part-way leaves nothing of the payload behind. Without this, the failed
+     * event never counted as received, the desktop sent it again after every reconnect, and it failed again.
+     */
+    fun skipUnapplied(next: JSONObject, event: JSONObject): Boolean {
+        val (id, sequence, type) = try {
+            Triple(event.uuid("id"), event.integer("sequence"), event.string("type", 40))
+        } catch (_: Exception) { return false }
+        val hash = dev.raticode.mobile.data.FileMetadata.digest(event.toString().toByteArray())
+        val recorded = try {
+            if (type in SNAPSHOT_TYPES) recordRecent(next, id, hash)
+            else recordReceived(next.optJSONObject("received") ?: JSONObject().also { next.put("received", it) }, id, hash)
+        } catch (failure: LiveStorageLimit) { throw failure }
+        catch (_: IllegalArgumentException) { false }
+        if (!recorded) return false
+        if (type != "sync.snapshot" && sequence > next.optLong("cursor", -1)) next.put("cursor", sequence)
+        return true
     }
 
     fun recordRecent(state: JSONObject, id: String, hash: String): Boolean {

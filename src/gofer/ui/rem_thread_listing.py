@@ -13,9 +13,10 @@ reads their recent runs.
 from __future__ import annotations
 
 from collections.abc import Container, Iterable
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from gofer.utils.instants import stored_instant
 
 # 25 until 1 Dec 2026, when the desktop's threads were 2.8% of a chat reply's prompt.
 DESKTOP_LISTED = 10
@@ -33,12 +34,9 @@ def stamp(value: Any) -> float:
     if isinstance(value, int | float):
         # The desktop's Date.now() style milliseconds.
         return float(value) / 1000
-    try:
-        parsed = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
-    except ValueError:
-        return float("-inf")
     # A naive time is read as UTC so it compares with aware ones.
-    return parsed.timestamp() if parsed.tzinfo else parsed.replace(tzinfo=UTC).timestamp()
+    parsed = stored_instant(str(value or ""))
+    return parsed.timestamp() if parsed else float("-inf")
 
 
 def desktop_threads(snapshot: Any) -> list[dict[str, Any]]:

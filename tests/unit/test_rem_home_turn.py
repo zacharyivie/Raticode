@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 
 import gofer
+from gofer.ui.chat_sessions import ResendRequired
 from gofer.ui.rem_home import RemHome
 from gofer.ui.rem_home_turn import TurnRunner
 from tests.unit.test_rem_home import home as home
@@ -131,6 +132,148 @@ def test_a_turn_whose_source_fails_records_the_error_and_still_clears_its_folder
     assert _transcript(home) == [("error", "provider app crashed")]
     assert not (tmp_path / "scratch").exists()
     assert not (tmp_path / "background").exists()
+
+
+def _turn_log(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.name == "gofer.ui.rem_home_turn"]
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        "This message was already sent to the provider session",
+        "The previous turn ended without a native session ID. "
+        "Edit and resend the message to start a new provider session safely.",
+    ],
+)
+def test_a_turn_its_provider_session_refuses_logs_one_warning_without_a_traceback(
+    home: RemHome, tmp_path: Path, caplog: pytest.LogCaptureFixture, refusal: str
+):
+    runner = _runner(home, tmp_path, "turn-refused")
+
+    async def refused(**kwargs: Any):
+        raise ResendRequired(refusal)
+        yield {}
+
+    home.source = refused
+    caplog.set_level(logging.DEBUG, logger="gofer")
+    emitted: list[dict[str, Any]] = []
+    runner.worker(emitted.append)
+
+    records = _turn_log(caplog)
+    [warning] = [r for r in records if r.levelno == logging.WARNING]
+    assert not [r for r in records if r.levelno >= logging.ERROR]
+    assert warning.exc_info is None
+    line = warning.getMessage()
+    assert "turn-refused" in line and "thread-1" in line and refusal in line
+    # The turn still fails the same way: the error reaches the thread and the caller.
+    assert emitted[-1] == {"type": "error", "error": refusal}
+    assert _transcript(home) == [("error", refusal)]
+
+
+def test_an_unexpected_turn_failure_still_logs_an_error_with_its_traceback(
+    home: RemHome, tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    runner = _runner(home, tmp_path, "turn-crashed")
+
+    async def broken(**kwargs: Any):
+        raise RuntimeError("provider app crashed")
+        yield {}
+
+    home.source = broken
+    caplog.set_level(logging.DEBUG, logger="gofer")
+    runner.worker(lambda event: None)
+
+    records = _turn_log(caplog)
+    [error] = [r for r in records if r.levelno >= logging.ERROR]
+    assert not [r for r in records if r.levelno == logging.WARNING]
+    assert error.exc_info and error.exc_info[0] is RuntimeError, "the traceback is kept"
+    assert "turn-crashed" in error.getMessage()
+
+
+@pytest.mark.parametrize(
+    ("role", "sandboxed"),
+    [("execute", True), ("verify", True), ("execute", False), ("verify", False)],
+)
+def test_a_turn_with_a_background_file_keeps_the_evidence_in_its_run_folder(
+    home: RemHome,
+    tmp_path: Path,
+    role: str,
+    sandboxed: bool,
+):
+    """The background file goes in the run's folder for the role, the same folder a
+    sandboxed turn uses for scratch and both roles keep screenshots in (evidence/).
+    Removing the background file at the turn's end must leave the evidence."""
+    folder = tmp_path / f"run-1-{role}"
+    evidence = folder / "evidence"
+    evidence.mkdir(parents=True)
+    (folder / "background-0123456789abcdef.json").write_text("{}")
+    (folder / "cache.txt").write_text("temp")
+    shot = evidence / "board.png"
+    shot.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+    run = {"id": "run-1", "epoch": 0, "config": {}, "recipe": {"type": "reminder"}}
+    runner = TurnRunner(
+        home,
+        run,
+        role,
+        threading.Event(),
+        identity="thread-1",
+        turn_id=f"turn-{role}-{sandboxed}",
+        config={"provider": "no-accounts-provider"},
+        messages=[{"id": "m1", "role": "user", "body": "Rem: Do it"}],
+        instructions="Follow the task contract.",
+        workflow={"remResources": {"mcpServers": []}, "remReportTheme": {"format": "html"}},
+        root=tmp_path,
+        permission=None,
+        # An unsandboxed turn has no scratch folder but may still save evidence there.
+        scratch=folder if sandboxed else None,
+        evidence=evidence if sandboxed else None,
+        background_dir=folder,
+    )
+
+    async def replaced(**kwargs: Any):
+        yield {"type": "final", "message": {"body": f"Done: [board.png](<{shot}>)"}}
+
+    home.source = replaced
+    runner.worker(lambda event: None)
+
+    assert runner.finished.is_set() and not runner.failures
+    assert shot.read_bytes().startswith(b"\x89PNG")
+    assert sorted(p.name for p in folder.iterdir()) == ["evidence"]
+
+
+def test_a_turn_with_a_background_file_and_no_evidence_removes_its_run_folder(
+    home: RemHome,
+    tmp_path: Path,
+):
+    folder = tmp_path / "run-1-verify"
+    (folder / "evidence").mkdir(parents=True)
+    (folder / "background-0123456789abcdef.json").write_text("{}")
+    run = {"id": "run-1", "epoch": 0, "config": {}, "recipe": {"type": "reminder"}}
+    runner = TurnRunner(
+        home,
+        run,
+        "verify",
+        threading.Event(),
+        identity="thread-1",
+        turn_id="turn-empty",
+        config={"provider": "no-accounts-provider"},
+        messages=[{"id": "m1", "role": "user", "body": "Rem: Do it"}],
+        instructions="Follow the task contract.",
+        workflow={"remResources": {"mcpServers": []}, "remReportTheme": {"format": "html"}},
+        root=tmp_path,
+        permission=None,
+        scratch=None,
+        evidence=None,
+        background_dir=folder,
+    )
+
+    async def replaced(**kwargs: Any):
+        yield {"type": "final", "message": {"body": "Done"}}
+
+    home.source = replaced
+    runner.worker(lambda event: None)
+    assert not folder.exists()
 
 
 def test_a_turn_keeps_its_thoughts_while_another_write_holds_rems_database(

@@ -346,18 +346,18 @@ def test_rem_home_context_searches_the_library_brain(setup, monkeypatch) -> None
     config = {"brain": {"enabled": True, "root": str(setup.vault)}, "projects": []}
 
     @contextlib.contextmanager
-    def connect():
+    def read():
         yield None
 
     store = SimpleNamespace(
-        connect=connect,
+        read=read,
         setting=lambda _db, _key: config,
         tail=lambda _n, roles=(): [{"body": "What color are the charts?"}],
     )
     setup.server.rem_home = SimpleNamespace(store=store)
     setup.server.chat_jobs = SimpleNamespace(active_snapshot=lambda: [])
     monkeypatch.setattr(GoferUiServer, "_authorize_rem_home", lambda *_a: None)
-    monkeypatch.setattr(server_module, "list_workflow_payloads", lambda _d: {"workflows": []})
+    monkeypatch.setattr(server_module, "reused_workflow_payloads", lambda _d: {"workflows": []})
     searched: list[dict[str, Any]] = []
     real = setup.library.search
 

@@ -13,6 +13,7 @@ import {
   nextCaseId,
   rattishProviderId,
   shortRevision,
+  starterInputs,
   useModelMutations,
   variantLabel,
 } from "./workflowTests.js";
@@ -33,7 +34,7 @@ const sample = {
 
 test("a case survives a round trip through the editor draft", () => {
   const draft = draftFromCase(sample);
-  assert.equal(draft.inputs, JSON.stringify({ topic: "cats" }, null, 2));
+  assert.equal(draft.otherInputs, JSON.stringify({ topic: "cats" }, null, 2));
   assert.deepEqual(draft.checks.map((check) => check.operator), ["contains", "oneOf", "missing", "", ""]);
   assert.equal(draft.checks[1].value, "[1,2]");
   assert.deepEqual(caseFromDraft(draft).case, sample);
@@ -70,15 +71,63 @@ test("editor drafts stay text until save and explain bad values", () => {
   draft.checks[1].value = "3";
   assert.match(caseFromDraft(draft).error, /needs a JSON list/);
   draft.checks[1].value = "[3]";
-  draft.inputs = "[1]";
-  assert.match(caseFromDraft(draft).error, /Inputs must be a JSON object/);
-  draft.inputs = "";
+  draft.otherInputs = "[1]";
+  assert.match(caseFromDraft(draft).error, /Other inputs must be a JSON object/);
+  draft.otherInputs = "";
   assert.deepEqual(caseFromDraft(draft).case.inputs, {});
   draft.checks[3].exitCode = "300";
   assert.match(caseFromDraft(draft).error, /exit code must be a whole number/);
   draft.checks[3].exitCode = "0";
   draft.checks[4].criteria = "  ";
   assert.match(caseFromDraft(draft).error, /describe what the model should check/);
+});
+
+const SPECS = {
+  topic: { type: "string", required: true, schema: { type: "string" } },
+  count: { type: "integer", required: false, default: 3, schema: { type: "integer", minimum: 1 } },
+  tags: { type: "array", required: false, schema: { type: "array" } },
+  note: { type: "string", required: false, schema: { type: "string" } },
+};
+
+test("declared inputs become typed fields and every other key stays in the Other inputs JSON", () => {
+  const stored = { id: "x", inputs: { tags: ["a"], old_name: "kept", topic: "cats", note: "" }, checks: [] };
+  const draft = draftFromCase(stored, SPECS);
+  assert.deepEqual(draft.inputValues, { tags: ["a"], topic: "cats", note: "" });
+  assert.deepEqual(JSON.parse(draft.otherInputs), { old_name: "kept" });
+  assert.equal(draft.showOtherInputs, true);
+  // Loading and saving changes nothing, key order and the empty string included.
+  assert.equal(JSON.stringify(caseFromDraft(draft).case), JSON.stringify(stored));
+
+  // Field drafts are typed when saved, and an emptied optional field is left out.
+  draft.inputValues = { ...draft.inputValues, count: "7", tags: '["b", "c"]' };
+  assert.deepEqual(caseFromDraft(draft).case.inputs, { tags: ["b", "c"], old_name: "kept", topic: "cats", note: "", count: 7 });
+  draft.inputValues = { ...draft.inputValues, count: "" };
+  assert.equal("count" in caseFromDraft(draft).case.inputs, false);
+
+  // Bad values are named per field, and a declared key can't hide in the JSON box.
+  draft.inputValues = { ...draft.inputValues, count: "1.5", topic: "" };
+  const refused = caseFromDraft(draft);
+  assert.deepEqual(refused.inputErrors, { count: "Enter a whole number", topic: "Required" });
+  draft.expectStatus = "failed";
+  assert.deepEqual(caseFromDraft(draft).inputErrors, { count: "Enter a whole number" }, "a failing case may leave a required input out");
+  draft.inputValues = { ...draft.inputValues, count: "2" };
+  draft.otherInputs = '{"topic": "dogs"}';
+  assert.match(caseFromDraft(draft).error, /topic has its own field/);
+});
+
+test("a new case starts from the declared defaults, and a workflow that doesn't compile keeps every input as JSON", () => {
+  assert.deepEqual(starterInputs(SPECS), { count: 3 });
+  assert.deepEqual(starterInputs(null), {});
+  const fresh = draftFromCase({ id: "case-1", inputs: starterInputs(SPECS) }, SPECS);
+  assert.equal(fresh.otherInputs, "");
+  assert.equal(fresh.showOtherInputs, false);
+  fresh.inputValues = { ...fresh.inputValues, topic: "birds" };
+  assert.deepEqual(caseFromDraft(fresh).case.inputs, { count: 3, topic: "birds" });
+
+  const uncompiled = draftFromCase({ id: "x", inputs: { topic: "cats" } }, null);
+  assert.deepEqual(uncompiled.inputValues, {});
+  assert.equal(uncompiled.showOtherInputs, true);
+  assert.deepEqual(caseFromDraft(uncompiled).case.inputs, { topic: "cats" });
 });
 
 test("case IDs must be valid and unique", () => {

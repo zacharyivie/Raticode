@@ -247,6 +247,7 @@ def test_a_rem_is_told_the_other_rems_ids_and_where_its_tickets_go(
     assert {"id": "rem", "name": "Rem"}.items() <= told["other_rems"][0].items()
     assert told["your_tickets_go_to"] == "rem"
     assert '"id":"rem"' in brief.replace(" ", "") and "assignee_id" in brief
+    assert 'Omit "assignee_id" for your own work, even when another Rem shares the project' in brief
     assert CODY in brief
 
 
@@ -416,7 +417,7 @@ def test_a_self_work_period_posts_one_report_however_often_each_rem_ticks(
     from datetime import UTC, datetime
 
     from gofer.ui import rem_self_work_windows as windows
-    from gofer.ui.rem_self_work import stored_settings
+    from gofer.ui.rem_kanban import stored_settings
 
     def reports() -> list[dict[str, Any]]:
         with home.store.read() as db:
@@ -605,6 +606,64 @@ def test_a_message_for_rem_and_another_rem_is_handed_once(
     assert user_message(home, "m6")["routed_to"] == [two_rems["ham"], "rem"]
     assert sorted(who for who, _ in two_rems["prompts"]) == ["Hamtaro", "Rem"]
     assert sorted(m["body"] for m in replies(home)) == ["Hamtaro here.", "Rem here."]
+
+
+def test_send_to_hands_your_message_to_the_rem_you_choose(
+    home: RemHome,  # noqa: F811
+    two_rems: dict[str, Any],
+) -> None:
+    from gofer.ui import rem_reply_slots as reply_slots
+    from gofer.ui.rem_home_models import RemConflict
+
+    ham = two_rems["ham"]
+    pax = home.change_rems("add", {"name": "Pax"})["added"]["id"]
+    for identity in ("m7", "m8"):
+        home.submit_message({"request_id": identity, "body": "Fix the login in auto-day-trading"})
+        answer_all(home)
+        assert user_message(home, identity)["routed_to"] == [ham]
+    assert [m["body"] for m in replies(home)] == ["Hamtaro here.", "Hamtaro here."]
+
+    # Sent to the default Rem while it is free: it starts answering it at once.
+    sent = home.send_to("m7", {"rem_id": "rem"})
+    assert sent["message"]["routed_to"] == ["rem"] and sent["message"]["sent_by_you"] is True
+    stored = user_message(home, "m7")
+    assert stored["routed_to"] == ["rem"] and stored["sent_by_you"] is True
+    assert "auto_routed" not in stored and "route_guess" not in stored
+    conversation = home.store.conversation()["conversation"]
+    assert conversation["turn_state"] == "replying" and conversation["pending"] == "m7"
+    home._reply()
+    assert [m["body"] for m in replies(home)][-1] == "Rem here."
+    # A Rem that has it, or already answered it, isn't offered it again.
+    with pytest.raises(RemConflict, match="Rem already has this message"):
+        home.send_to("m7", {"rem_id": "rem"})
+    with pytest.raises(RemConflict, match="Hamtaro has already answered this message"):
+        home.send_to("m7", {"rem_id": ham})
+
+    # Sent to Rem while it waits to read: a reply of its own beside the others.
+    home.quiet_seconds = 60
+    home.submit_message({"request_id": "w1", "body": "One more thing"})
+    assert home.store.conversation()["conversation"]["turn_state"] == "waiting"
+    home.send_to("m8", {"rem_id": "rem"})
+    with home.store.read() as db:
+        assert reply_slots.holding(db, "m8") is not None
+    with pytest.raises(RemConflict, match="hasn't read this message yet"):
+        home.send_to("w1", {"rem_id": pax})
+
+    # Sent to an added Rem: its lane answers it.
+    home.send_to("m7", {"rem_id": pax})
+    assert user_message(home, "m7")["routed_to"] == [pax]
+    with home.store.read() as db:
+        lane = home.store.setting(db, rem_routing.lane_key(pax))
+    assert lane["turn_state"] == "replying" and lane["pending"] == "m7"
+
+    with pytest.raises(ValueError, match="isn't in your Rems list"):
+        home.send_to("m7", {"rem_id": "gone-1"})
+    with pytest.raises(ValueError, match="Only a message you wrote"):
+        home.send_to(replies(home)[0]["id"], {"rem_id": pax})
+    with pytest.raises(KeyError):
+        home.send_to("missing", {"rem_id": pax})
+    with pytest.raises(ValueError, match="Unknown fields"):
+        home.send_to("m7", {"rem_id": pax, "force": True})
 
 
 def test_the_waiting_line_names_the_rems_the_unread_messages_go_to(

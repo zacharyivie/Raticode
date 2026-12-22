@@ -46,7 +46,7 @@
         "x-rattish-case-insensitive": true
       },
       "output_mapping": {"description": "Named response selectors, such as json.id or headers.etag.", "type": "object", "additionalProperties": {"type": "string"}},
-      "secret_fields": {"description": "Request field redaction declarations.", "type": "array", "items": {"type": "string"}, "uniqueItems": true},
+      "secret_fields": {"description": "Request fields to redact from the output and errors: headers.NAME, params.NAME, url, json or body.", "type": "array", "items": {"type": "string"}, "uniqueItems": true},
       "network_allowlist": {"description": "Configured network destination constraints.", "type": "array", "items": {"type": "string"}, "uniqueItems": true}
     },
     "required": ["url"],

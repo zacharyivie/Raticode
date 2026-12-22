@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, cast
 
-from gofer.core import codex_sandbox, credential_mask
+from gofer.core import codex_config_check, codex_sandbox, credential_mask
 from gofer.core.command_slots import slice_environment
 from gofer.core.commit_message_format import (
     DEFAULT_COMMIT_MESSAGE_TEMPLATE,
@@ -680,6 +680,9 @@ async def _generate_native_commit(
     command = commit_message_command(provider, model, effort, prompt, binary, directory)
     # stdin avoids OS argument size limits.
     if provider == "codex":
+        # A newer Codex refuses a setting it doesn't know; leave out the ones the draft
+        # can do without rather than stopping it (codex_config_check).
+        command = await codex_config_check.checked(command)
         command[-1] = "-"
     else:
         del command[command.index("-p") : command.index("-p") + 2]

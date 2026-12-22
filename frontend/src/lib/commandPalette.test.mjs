@@ -80,6 +80,20 @@ test("actions without keys cover settings sections, workflows, triggers and plug
   assert.equal(items.find((item) => item.label === "Go to Posts").description, "Experimental");
 });
 
+test("Search's keys are in Settings > Keybindings and the palette can clear its history", () => {
+  const next = KEYBINDING_COMMANDS.find((command) => command.id === "search.nextResult");
+  const previous = KEYBINDING_COMMANDS.find((command) => command.id === "search.previousResult");
+  assert.deepEqual([next.label, next.group, next.defaultBinding], ["Next search result", "Search", "F4"]);
+  assert.deepEqual([previous.label, previous.group, previous.defaultBinding], ["Previous search result", "Search", "Shift+F4"]);
+  assert.equal(next.scope, "search");
+  for (const id of [next.id, previous.id]) assert.deepEqual(keybindingConflictIds(DEFAULT_APP_SETTINGS, id, undefined, "Linux"), []);
+  const items = keybindingPaletteItems(DEFAULT_APP_SETTINGS, "Linux");
+  assert.equal(items.find((item) => item.commandId === "search.previousResult").keyLabel, "Shift+F4");
+  const clear = actionPaletteItems().find((item) => item.actionId === "search.clearHistory");
+  assert.equal(clear.label, "Clear search history");
+  assert.equal(rankItems([clear], "recent searches")[0]?.id, clear.id);
+});
+
 test("the palette can go to every plugin in the activity rail, and the obvious words find them", () => {
   const goTo = actionPaletteItems().filter((item) => item.group === "Go to");
   const byPlugin = new Map(goTo.map((item) => [item.pluginId, item]));

@@ -232,11 +232,15 @@ internal fun openPhoneAction(activity: Activity, action: PhoneAction, report: (S
 internal fun startPhoneAction(activity: Activity, action: PhoneAction, newTask: Boolean = false): String? =
     startSpec(activity, PhoneActions.intent(action), newTask)
 
-/** Starts what [spec] describes, trying its fallback address too. Returns a problem sentence, or null once it opened. */
-internal fun startSpec(activity: Activity, spec: PhoneIntentSpec, newTask: Boolean = false): String? {
+/**
+ * Starts what [spec] describes, trying its fallback address too. Returns a problem sentence, or null once it opened.
+ * [start] opens one intent; tests replace it to stand in for Android.
+ */
+internal fun startSpec(activity: Activity, spec: PhoneIntentSpec, newTask: Boolean = false,
+                       start: (Intent) -> Unit = activity::startActivity): String? {
     for (uri in listOfNotNull(spec.uri, spec.fallbackUri).ifEmpty { listOf(null) }) {
         val intent = spec.toIntent(uri).apply { if (newTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
-        try { activity.startActivity(intent); return null }
+        try { start(intent); return null }
         catch (_: ActivityNotFoundException) { continue }
         catch (_: SecurityException) { return BLOCKED }
     }

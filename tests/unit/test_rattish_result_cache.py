@@ -7,10 +7,12 @@ Workflow settings or ``rattish cache clear``. Test sets never use the cache.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import stat
 import sys
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -533,6 +535,37 @@ def test_a_damaged_entry_reads_as_a_miss(tmp_path: Path) -> None:
     entry.write_text("{not json", encoding="utf-8")
 
     assert cache.lookup("demo", "f" * 64, 60) is None
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
+def test_a_fifo_or_link_in_place_of_an_entry_reads_as_a_miss_without_waiting(
+    tmp_path: Path,
+) -> None:
+    """A workflow's cache folder sits in the data folder; a FIFO named like an entry
+    made the lookup wait forever for a writer, and a link is never followed."""
+    cache = ResultCache(tmp_path)
+    cache.store("demo", "a" * 64, "node", "answer", 60)
+    entry = workflow_cache_dir(tmp_path, "demo") / f"{'a' * 64}.json"
+    saved = entry.read_bytes()
+    entry.unlink()
+    os.mkfifo(entry)
+    result: list[object] = []
+    thread = threading.Thread(
+        target=lambda: result.append(cache.lookup("demo", "a" * 64, 60)), daemon=True
+    )
+    thread.start()
+    thread.join(2)
+    waiting = thread.is_alive()
+    with contextlib.suppress(OSError):
+        os.close(os.open(entry, os.O_WRONLY | os.O_NONBLOCK))
+    thread.join(5)
+    assert not waiting, "the result cache lookup waited on a FIFO"
+    assert result == [None]
+    entry.unlink()
+    elsewhere = tmp_path / "elsewhere.json"
+    elsewhere.write_bytes(saved)
+    entry.symlink_to(elsewhere)
+    assert cache.lookup("demo", "a" * 64, 60) is None
 
 
 def test_clear_removes_one_workflow_or_all(tmp_path: Path) -> None:

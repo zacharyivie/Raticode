@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import io
 import json
+import threading
+import time
 import urllib.error
+import urllib.request
+from collections.abc import Iterator
 from datetime import UTC, datetime, tzinfo
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -200,11 +205,73 @@ def test_http_reader_bounds_bytes_timeout_and_refuses_redirects(monkeypatch):
     monkeypatch.setattr(reports.time, "monotonic", lambda: 10.0)
     assert reports._get_json("https://api.openai.com/v1/test", {}, 12) == {"data": []}
     assert timeouts == [2]
-    assert (
-        handlers[0].redirect_request(None, None, 302, "", None, "https://attacker.invalid") is None
-    )
+    assert isinstance(handlers[0], reports.RejectRedirects)
     monkeypatch.setattr(reports, "MAX_RESPONSE_BYTES", 2)
     with pytest.raises(ValueError, match="size limit"):
         reports._get_json("https://api.openai.com/v1/test", {}, 12)
     with pytest.raises(TimeoutError):
         reports._get_json("https://api.openai.com/v1/test", {}, 9)
+
+
+@pytest.fixture
+def local_server(monkeypatch: Any) -> Iterator[tuple[str, list[str], dict[str, Any]]]:
+    """A loopback server whose replies each test sets; it records every path asked for."""
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setenv("NO_PROXY", "*")
+    paths: list[str] = []
+    reply: dict[str, Any] = {"status": 200, "headers": {}, "body": b"{}"}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            paths.append(self.path)
+            self.send_response(reply["status"])
+            for name, value in reply["headers"].items():
+                self.send_header(name, value)
+            self.send_header("Content-Length", str(len(reply["body"])))
+            self.end_headers()
+            self.wfile.write(reply["body"])
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}", paths, reply
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_credentialed_json_refuses_redirect_without_following_it(local_server):
+    base, paths, reply = local_server
+    reply.update(status=302, headers={"Location": f"{base}/elsewhere"})
+    request = urllib.request.Request(f"{base}/usage", headers={"Authorization": "Bearer private"})
+    with pytest.raises(urllib.error.HTTPError, match="Redirect rejected") as caught:
+        reports.credentialed_json(request, deadline=time.monotonic() + 5, limit=1000)
+    assert caught.value.code == 302
+    assert paths == ["/usage"]
+
+
+def test_credentialed_json_refuses_body_over_limit(local_server):
+    base, paths, reply = local_server
+    reply["body"] = json.dumps({"data": "x" * 200}).encode()
+    request = urllib.request.Request(f"{base}/usage")
+    with pytest.raises(ValueError, match="size limit"):
+        reports.credentialed_json(request, deadline=time.monotonic() + 5, limit=100)
+    assert reports.credentialed_json(request, deadline=time.monotonic() + 5, limit=1000) == {
+        "data": "x" * 200
+    }
+
+
+def test_credentialed_json_refuses_non_object_and_spent_deadline(local_server):
+    base, paths, reply = local_server
+    reply["body"] = b"[1, 2]"
+    request = urllib.request.Request(f"{base}/usage")
+    with pytest.raises(ValueError, match="not a JSON object"):
+        reports.credentialed_json(request, deadline=time.monotonic() + 5, limit=1000)
+    with pytest.raises(TimeoutError):
+        reports.credentialed_json(request, deadline=time.monotonic() - 1, limit=1000)
+    assert paths == ["/usage"]

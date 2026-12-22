@@ -65,6 +65,9 @@ function createBrowserAgentTabs({
       if (!found.executable || found.problem) throw new Error(found.problem || "Firefox was not found, so Raticode (gecko) can't start. Use browser: \"chromium\".");
     } else if (streamed && !streamEngines[streamed].status().available) {
       const name = engineLabel(streamed);
+      // Rem named this browser: it can pick another. Otherwise the user's
+      // default from Settings > Browser is missing, which only they can fix.
+      if (requested) throw new Error(`${name} is not installed on this computer. Retry with browser: "chromium".`);
       throw new Error(`${name} is the default browser in Settings > Browser, but it is not installed. Ask the user to install ${name} or choose Raticode (chromium) as the default browser.`);
     }
     const session = baseSession({ id: crypto.randomUUID(), owner, kind: "rem", url: "about:blank", agent: { id: agent, label, shared: false } });

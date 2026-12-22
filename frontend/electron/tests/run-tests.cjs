@@ -38,6 +38,9 @@ const FRONTEND = path.join(__dirname, "..", "..");
 // never loaded; since 16 November its Firefox part takes about 20 s.
 const SEPARATE = [
   "electron/tests/chrome-signin.test.cjs", // 36 s
+  // Held controls in a first-person arena on its own Xvfb; times reflexes, so not beside
+  // the busy unit process: 13 s.
+  "electron/tests/computer-held-arena.test.cjs",
   // Real git: 4 s alone, but 65 s inside the unit process on 5 December 2026.
   "electron/tests/git-nested-repository-actions.test.cjs",
   "electron/git-efficiency.test.cjs", // git integration: 35 s
@@ -57,10 +60,22 @@ const SEPARATE = [
   // Real git: 5 s alone, but 57 s inside the unit process when these were in App.test.mjs.
   "electron/tests/git-repositories.test.cjs",
   "electron/tests/startup-theme.test.cjs", // vite build and real Electron: 5 s
+  "electron/tests/rem-picture-editor.test.cjs", // Vite build and headless Electron
+  "electron/tests/app-hot-update.test.cjs", // Vite dev server, the real studio and headless Electron
   "electron/tests/git-preview-security.test.cjs", // 3 s
+  "electron/tests/git-call-sites.test.cjs", // real git, 15 scratch repositories: 4 s
   "electron/tests/terminal-find.test.cjs", // real Electron, xterm and search addon: 3 s
+  "electron/tests/terminal-restart.test.cjs", // real Electron and xterm: 2 s
+  "electron/tests/terminal-restore.test.cjs", // real Electron and xterm, remount and reload: 3 s
+  "electron/tests/terminal-busy-close.test.cjs", // real Electron and xterm: 2 s
   "electron/tests/terminal-links.test.cjs", // real Electron and xterm, trusted mouse input: 3 s
   "electron/tests/main-window-place.test.cjs", // real main.js on Xvfb, started three times
+  "electron/tests/computer-mark-display.test.cjs", // real Electron on Xvfb, RT Computer Use's bar and mark: 3 s
+  "electron/tests/computer-drawing-display.test.cjs", // real Electron on Xvfb, Rem's drawings: 5 s
+  "electron/tests/computer-bar.test.cjs", // real Electron on Xvfb, RT Computer Use's bar buttons
+  "electron/tests/computer-bar-markdown.test.cjs", // real Electron, Rem's reply as Markdown on RT Computer Use's bar
+  "electron/tests/computer-bar-mute.test.cjs", // real Electron, live voice's microphone button on RT Computer Use's bar
+  "electron/tests/computer-bar-question.test.cjs", // real Electron, Rem's note under a question on RT Computer Use's bar
 ];
 
 const SILENCE_MINUTES = 10;
@@ -76,6 +91,7 @@ function allTestFiles() {
   return [
     "src/pages/App.test.mjs",
     ...testsIn("src/lib", /\.test\.mjs$/),
+    ...testsIn("src/components", /\.test\.mjs$/),
     ...testsIn("electron/tests", /\.test\.cjs$/),
     "electron/git-efficiency.test.cjs",
   ];

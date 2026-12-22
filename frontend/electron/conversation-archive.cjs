@@ -241,10 +241,17 @@ function archiveConversation(root, thread, messages, { dataDir = "", deleted = f
   const indexPath = safeArchivePath(root, "index.json");
   const index = readArchiveIndex(indexPath);
   const completed = completedArchives.get(snapshotPath);
+  // The index is written last and names the journal revision its snapshot holds, so
+  // an entry that matches the snapshot proves the whole revision is on disk. Without
+  // this, every restart rewrote each thread's snapshot and the whole index once.
+  const indexed = index.threads[id];
+  const committed = indexed && !("terms" in indexed) && indexed.threadId === thread.id
+    && Number.isInteger(indexed.sequence) && indexed.sequence === previous.sequence
+    && indexed.journalBytes === previous.journalBytes && Boolean(indexed.deleted) === deleted;
   if (!records.length && !recovering && Boolean(previous.deleted) === deleted
-    && completed && completed.sequence === previous.sequence
+    && (committed || (completed && completed.sequence === previous.sequence
     && completed.journalBytes === previous.journalBytes
-    && completed.indexEntry === hash(JSON.stringify(index.threads[id] ?? null))) {
+    && completed.indexEntry === hash(JSON.stringify(indexed ?? null))))) {
     return { id, updatedAt: previous.updatedAt, warnings };
   }
 
@@ -278,7 +285,7 @@ function archiveConversation(root, thread, messages, { dataDir = "", deleted = f
   const attachments = [...new Set([...(Array.isArray(prior?.attachments) ? prior.attachments : scanAttachments(root, id)),
     ...archivedMessages.flatMap((item) => (item.attachments || []).map((attachment) => attachment.archivePath).filter(isAttachmentPath))])].sort();
   const deletedAt = snapshotDeletedAt;
-  const entry = { threadId: thread.id, title: thread.title, projectRoot: thread.projectRoot, updatedAt: thread.updatedAt || now, archivedAt: now, deleted, ...(deletedAt ? { deletedAt } : {}), messageCount: messages.length, snapshot: `threads/${id}.json`, journal: `threads/${id}.jsonl`, attachments };
+  const entry = { threadId: thread.id, title: thread.title, projectRoot: thread.projectRoot, updatedAt: thread.updatedAt || now, archivedAt: now, deleted, ...(deletedAt ? { deletedAt } : {}), messageCount: messages.length, snapshot: `threads/${id}.json`, journal: `threads/${id}.jsonl`, attachments, sequence, journalBytes };
   atomicJson(indexPath, { ...index, threads: { ...threads, [id]: entry } });
   writeReadme(root);
   completedArchives.set(snapshotPath, { sequence, journalBytes, indexEntry: hash(JSON.stringify(entry)) });

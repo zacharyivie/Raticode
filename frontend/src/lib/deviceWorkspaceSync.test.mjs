@@ -79,6 +79,45 @@ test("renderer imports model changes, phone threads and replies without duplicat
   }
 });
 
+test("a phone poll adds its threads to the thread list in one write, leaving out one deleted meanwhile", async () => {
+  const { startDeviceWorkspaceSync } = await import("./deviceWorkspaceSync.js");
+  const previousWindow = globalThis.window, previousFetch = globalThis.fetch;
+  const thread = (id, updatedAt) => ({ id, title: `Thread ${id}`, provider: "codex", model: "a", projectRoot: "/project", updatedAt });
+  const data = new Map([["gofer-flow-chat-threads", JSON.stringify([{ id: "desktop", updatedAt: "2026-01-01" }])],
+    ["gofer-flow-chat-thread-meta:desktop", JSON.stringify(thread("desktop", "2026-01-01"))]]);
+  let indexWrites = 0, writesBeforeExchange = null;
+  const storage = {
+    getItem: key => data.get(key) ?? null,
+    setItem: (key, value) => { if (key === "gofer-flow-chat-threads") indexWrites += 1; data.set(key, value); },
+    removeItem: key => data.delete(key),
+  };
+  const repository = { all: async () => [], save: async () => {} };
+  const host = new EventTarget();
+  Object.assign(host, { localStorage: storage, goferDesktop: { workspace: { pathGrantForApi: () => "grant" } } });
+  globalThis.window = host;
+  globalThis.fetch = async (_url, options = {}) => {
+    if (!options.body) return { ok: true, json: async () => ({ workspace_peers: ["paired"] }) };
+    const body = JSON.parse(options.body);
+    if (body.action === "workspace_poll") return { ok: true, json: async () => ({ threads: [
+      ...["a", "b", "c"].map((id, n) => ({ thread_id: `wire-${id}`, revision: 1, mobile_created: true, metadata: thread(id, `2026-02-0${n + 1}`), messages: [] })),
+      { thread_id: "wire-gone", revision: 1, mobile_created: true, delete_requested: true, metadata: thread("gone", "2026-03-01"), messages: [] },
+    ] }) };
+    if (body.action === "workspace_exchange") writesBeforeExchange ??= indexWrites;
+    return { ok: true, json: async () => ({ revision: body.revision, metadata: body.metadata, messages: body.messages }) };
+  };
+  let stop;
+  try {
+    await new Promise((resolve, reject) => {
+      host.addEventListener("gofer:device-sync-status", event => event.detail ? reject(new Error(event.detail)) : resolve(), { once: true });
+      stop = startDeviceWorkspaceSync({ storage, repository, interval: 60000,
+        deleteThread: async id => { data.delete(`gofer-flow-chat-thread-meta:${id}`); } });
+    });
+    assert.equal(writesBeforeExchange, 1, "the poll writes the thread list once");
+    const index = JSON.parse(data.get("gofer-flow-chat-threads"));
+    assert.deepEqual(index.map(entry => entry.id), ["c", "b", "a", "desktop"], "newest first, without the deleted thread");
+  } finally { stop?.(); globalThis.window = previousWindow; globalThis.fetch = previousFetch; }
+});
+
 test("phone scope and effort changes preserve resources and respect concurrent desktop edits", () => {
   const base = { id: "thread", provider: "codex", model: "m", effort: "high", projectRoot: "/notes", projectName: "Notes", scopeMode: "project", resources: { shell: true } };
   const remote = { context_modified: true, base_metadata: base, metadata: { ...base, effort: "low", scopeMode: "global", projectRoot: "", projectName: "Global" } };

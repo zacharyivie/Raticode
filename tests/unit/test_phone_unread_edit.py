@@ -96,6 +96,35 @@ def test_a_phone_takes_back_an_unread_message_and_can_send_its_files_again(unrea
     assert [a["file_id"] for a in resent["attachments"]] == [photo]
 
 
+@pytest.mark.parametrize("take_back", [True, False], ids=["taken-back", "edited"])
+def test_late_phone_edit_keeps_its_files_for_recovery(unread, home, take_back: bool):
+    app, peer, send = unread
+    photo = _upload(app, peer, app.desktop.files_thread(peer), b"\x89PNG first", 620)
+    assert send(
+        "desktop.action", "rem.message", {"body": "Check the page", "attachment_ids": [photo]}
+    )["ok"]
+    [original] = _waiting(send)
+    identity = original["id"]
+    if take_back:
+        home.take_back(identity)
+    else:
+        home.submit_message({"request_id": "desktop", "body": "Check login", "replaces": identity})
+
+    params = {"body": "Check signup", "attachments_from": identity, "attachment_ids": [photo]}
+    refused = send("desktop.action", "rem.message", {**params, "replaces": identity})
+    assert refused == {
+        "ok": False,
+        "code": "conflict",
+        "detail": "This message was already edited or taken back.",
+    }
+    assert [m["body"] for m in _waiting(send)] == ([] if take_back else ["Check login"])
+    # Stop editing and deliberately send the recovered text and file as a new message.
+    assert send("desktop.action", "rem.message", params)["ok"]
+    recovered = _waiting(send)[-1]
+    assert recovered["body"] == "Check signup"
+    assert [a["file_id"] for a in recovered["attachments"]] == [photo]
+
+
 def test_a_phone_is_refused_edit_and_take_back_once_rem_has_read(unread, home):
     _, _, send = unread
     assert send("desktop.action", "rem.message", {"body": "Check the build"})["ok"]

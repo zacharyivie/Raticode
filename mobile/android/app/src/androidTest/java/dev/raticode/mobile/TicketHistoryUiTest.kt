@@ -67,6 +67,22 @@ class TicketHistoryUiTest {
         compose.onNodeWithTag("kanbanCommentSend").assertIsNotEnabled()
     }
 
+    @Test fun commentsAndNotesShowTheirMarkdownFormatted() {
+        val entry = TicketComment("1", now.toString(), "rem", "Rem", "comment", "", "**Fixed** the `parser`, see [log](https://example.com/x)",
+            "## Full log\n\n- **one** step", "", "", emptyList())
+        compose.setContent {
+            RaticodeTheme { Surface { androidx.compose.foundation.layout.Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
+                TicketHistoryView("/t1", TicketTimeline(null, listOf(entry), 0, true), supported = true, connected = true, busy = false) {}
+            } } }
+        }
+        compose.onNodeWithText("Fixed the parser, see log", substring = true).assertExists()
+        compose.onAllNodesWithText("**", substring = true).assertCountEquals(0)
+        compose.onNodeWithTag("kanbanEntryDetails").performClick()
+        compose.onNodeWithText("Full log").assertExists()
+        compose.onAllNodesWithText("##", substring = true).assertCountEquals(0)
+        screenshot("ticket-history-markdown.png")
+    }
+
     @Test fun anOlderDesktopSaysToUpdateAndOffersNoCommentBox() {
         compose.setContent { RaticodeTheme { Surface { TicketHistoryView("/t1", null, supported = false, connected = true, busy = false) {} } } }
         compose.onNodeWithTag("kanbanHistoryUnsupported").assertTextEquals(Kanban.UPDATE_COMMENTS)

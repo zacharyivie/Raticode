@@ -8,12 +8,13 @@ for 19.9 s"). These tests hold or watch the write lock while each of them runs.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import sys
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from typing import Any
 import pytest
 
 from gofer.ui.rem_home import RemHome
+from gofer.ui.rem_home_models import Recipe
 from gofer.ui.rem_home_recall import Recall, RemRecall
 from gofer.ui.rem_home_store import (
     RETENTION,
@@ -216,6 +218,172 @@ def test_cleanup_summary_and_full_task_views_give_the_same_retention(tmp_path: P
     assert len(removed) == 4
 
 
+def test_cleanup_write_finds_rows_by_key_and_never_scans_receipts_or_events(tmp_path: Path):
+    """Receipts and events grow with every command, so the write must not search them."""
+    store = RemHomeStore(tmp_path)
+    expired = add(store, "Expired errand")
+    kept = add(store, "Daily", schedule={"kind": "daily", "timezone": "UTC"})
+    with store.connect() as db:
+        task = store.get(db, "tasks", expired["id"])
+        second = store.add_run(db, task, "test:second", {}, thread_id="thread-second")
+        second.update(state="succeeded", finished_at=FINISHED.isoformat())
+        store.put(db, "runs", second)
+        third = store.add_run(db, task, "test:third", {}, thread_id="thread-second")
+        third.update(state="succeeded", finished_at=FINISHED.isoformat())
+        store.put(db, "runs", third)
+        # Its review thread names the run only in its body, not as any run's thread.
+        review = {**store.get(db, "threads", "thread-second"), "id": "thread-review"}
+        store.put(db, "threads", {**review, "managedRunId": third["id"]})
+        db.execute(
+            "INSERT INTO receipts VALUES(?,?,?)",
+            ("receipt-review", "x", json.dumps({"thread": "thread-review"})),
+        )
+        db.execute(
+            "INSERT INTO events(kind,body,at) VALUES('note',?,'')",
+            (json.dumps({"thread_id": "thread-review"}),),
+        )
+        db.executemany(
+            "INSERT INTO receipts VALUES(?,?,?)",
+            [(f"other-{n}", "x", json.dumps({"task": {"id": f"other-{n}"}})) for n in range(5000)],
+        )
+        db.executemany(
+            "INSERT INTO events(kind,body,at) VALUES('run.queued',?,'')",
+            [(json.dumps({"run_id": f"other-run-{n}"}),) for n in range(5000)],
+        )
+    runs = [expired["run"]["id"], second["id"], third["id"]]
+    threads = sorted({expired["run"]["thread_id"], "thread-second", "thread-review"})
+    mentions = [expired["id"], *runs, *threads]
+
+    def mentioning(table: str) -> int:
+        # Cleanup's own "task.cleaned" entry names the task it removed.
+        with store.read() as db:
+            return sum(
+                any(identity in body for identity in mentions)
+                for (body,) in db.execute(
+                    f"SELECT body FROM {table}"
+                    + (" WHERE kind!='task.cleaned'" if table == "events" else "")
+                )
+            )
+
+    mentioned_events = mentioning("events")
+    assert mentioning("receipts") == 2 and mentioned_events >= 4
+    with store.read() as db:
+        receipts_before = db.execute("SELECT count(*) FROM receipts").fetchone()[0]
+        events_before = db.execute("SELECT count(*) FROM events").fetchone()[0]
+
+    connect = store.connect
+    statements: list[str] = []
+
+    @contextmanager
+    def recording(*, write: bool = True) -> Iterator[sqlite3.Connection]:
+        with connect(write=write) as db:
+            if write:
+                db.set_trace_callback(statements.append)
+            yield db
+
+    store.connect = recording  # type: ignore[method-assign]
+    assert sorted(store.cleanup(FINISHED + RETENTION)) == threads
+    store.connect = connect  # type: ignore[method-assign]
+
+    assert any(s.startswith("DELETE FROM events") for s in statements)
+    assert any(s.startswith("DELETE FROM receipts") for s in statements)
+    scans: list[tuple[str, str]] = []
+    with store.read() as db:
+        # Statements a trigger runs are traced as comments; their own plans are keyed.
+        for statement in (s for s in statements if not s.startswith("--")):
+            for row in db.execute(f"EXPLAIN QUERY PLAN {statement}"):
+                words = row["detail"].split()
+                if words[:1] == ["SCAN"] and words[1] in {"receipts", "events", "runs", "threads"}:
+                    scans.append((statement, row["detail"]))
+    assert scans == []
+
+    # The expired task's receipts and events are gone; every unrelated one is still there.
+    assert mentioning("receipts") == 0 and mentioning("events") == 0
+    with store.read() as db:
+        receipts = db.execute("SELECT count(*) FROM receipts").fetchone()[0]
+        events = db.execute("SELECT count(*) FROM events WHERE kind!='task.cleaned'").fetchone()[0]
+        others = db.execute("SELECT count(*) FROM receipts WHERE id LIKE 'other-%'").fetchone()[0]
+        kept_receipt = db.execute(
+            "SELECT 1 FROM receipts WHERE id=?", (f"receipt-{kept['id']}",)
+        ).fetchone()
+    assert others == 5000 and kept_receipt
+    assert receipts == receipts_before - 2
+    assert events == events_before - mentioned_events
+    assert store.tasks()[0]["id"] == kept["id"]
+
+
+def test_research_start_finds_the_last_report_on_a_snapshot_not_in_its_write(
+    home: RemHome, tmp_path: Path
+):
+    """Finding the last report reads every research run of the project, so the write must not."""
+    project = tmp_path / "project"
+    project.mkdir()
+    target = str(project)
+    report = tmp_path / "features-round-1.html"
+    report.write_text("<html><body>Round one findings</body></html>")
+    store = home.store
+    with store.connect() as db:
+        task = store.add_task(
+            db, Recipe.model_validate(recipe(project, title="Features", type="research"))
+        )
+        # 200 stored runs: earlier rounds of this project's angles and of other projects.
+        for n in range(200):
+            run = store.add_run(db, task, f"research:old:{n}", {}, announce=False)
+            run.update(
+                state="succeeded",
+                self_work={
+                    "kind": "research",
+                    "target": target if n % 2 else f"{target}-other",
+                    "angle": n % 4,
+                    "commit": f"commit-{n:03d}",
+                },
+                artifacts=[{"path": str(report), "superseded": False}] if n == 101 else [],
+                worker_traces=[{"id": "t", "output": "x" * 2000}],
+            )
+            store.put(db, "runs", run)
+        store.set_setting(db, "self_work_state", {"session": {"id": "s1", "researched": []}})
+
+    connect = store.connect
+    statements: list[str] = []
+
+    @contextmanager
+    def recording(*, write: bool = True) -> Iterator[sqlite3.Connection]:
+        with connect(write=write) as db:
+            if write:
+                db.set_trace_callback(statements.append)
+            yield db
+
+    store.connect = recording  # type: ignore[method-assign]
+    started = home.self_work._start_research(
+        target,
+        1,
+        {"provider": "codex", "model": "cli-default"},
+        Recipe.model_validate(recipe(project, title="Features", type="research")),
+        board=True,
+    )
+    store.connect = connect  # type: ignore[method-assign]
+    assert started
+
+    assert any(s.startswith("INSERT") for s in statements)
+    scans: list[tuple[str, str]] = []
+    with store.read() as db:
+        # Statements a trigger runs are traced as comments; their own plans are keyed.
+        for statement in (s for s in statements if not s.startswith("--")):
+            for row in db.execute(f"EXPLAIN QUERY PLAN {statement}"):
+                words = row["detail"].split()
+                if words[:2] == ["SCAN", "runs"]:
+                    scans.append((statement, row["detail"]))
+    assert scans == []
+
+    # The brief still names the last report of this project and angle and its commit.
+    with store.read() as db:
+        state = store.setting(db, "self_work_state")
+        (passed,) = state["passes"]
+        prompt = store.get(db, "tasks", passed["task_id"])["prompt"]
+    assert state["session"]["researched"] == [f"{target}#1"]
+    assert f"Start from the last report, {report}, and the commits after commit-101." in prompt
+
+
 class Recorded(dict[str, Any]):
     """A run that records which of its fields were read."""
 
@@ -286,3 +454,73 @@ def test_recovery_still_recovers_after_a_restart(home: RemHome, tmp_path: Path, 
     recovered = home.store.tasks()[0]["last_run"]
     assert recovered["state"] == "queued"
     assert recovered["epoch"] == run["epoch"] + 1
+
+
+def wal_file(store: RemHomeStore) -> Path:
+    return store.path.with_name(store.path.name + "-wal")
+
+
+def test_store_keeps_its_log_open_until_it_closes(tmp_path: Path):
+    # SQLite checkpoints the whole log and deletes it when the last connection closes.
+    # The store's idle connection keeps each connect() from being that last one, so a
+    # read never waits behind a full checkpoint that the block before it started.
+    store = RemHomeStore(tmp_path)
+    with store.connect() as db:
+        store.message(db, "Keep the log", role="user", identity="kept")
+    assert wal_file(store).exists()
+    with store.read() as db:
+        assert db.execute("SELECT count(*) FROM messages").fetchone()[0] == 1
+    assert wal_file(store).exists()
+
+    store.close()
+    assert not wal_file(store).exists()
+    # Closing only lets go of the idle connection; the store still reads and writes.
+    with store.connect() as db:
+        store.message(db, "After close", role="user", identity="after")
+    store.close()
+    with store.read() as db:
+        assert db.execute("SELECT count(*) FROM messages").fetchone()[0] == 2
+
+
+def test_a_dropped_store_lets_go_of_its_file(tmp_path: Path):
+    store = RemHomeStore(tmp_path)
+    finalizer = store._idle_finalizer
+    assert finalizer.alive
+    del store
+    assert not finalizer.alive
+    assert not (tmp_path / "rem-home.sqlite3-wal").exists()
+
+
+def test_store_connections_cut_a_grown_log_back(tmp_path: Path):
+    store = RemHomeStore(tmp_path)
+    for opened in (store.connect(), store.read()):
+        with opened as db:
+            limit = db.execute("PRAGMA journal_size_limit").fetchone()[0]
+            assert limit == store.journal_limit == 64 * 1024 * 1024
+    store.close()
+
+
+def test_full_checkpoints_and_vacuum_run_while_the_store_is_idle(home: RemHome):
+    store = home.store
+    assert store._idle_finalizer.alive
+    # The memory editor's checkpoint empties the log so no old memory text stays in it.
+    home.add_memory({"text": "A fact to forget later"})
+    assert wal_file(store).stat().st_size > 0
+    home._checkpoint()
+    assert wal_file(store).stat().st_size == 0
+
+    # Clear history checkpoints with TRUNCATE and vacuums; neither waits for the idle
+    # connection, since it never holds a read transaction.
+    with store.connect() as db:
+        for index in range(200):
+            store.message(db, "x" * 4000, role="user", identity=f"bulk-{index}")
+    with store.read() as db:
+        conversation_id = store.setting(db, "conversation")["id"]
+    home.clear_history({"request_id": "clear", "conversation_id": conversation_id, "confirm": True})
+    with store.read() as db:
+        assert db.execute("PRAGMA freelist_count").fetchone()[0] == 0
+    with closing(sqlite3.connect(store.path, timeout=2)) as db:
+        busy, _, _ = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        db.execute("VACUUM")
+    assert busy == 0
+    assert store._idle_finalizer.alive

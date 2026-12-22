@@ -101,6 +101,8 @@ def shape_problems(
 CHAT_CONDITIONAL = {"phone_actions"}
 # reply_turn_rules adds answers:[] for several messages Rem read together (rem_unread).
 READ_TOGETHER_CONDITIONAL = {"answers"}
+# reply_turn_rules adds tidied_words for messages said aloud in live voice (rem_computer_use).
+VOICE_CONDITIONAL = {"tidied_words"}
 # The task update shape leaves out files: task_update_turn_rules adds files:[] for a run
 # that answers the user's request for a file.
 UPDATE_CONDITIONAL = {"files"}
@@ -115,7 +117,7 @@ CASES = {
     "chat reply": (
         REPLY_RULES,
         model_fields(Decision),
-        complete(Decision, CHAT_CONDITIONAL | READ_TOGETHER_CONDITIONAL),
+        complete(Decision, CHAT_CONDITIONAL | READ_TOGETHER_CONDITIONAL | VOICE_CONDITIONAL),
     ),
     "task update": (
         TASK_UPDATE_RULES,
@@ -167,6 +169,26 @@ def test_answers_are_asked_for_only_when_rem_reads_several_messages_together():
         field = re.compile(rf"(?<![\w]){name}:\[\]")
         assert field.search(together) and not field.search(REPLY_RULES)
         assert not field.search(alone)
+
+
+def test_tidied_words_are_asked_for_only_when_the_user_spoke():
+    assert VOICE_CONDITIONAL <= set(Decision.model_fields)
+    flags = {
+        "from_phone": False,
+        "from_workflow": False,
+        "workflow_acts": False,
+        "outside_input": False,
+        "auto_on": False,
+    }
+    spoken = rem_home_module.reply_turn_rules({"body": "hi", "from_voice": True}, **flags)
+    together = rem_home_module.reply_turn_rules(
+        {"messages": [{"body": "hi"}, {"body": "open sky rims", "from_voice": True}]}, **flags
+    )
+    typed = rem_home_module.reply_turn_rules({"body": "Hi"}, **{**flags, "from_phone": True})
+    for name in VOICE_CONDITIONAL:
+        field = re.compile(rf"(?<![\w]){name}:\[")
+        assert field.search(spoken) and field.search(together)
+        assert not field.search(typed) and not field.search(REPLY_RULES)
 
 
 def test_the_task_update_rules_name_every_field_task_update_accepts():

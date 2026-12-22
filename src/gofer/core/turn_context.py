@@ -27,11 +27,13 @@ types only, each marked when code fixed it without asking again.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
 import re
 import sqlite3
+import threading
 from collections.abc import Callable, Mapping
 from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime, timedelta
@@ -518,14 +520,30 @@ def standing_parts(
     ``current_version`` is the rules version of a kind's newest call with its counts
     over every kept call (see ``rem_calls``' versions), or None when that call had no
     fixed rules or the kind's calls all came before versions were recorded.
+
+    The answer is kept and reused while the ledger and the turn sizes are unchanged and
+    no kept turn aged out of the period, so Settings › Usage doesn't add them up each time.
     """
-    from gofer.core.usage_ledger import usage_db
+    from gofer.core.usage_ledger import read_ledger_mark, turn_context_changes, usage_db
+    from gofer.utils.paths import get_data_dir
 
     cutoff = (datetime.now(UTC) - timedelta(days=days)).isoformat()
-    totals: dict[tuple[str | None, str], dict[str, int]] = {}
-    kinds: dict[str, dict[str, Any]] = {}
-    turns = calls = 0
+    key = (str(data_dir or get_data_dir()), days, limit)
     with usage_db(data_dir) as db:
+        # Read before the rows, so a write in between only makes the next read redo it.
+        mark = (*read_ledger_mark(db), turn_context_changes(db))
+        with _kept_parts_lock:
+            kept = _kept_parts.get(key)
+        if (
+            kept is not None
+            and kept[0] == mark
+            and not db.execute(
+                "SELECT 1 FROM usage_turn_context WHERE observed_at >= ? AND observed_at < ? "
+                "LIMIT 1",
+                (kept[1], cutoff),
+            ).fetchone()
+        ):
+            return copy.deepcopy(kept[2])
         rows = db.execute(
             "SELECT t.*, i.tokens AS invocation_tokens FROM usage_turn_context t "
             "LEFT JOIN usage_invocations i "
@@ -534,6 +552,27 @@ def standing_parts(
             (cutoff,),
         ).fetchall()
         versions = _versions(db.execute(_VERSION_COUNTS.format(where="call IS NOT NULL")))
+    result = _rank_standing_parts(rows, versions, days, limit)
+    with _kept_parts_lock:
+        _kept_parts.pop(key, None)
+        while len(_kept_parts) >= 8:
+            del _kept_parts[next(iter(_kept_parts))]
+        _kept_parts[key] = (mark, cutoff, result)
+    return copy.deepcopy(result)
+
+
+# standing_parts' last answer per data folder, period and limit: (mark, cutoff, answer).
+_kept_parts: dict[tuple[str, int, int], tuple[tuple[int, ...], str, dict[str, Any]]] = {}
+_kept_parts_lock = threading.Lock()
+
+
+def _rank_standing_parts(
+    rows: list[Any], versions: dict[str, list[dict[str, Any]]], days: int, limit: int
+) -> dict[str, Any]:
+    """standing_parts' answer from its rows and each call kind's rules versions."""
+    totals: dict[tuple[str | None, str], dict[str, int]] = {}
+    kinds: dict[str, dict[str, Any]] = {}
+    turns = calls = 0
     for row in rows:
         view = _turn_view(row)
         call = view.get("call")

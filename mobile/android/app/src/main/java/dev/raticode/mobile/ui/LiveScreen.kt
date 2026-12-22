@@ -39,6 +39,7 @@ import dev.raticode.mobile.live.ThreadAccounts
 import dev.raticode.mobile.live.LiveClient
 import dev.raticode.mobile.live.RemAlertRules
 import dev.raticode.mobile.live.Kanban
+import dev.raticode.mobile.live.PhoneFeatures
 import dev.raticode.mobile.live.SelfWorkView
 import androidx.core.content.FileProvider
 
@@ -120,11 +121,12 @@ internal object LiveNavigation {
         initialThread == "rem" -> "Rem"
         RemAlertRules.parseDecisionTarget(initialThread) != null -> "Rem"
         RemAlertRules.parseWorkflowTarget(initialThread) != null -> "Workflows"
+        initialThread == RemAlertRules.POSTS_TARGET -> "Posts"
         else -> "Chat"
     }
     /** The thread a notification opens, or null when it opens a page instead. */
     fun initialThread(initialThread: String?) =
-        initialThread?.takeIf { it != "approvals" && it != "rem" && RemAlertRules.parseWorkflowTarget(it) == null &&
+        initialThread?.takeIf { it != "approvals" && it != "rem" && it != RemAlertRules.POSTS_TARGET && RemAlertRules.parseWorkflowTarget(it) == null &&
             RemAlertRules.parseDecisionTarget(it) == null }
     /** Where system back goes from [page], or null when back leaves the app. A page opened from More goes back to More. */
     fun back(page: String, lastTop: String, home: String = HOME, bar: List<String> = DEFAULT) = when (page) {
@@ -195,6 +197,7 @@ fun LiveScreen(onBack: () -> Unit = {}, initialThread: String? = null, liveClien
     var workflowRunToOpen by remember { mutableStateOf(RemAlertRules.parseWorkflowTarget(initialThread)) }
     // A decision a tapped question asked to open, taken up by the Rem page's Decisions screen.
     var decisionToOpen by remember { mutableStateOf(RemAlertRules.parseDecisionTarget(initialThread)) }
+    var reportToOpen by rememberSaveable { mutableStateOf<String?>(null) }
     // A ticket a pill in Rem's chat asked to open, taken up by the global board.
     var ticketToOpen by remember { mutableStateOf<String?>(null) }
     // Where Rem self-work goes back to: the page that opened it.
@@ -204,11 +207,16 @@ fun LiveScreen(onBack: () -> Unit = {}, initialThread: String? = null, liveClien
     LaunchedEffect(page, bar) { if (page in topLevel) lastTop = page }
     // Reads the desktop's wake setting afresh, so turning it on or off shows without reconnecting.
     LaunchedEffect(page, client.connected) { if (page == "Desktop" && client.connected) client.checkDesktopFeatures() }
-    BackHandler(enabled = client.paired && LiveNavigation.back(page, lastTop, home, bar) != null) {
+    // Unpaired, the bar and More still work, so Back moves between pages the same way.
+    BackHandler(enabled = LiveNavigation.back(page, lastTop, home, bar) != null) {
         LiveNavigation.back(page, lastTop, home, bar)?.let { page = it }
     }
-    BackHandler(enabled = client.paired && page == LiveNavigation.SELF_WORK) { page = selfWorkBack }
-    BackHandler(enabled = client.paired && page == LiveNavigation.COMPUTERS) { page = "Usage" }
+    BackHandler(enabled = page == LiveNavigation.SELF_WORK) { page = selfWorkBack }
+    BackHandler(enabled = page == LiveNavigation.COMPUTERS) { page = "Usage" }
+    /** Pages that need the computer show the pairing controls until the phone is paired; the rest work on the phone alone. */
+    val pairing = !client.paired && PhoneFeatures.needsComputer(page)
+    /** Where every Pair button goes: the connection page, which holds the pairing controls before pairing. */
+    fun pair() { page = "Desktop" }
     /** A destination on the bar has no back arrow; opened from More, it has one that goes back there. */
     fun backFrom(target: String): (() -> Unit)? = if (target in bar) null else ({ page = LiveNavigation.back(target, lastTop, home, bar) ?: home })
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -247,6 +255,8 @@ fun LiveScreen(onBack: () -> Unit = {}, initialThread: String? = null, liveClien
     LaunchedEffect(initialThread) {
         if (initialThread == "approvals") { page = "Approvals"; consumeInitialThread() }
         else if (initialThread == "rem") { page = "Rem"; consumeInitialThread() }
+        // A Posts message: a LinkedIn post due for its Publish tap, or a post in Problems.
+        else if (initialThread == RemAlertRules.POSTS_TARGET) { page = "Posts"; consumeInitialThread() }
         else if (RemAlertRules.parseDecisionTarget(initialThread) != null) {
             decisionToOpen = RemAlertRules.parseDecisionTarget(initialThread); page = "Rem"; consumeInitialThread()
         }
@@ -384,25 +394,30 @@ fun LiveScreen(onBack: () -> Unit = {}, initialThread: String? = null, liveClien
             if (mediaTrack != null && !fullscreenVideo && !compactTyping && !(typing && shortScreen))
                 BrowserMediaBar(mediaTrack, onOpen = { dev.raticode.mobile.browser.BrowserMedia.reveal(context, it); page = "Browser" })
             if (!fullscreenVideo && !(typing && shortScreen)) AppUpdateBanner()
-            if (page == "Desktop" || page == "Files" || (!client.paired && page != "Browser")) StudioHeader(if (client.paired) { if (client.connected) "Encrypted ${client.route}" else "Offline" } else "Mobile companion") {
+            // Rem using the computer (RT Computer Use): its OKs, Resume and Stop on every page.
+            if (!fullscreenVideo && client.paired) ComputerRemoteBanner(client) { thread -> selected = thread; page = "Chat" }
+            if (page == "Desktop" || page == "Files" || pairing) StudioHeader(if (client.paired) { if (client.connected) "Encrypted ${client.route}" else "Offline" } else "Mobile companion") {
                 if (client.paired) TextButton(onClick = { page = if (page == "Desktop") "Threads" else "Desktop" },
                     colors = ButtonDefaults.textButtonColors(contentColor = LocalStudioColors.current.onNavigation)) {
                     Text(if (page == "Desktop") "Threads" else "Desktop")
                 }
             }
-            if (page == "Desktop" || (!client.paired && page != "Browser")) ConnectionStatus(client.connected, client.status, Modifier.fillMaxWidth())
+            // A phone that was never paired isn't disconnected from anything; it says so as More does.
+            if (page == "Desktop" || pairing) ConnectionStatus(client.connected,
+                if (!client.paired && client.status == "Disconnected") "Not paired" else client.status, Modifier.fillMaxWidth())
             if (!fullscreenVideo && dev.raticode.mobile.live.WakeOnLan.showsBanner(client.paired, client.cantConnect, client.wakeAvailable, typing, page, topLevel)) WakeBanner(client)
             Column(Modifier.weight(1f).fillMaxWidth()) {
                 if (!client.loaded) {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
-                } else if (!client.paired && page == "Browser") {
-                    // Links from other apps open here before the phone is paired too; Back returns to pairing.
-                    BrowserPage(client, { page = home }, browserReveal, ::askRem)
-                } else if (!client.paired) {
-                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                } else if (pairing) {
+                    backFrom(page)?.let { MoreBackRow(it) }
+                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(20.dp).testTag("pairingPage"), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text("Connect to your desktop", style = MaterialTheme.typography.headlineMedium)
-                        Text("Continue your desktop conversations with Rem from your phone. Both devices must use the same Wi-Fi network, or your own Tailscale network if you turn it on below.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Spacer(Modifier.height(12.dp))
+                        if (page != "Desktop") Text(PhoneFeatures.reason(page), style = MaterialTheme.typography.bodyLarge, modifier = Modifier.testTag("pairingReason"))
+                        Text("Both devices must use the same Wi-Fi network, or your own Tailscale network if you turn it on below.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("Works without your computer", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(start = 4.dp, top = 8.dp))
+                        OnPhoneTiles { page = it }
+                        Spacer(Modifier.height(4.dp))
                         SettingsGroup("Pair your desktop") {
                         Text("On your computer, open Paired devices and choose Pair a device. Scan the QR, then confirm this phone.")
                         if (client.pendingPair) {
@@ -437,6 +452,7 @@ fun LiveScreen(onBack: () -> Unit = {}, initialThread: String? = null, liveClien
                         if ((client.desktopViews[Kanban.SELF_WORK] as? SelfWorkView)?.state?.boardEnabled == false) openSelfWork("Rem")
                         else { kanbanTab = KanbanTabs.SELF; page = "Kanban" }
                     }, onTicket = { ticket -> ticketToOpen = ticket.uid; kanbanTab = KanbanTabs.BOARD; page = "Kanban" },
+                        openReport = reportToOpen, onReportOpened = { reportToOpen = null },
                         openDecision = decisionToOpen, onDecisionOpened = { decisionToOpen = null }) }
                 } else if (page == "Developer") {
                     DeveloperLogPage(client, backFrom("Developer")) { file, name ->
@@ -446,11 +462,14 @@ fun LiveScreen(onBack: () -> Unit = {}, initialThread: String? = null, liveClien
                     }
                 } else if (page == "Posts") {
                     PostsPage(client, backFrom("Posts"))
+                } else if (page == "Kanban" && !client.paired) {
+                    PhoneBoardPage(backFrom("Kanban"), ::pair)
                 } else if (page == "Kanban") {
                     KanbanPage(client, kanbanTab, { kanbanTab = it }, backFrom("Kanban"), openTicket = ticketToOpen, onTicketOpened = { ticketToOpen = null },
                         onSelfWorkSettings = { openSelfWork("Kanban") })
                 } else if (page == LiveNavigation.SELF_WORK) {
-                    SelfWorkPage(client, { page = selfWorkBack }, onProjects = { kanbanTab = KanbanTabs.PEOPLE; page = "Kanban" }) { uid ->
+                    SelfWorkPage(client, { page = selfWorkBack }, onProjects = { kanbanTab = KanbanTabs.PEOPLE; page = "Kanban" },
+                        onOpenReport = { id -> reportToOpen = id; page = "Rem" }) { uid ->
                         ticketToOpen = uid; kanbanTab = KanbanTabs.BOARD; page = "Kanban" }
                 } else if (page == LiveNavigation.MORE) {
                     MorePage(client, bar) { page = it }
@@ -482,7 +501,7 @@ fun LiveScreen(onBack: () -> Unit = {}, initialThread: String? = null, liveClien
                         SourceControlPage(client, backFrom("SourceControl")) { words -> keepSourceControl = true; askRem(words) }
                     }
                 } else if (page == "Explorer") {
-                    homeState.SaveableStateProvider("explorer") { FileExplorerPage(client, backFrom("Explorer"), ::askRem) }
+                    homeState.SaveableStateProvider("explorer") { FileExplorerPage(client, backFrom("Explorer"), ::askRem, ::pair) }
                 } else if (page == "Browser") {
                     BrowserPage(client, backFrom("Browser"), browserReveal, ::askRem)
                 } else if (page == "Chat" && selected != null && client.threads.any { it.first == selected }) {
@@ -715,7 +734,7 @@ fun LiveScreen(onBack: () -> Unit = {}, initialThread: String? = null, liveClien
                     }
                 }
             }
-            if (client.paired && page in topLevel && !typing && !fullscreenVideo) RaticodeBottomBar(Modifier.testTag("desktopNavigation")) {
+            if (page in topLevel && !typing && !fullscreenVideo) RaticodeBottomBar(Modifier.testTag("desktopNavigation")) {
                 // Waiting approvals show on Approvals when it is on the bar, otherwise on More.
                 val badged = if ("Approvals" in bar) "Approvals" else LiveNavigation.MORE
                 LiveNavigation.tabs(bar).forEach { (target, label) ->
@@ -753,11 +772,12 @@ fun LiveScreen(onBack: () -> Unit = {}, initialThread: String? = null, liveClien
                 val currentModel = client.threadContexts[selected]?.takeIf { it.provider == provider }?.model
                 val models = (availableModels + listOfNotNull(currentModel)).distinct()
                 FilterChip(providerChoice == provider, { providerChoice = provider; modelChoice = models.firstOrNull().orEmpty(); effortChoice = ""; permissionChoice = client.defaultPermissions[provider].orEmpty() }, enabled = provider in selectableProviders, label = { Text(provider) })
-                if (providerChoice == provider) models.forEach { model ->
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(modelChoice == model, { modelChoice = model; effortChoice = "" })
-                        TextButton(onClick = { modelChoice = model; effortChoice = "" }) { Text(model) }
-                    }
+                if (providerChoice == provider) ThreadModels(
+                    provider, models, availableModels, modelChoice,
+                ) { choice ->
+                    if (choice.substringBeforeLast('@') != modelChoice.substringBeforeLast('@') ||
+                        effortChoice !in client.efforts[provider]?.get(choice).orEmpty()) effortChoice = ""
+                    modelChoice = choice
                 }
             }
             if (client.permissionModes[providerChoice].orEmpty().isNotEmpty()) {
@@ -903,5 +923,23 @@ private fun TailscaleSettings(client: LiveClient) {
             },
             confirmButton = { TextButton(enabled = valid, onClick = { editing = false; client.useTailscaleAddress(host, port) }) { Text("Save") } },
             dismissButton = { TextButton(onClick = { editing = false }) { Text("Cancel") } })
+    }
+}
+
+/** The pages that work before pairing, offered on the pairing screen so a new phone has somewhere to go. */
+@Composable
+private fun OnPhoneTiles(onOpen: (String) -> Unit) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        PhoneFeatures.offered.forEach { feature ->
+            Surface(onClick = { onOpen(feature.page) }, shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.weight(1f).heightIn(min = 88.dp).testTag("onPhone-${feature.page}")
+                    .semantics { contentDescription = "${feature.title}. ${feature.line}" }) {
+                Column(Modifier.padding(vertical = 12.dp, horizontal = 4.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    IconBadge(destinationIcon(feature.page), PillTone.ACCENT)
+                    Text(feature.short, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
     }
 }

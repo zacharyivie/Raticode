@@ -6,7 +6,6 @@ import asyncio
 import json
 import os
 import shlex
-import shutil
 import subprocess
 import sys
 from collections.abc import Callable
@@ -33,7 +32,7 @@ from gofer.subscriptions import claude_code, codex
 from gofer.subscriptions.claude_code import ClaudeCodeSubscription
 from gofer.subscriptions.codex import CodexSubscription
 from gofer.ui import claude_sandbox
-from tests.helpers.sandbox_probes import run_probe
+from tests.helpers.sandbox_probes import bubblewrap_starts, run_probe
 
 
 @pytest.fixture(autouse=True)
@@ -1050,18 +1049,7 @@ def test_a_worktree_steps_git_folders_are_enough_to_commit_but_not_to_plant_a_ho
     )
 
 
-def _bubblewrap_starts() -> bool:
-    if not sys.platform.startswith("linux") or shutil.which("bwrap") is None:
-        return False
-    probe = subprocess.run(
-        ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true"],
-        capture_output=True,
-        check=False,
-    )
-    return probe.returncode == 0
-
-
-@pytest.mark.skipif(not _bubblewrap_starts(), reason="needs bubblewrap that can start here")
+@pytest.mark.skipif(not bubblewrap_starts(), reason="needs bubblewrap that can start here")
 def test_a_sandboxed_step_in_a_worktree_commits_on_its_branch_but_cant_plant_submodule_hooks(
     tmp_path: Path,
 ) -> None:

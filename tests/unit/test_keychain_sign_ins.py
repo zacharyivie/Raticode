@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import sys
+import threading
+import types
 from pathlib import Path
 
 import pytest
@@ -119,3 +124,160 @@ def test_a_cursor_sign_in_in_the_keyring_is_missing_without_an_api_key(tmp_path:
     assert not missing({}, home)
     (home / ".config" / "cursor" / "auth.json").write_text(keyring, encoding="utf-8")
     assert missing({"XDG_CONFIG_HOME": "relative"}, home)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
+def test_a_cursor_auth_file_a_turn_made_a_fifo_or_link_is_never_waited_on_or_followed(
+    tmp_path: Path,
+) -> None:
+    """A write-limited Cursor turn can write ~/.config/cursor. Before, a FIFO planted as
+    auth.json made the next Cursor turn's sign-in check wait forever."""
+    home = tmp_path / "home"
+    folder = home / ".config" / "cursor"
+    folder.mkdir(parents=True)
+    os.mkfifo(folder / "auth.json")
+    result: list[bool] = []
+    thread = threading.Thread(
+        target=lambda: result.append(keychain_sign_ins.cursor_sign_in_missing({}, home)),
+        daemon=True,
+    )
+    thread.start()
+    thread.join(5)
+    waiting = thread.is_alive()
+    with contextlib.suppress(OSError):
+        os.close(os.open(folder / "auth.json", os.O_WRONLY | os.O_NONBLOCK))
+    thread.join(5)
+    assert not waiting, "the Cursor sign-in check waited on a FIFO"
+    assert result == [False]
+    # A link to a keyring-style file elsewhere isn't followed either.
+    (folder / "auth.json").unlink()
+    elsewhere = tmp_path / "elsewhere.json"
+    elsewhere.write_text(json.dumps({"storedIn": "os-secret-store"}), encoding="utf-8")
+    (folder / "auth.json").symlink_to(elsewhere)
+    assert not keychain_sign_ins.cursor_sign_in_missing({}, home)
+
+
+class FakeItem:
+    def __init__(self, secret: object, *, locked: bool = False) -> None:
+        self.secret = secret
+        self.locked = locked
+        self.unlocked = False
+
+    def is_locked(self) -> bool:
+        return self.locked
+
+    def get_secret(self) -> object:
+        if self.locked:
+            raise AssertionError("a locked item's secret was read")
+        return self.secret
+
+    def unlock(self) -> None:
+        self.unlocked = True
+
+
+class FakeConnection:
+    def __init__(self) -> None:
+        self.closed = 0
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+class FakeSecretStorage(types.ModuleType):
+    """A stand-in for the secretstorage package: records what the lookup asks for."""
+
+    def __init__(self, items: list[FakeItem], *, bus_error: Exception | None = None) -> None:
+        super().__init__("secretstorage")
+        self.items = items
+        self.bus_error = bus_error
+        self.connections: list[FakeConnection] = []
+        self.searches: list[tuple[FakeConnection, dict[str, str]]] = []
+
+    def dbus_init(self) -> FakeConnection:
+        if self.bus_error is not None:
+            raise self.bus_error
+        connection = FakeConnection()
+        self.connections.append(connection)
+        return connection
+
+    def search_items(
+        self, connection: FakeConnection, attributes: dict[str, str]
+    ) -> list[FakeItem]:
+        self.searches.append((connection, dict(attributes)))
+        return list(self.items)
+
+
+def fake_keychain(
+    monkeypatch: pytest.MonkeyPatch, items: list[FakeItem], **kwargs: Exception
+) -> FakeSecretStorage:
+    module = FakeSecretStorage(items, **kwargs)
+    monkeypatch.setitem(sys.modules, "secretstorage", module)
+    monkeypatch.setattr(keychain_sign_ins.sys, "platform", "linux")
+    return module
+
+
+def test_the_keychain_is_searched_by_exactly_service_and_username(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keyring = fake_keychain(monkeypatch, [FakeItem(b"gho_secret")])
+    assert keychain_sign_ins.secret_service_lookup("copilot-cli", ACCOUNT) == "gho_secret"
+    [connection] = keyring.connections
+    assert keyring.searches == [(connection, {"service": "copilot-cli", "username": ACCOUNT})]
+    assert connection.closed == 1
+
+
+def test_a_locked_item_is_skipped_and_never_unlocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unlocking would open a password prompt in front of a user who isn't there."""
+    locked, unlocked, later = FakeItem(b"hidden", locked=True), FakeItem(b"open"), FakeItem(b"no")
+    keyring = fake_keychain(monkeypatch, [locked, unlocked, later])
+    assert keychain_sign_ins.secret_service_lookup("copilot-cli", ACCOUNT) == "open"
+    assert not locked.unlocked
+    assert not unlocked.unlocked and not later.unlocked
+    assert [c.closed for c in keyring.connections] == [1]
+
+
+def test_only_locked_items_give_no_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    items = [FakeItem(b"a", locked=True), FakeItem("b", locked=True)]
+    keyring = fake_keychain(monkeypatch, items)
+    assert keychain_sign_ins.secret_service_lookup("copilot-cli", ACCOUNT) is None
+    assert not any(item.unlocked for item in items)
+    assert [c.closed for c in keyring.connections] == [1]
+
+
+def test_no_matching_item_gives_no_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    keyring = fake_keychain(monkeypatch, [])
+    assert keychain_sign_ins.secret_service_lookup("copilot-cli", ACCOUNT) is None
+    assert [c.closed for c in keyring.connections] == [1]
+
+
+def test_a_text_secret_is_returned_as_is(monkeypatch: pytest.MonkeyPatch) -> None:
+    keyring = fake_keychain(monkeypatch, [FakeItem("gho_text\n")])
+    assert keychain_sign_ins.secret_service_lookup("copilot-cli", ACCOUNT) == "gho_text\n"
+    assert [c.closed for c in keyring.connections] == [1]
+
+
+def test_a_utf8_secret_is_decoded(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_keychain(monkeypatch, [FakeItem("clé".encode())])
+    assert keychain_sign_ins.secret_service_lookup("copilot-cli", ACCOUNT) == "clé"
+
+
+def test_undecodable_bytes_give_no_secret_and_close_the_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keyring = fake_keychain(monkeypatch, [FakeItem(b"\xff\xfe\x80"), FakeItem(b"next")])
+    assert keychain_sign_ins.secret_service_lookup("copilot-cli", ACCOUNT) is None
+    assert [c.closed for c in keyring.connections] == [1]
+
+
+def test_no_session_bus_gives_no_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    keyring = fake_keychain(monkeypatch, [FakeItem(b"x")], bus_error=RuntimeError("no bus"))
+    assert keychain_sign_ins.secret_service_lookup("copilot-cli", ACCOUNT) is None
+    assert keyring.searches == []
+
+
+def test_each_lookup_closes_its_own_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    keyring = fake_keychain(monkeypatch, [FakeItem(b"gho_one")])
+    for _ in range(3):
+        assert keychain_sign_ins.secret_service_lookup("copilot-cli", ACCOUNT) == "gho_one"
+    assert len(keyring.connections) == 3
+    assert [c.closed for c in keyring.connections] == [1, 1, 1]

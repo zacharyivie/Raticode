@@ -10,12 +10,15 @@ import socket
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from typing import Any
 
 from gofer.core.prompt_envelope import add_tool_server_host, remove_tool_server_host
+from gofer.utils.bounded_server import BoundedThreadingHTTPServer
 
 MAX_REQUEST_BYTES = 1024 * 1024
+# Open connections at once, slow readers included.
+MAX_CONNECTIONS = 16
 MCP_JSON_MAX_DEPTH = 64
 REQUEST_READ_DEADLINE_SECONDS = 5.0
 # Identical retries rarely help.
@@ -186,29 +189,12 @@ class ToolServer:
                 finally:
                     owner._slots.release()
 
-        class Server(ThreadingHTTPServer):
+        class Server(BoundedThreadingHTTPServer):
             daemon_threads = True
             block_on_close = False
 
-            def process_request(self, request: Any, client_address: Any) -> None:
-                # Bound threads as well as active callbacks, including slow body readers.
-                if not owner._connection_slots.acquire(blocking=False):
-                    self.shutdown_request(request)
-                    return
-                try:
-                    super().process_request(request, client_address)
-                except BaseException:
-                    owner._connection_slots.release()
-                    raise
-
-            def process_request_thread(self, request: Any, client_address: Any) -> None:
-                try:
-                    super().process_request_thread(request, client_address)
-                finally:
-                    owner._connection_slots.release()
-
-        self._connection_slots = threading.BoundedSemaphore(16)
-        self._server = Server(("127.0.0.1", 0), Handler)
+        # Bound threads as well as active callbacks, including slow body readers.
+        self._server = Server(("127.0.0.1", 0), Handler, max_handlers=MAX_CONNECTIONS)
         self._host = f"127.0.0.1:{self._server.server_port}"
         add_tool_server_host(self._host)
         self._thread = threading.Thread(

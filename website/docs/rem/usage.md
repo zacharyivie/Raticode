@@ -66,6 +66,10 @@ The phone's **Usage** page shows the same cards, with the same weekly chart and 
 
 **Refresh usage** asks providers again. A timestamp shows when account data was last checked. A failed refresh can leave the previous result on screen, so read the status and the time together.
 
+*Changed in 0.8.0.* The two views load on their own. Each opens on the numbers it last showed in this window and updates them in place, with **Checking allowances…** or **Updating token use…** while it reads. **Tokens in Raticode** doesn't wait for providers to answer, and choosing another period reads only that period's tokens; it doesn't ask providers again. Raticode keeps what it added up and reuses it until a new call, turn or ticket change arrives, so the page opens in well under a second even with a long Rem history. The first time 0.8.0 opens Rem's records, it saves a few fields from every task run for **Verified work**, which can add a few seconds to that one start. The phone's **Usage** page reads the same numbers, so it answers faster too.
+
+*Fixed in Raticode 0.8.0.* While **Usage** is open and the window is visible, Raticode checks the selected period's token totals every minute. If you sign in to a provider during an update, Raticode reads the totals again and resumes those checks. A successful token update clears the token error. Any allowance error stays visible until Raticode checks the provider again.
+
 Some providers report allowances only with a usage-reporting key. **Configure usage reporting** stores that key in the system's secret store.
 
 ## Account allowances
@@ -86,6 +90,7 @@ Limit alerts are new in Raticode 0.6.0.
 Raticode can warn you before an account runs out. When a new allowance reading shows an account at or past an alert level of its **5-hour** or **weekly** window, you get one desktop notification that names the account, the window and when it resets. For example: "Claude Code (work) is at 82% of its 5-hour limit", with "It resets today at 3:40 PM" in the text.
 
 - **Settings > Usage > Remaining allowance > Limit alerts** has the switch and the two levels. Alerts are on by default, at **80%** and **95%**. Levels are whole percentages from 1 to 100, and the second must be higher than the first.
+- *Fixed in Raticode 0.8.0.* If Raticode rejects an edit, it explains why and restores both saved percentages. You can then change either level without retyping the other.
 - Each level alerts **once per window**. A reading that jumps past both levels at once sends a single alert for the higher one. The levels re-arm when the window resets, so the next 5-hour or weekly window can alert again.
 - Raticode remembers which alerts it sent for each account and window, so restarting the app doesn't repeat them.
 - Every account counts on its own, including each [Claude Code account](./providers.md#several-accounts) and each provider profile. An account that needs sign-in never alerts, and neither does an old reading or one past its reset time.
@@ -118,6 +123,12 @@ The choice is saved on this computer and comes back the next time you open **Set
 Raticode keeps every recorded call, so longer periods show all the history this computer has. Nothing is deleted after 90 days.
 
 Figures come from what providers report, or from supported estimates. Tracking starts when records exist; earlier work isn't rebuilt.
+
+The provider table lists each provider's input, output and total tokens. Input includes cached input, and output includes reasoning. When a provider reported reasoning tokens, its **Output** cell shows how many of them were reasoning beneath the number, such as **90,000 reasoning**; they're part of the output, not added to it. Codex reports reasoning; Claude Code doesn't report it separately. *Changed in Raticode 0.8.0: Codex reasoning was left out before.*
+
+::: info Fixed in Raticode 0.8.0
+A Codex thread's later turns run as `codex exec resume`, and Codex reports each one's usage as the whole thread's total so far. Before 0.8.0 Raticode recorded that total as the turn's own usage, so a thread's later turns were counted again with every earlier turn, and Codex tokens, the cost estimate and a task's or ticket's totals read too high. Raticode now keeps the totals a Codex thread reported at its last turn and records only the difference, and a forked thread does the same from its parent's totals. Calls recorded before 0.8.0 are corrected once, the first time 0.8.0 opens your usage records: each resumed Codex turn is matched to the earlier turn of the same Codex thread, a task's worker or one of its reviews, and keeps only what it added. Raticode keeps what each corrected call first reported beside it. A resumed turn whose earlier turns aren't in the records keeps its numbers. A thread whose last turn ran before 0.8.0 records its next turn without tokens, as a call that reported only part of its token usage, because there's nothing to take off. Self-work's pace reads each account's own percentage, not these counts, so it isn't affected. Claude Code reports each resumed turn's own usage and is recorded as it was.
+:::
 
 A task you [ran on a paired desktop](./home.md#run-a-task-on-a-paired-desktop) (experimental, new in 0.6.0) is counted on that desktop, under its own accounts. This computer keeps one row for the whole run, with the provider, the model and that desktop's computer ID, so the task's own usage includes it. It's left out of this activity, the cost estimate and every account here, so nothing is counted twice.
 
@@ -263,6 +274,7 @@ On the phone, the **Usage** page shows the same estimate. In the CLI, `Raticode 
   - **No activity for 20 minutes**: the worker or reviewer showed no activity for 20 minutes, so Rem stopped its turn.
   - **Reached the 120-minute turn limit**: one turn ran for 2 hours, even while active.
   - **Usage limit waits used up**: the provider's usage limit was still reached after every wait for it to reset.
+  - **Sign-in ran out**: the provider refused the task's sign-in, such as an expired login. *New in Raticode 0.8.0.*
   - **Provider error**: the provider app's stream or process ended with an error, including temporary failures that kept failing after every retry.
   - **Couldn't start**: the provider app or the turn couldn't be launched, such as a CLI that isn't installed or a prompt over the launch limit.
   - **Other failure**: any other failure, and failures recorded before Raticode named these causes.
@@ -277,7 +289,9 @@ A small chart below shows first-pass, repaired and blocked tickets per day, week
 
 These numbers are only shown to you. Rem and its workers never see them in their instructions, so Rem can't aim for the numbers instead of the work.
 
-The [self-work report](./board.md#the-report-when-self-work-stops) card shows one row for its own period, **Passed review first time**, such as **31 of 40 tickets (78%)**. The phone's **Usage** page shows the same section, and `Raticode usage verified` prints it; see [Providers, models and usage](../reference/cli-headless.md#providers-models-and-usage).
+Usage combines all Rems' tickets, including runs you started yourself. The phone's **Usage** page and [`Raticode usage verified`](../reference/cli-headless.md#providers-models-and-usage) show the same totals.
+
+*Fixed in Raticode 0.8.0.* On each Rem's [self-work report](./board.md#the-report-when-self-work-stops), **Passed review first time** counts only the tickets accepted during that period on that Rem's self-work runs. The row stays out of the report text Rem reads.
 
 ## What each turn sends
 

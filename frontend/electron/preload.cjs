@@ -35,7 +35,18 @@ function isSafeLocalHttpUrl(value) {
   }
 }
 
+// The backend's last failed status, kept from before the page subscribes; any later
+// step (a restart that reached ready) clears it.
+let lastBackendFailure = null;
+ipcRenderer.on("gofer:backend-restart", (_event, status) => {
+  lastBackendFailure = status?.step === "failed" ? status : null;
+});
+
 contextBridge.exposeInMainWorld("goferApiBaseUrl", readApiBaseUrl());
+// Which data the backend serves, as a short hash: saved page copies are kept per data folder.
+const dataFolderKeyArg = process.argv.find((value) => value.startsWith("--gofer-data-folder-key="));
+const dataFolderKey = dataFolderKeyArg ? dataFolderKeyArg.slice("--gofer-data-folder-key=".length) : "";
+contextBridge.exposeInMainWorld("goferDataFolderKey", /^[0-9a-f]{16}$/.test(dataFolderKey) ? dataFolderKey : "");
 const pathGrants = new Map();
 
 function rememberPathGrant(payload) {
@@ -117,6 +128,20 @@ contextBridge.exposeInMainWorld("goferDesktop", {
   apiSession: () => invokeDesktop("gofer:api-session"),
   clipboard: { readText: () => invokeDesktop("gofer:clipboard-read") },
   editFocused: (action) => invokeDesktop("gofer:edit-focused", { action }),
+  computerVoice: {
+    update: (action, id, threadId, interruption, message) => invokeDesktop("gofer:computer-voice", { action, id, threadId, interruption, message }),
+    onState: (callback) => subscribeToChannel("gofer:computer-voice-state", callback),
+    // The paired phone: its audio, Talk and wake word taps, and what the window can do for it.
+    onPhone: (callback) => subscribeToChannel("gofer:computer-phone", callback),
+    phoneReady: (state) => invokeDesktop("gofer:computer-phone-ready", state),
+    // An instruction Rem handed to RT Computer Use while no live voice session was on.
+    onInstruction: (callback) => subscribeToChannel("gofer:computer-instruction", callback),
+    // Whether the window started RT Computer Use's thread for that instruction, and why not.
+    instructionResult: (answer) => invokeDesktop("gofer:computer-instruction-result", answer),
+    // The thread started for that instruction ended a turn: whether Rem sends it back to work.
+    // [how]: { stopped, failed, error, taken } — how the turn ended when it didn't finish.
+    turnEnded: (threadId, reply, how = {}) => invokeDesktop("gofer:computer-turn-ended", { ...how, threadId, reply }),
+  },
   // Dictate to Rem from any app: the system-wide shortcut, its status and the overlay.
   globalDictation: {
     configure: (options) => invokeDesktop("gofer:global-dictation-configure", options),
@@ -163,6 +188,15 @@ contextBridge.exposeInMainWorld("goferDesktop", {
       ipcRenderer.removeListener("gofer:prepare-lifecycle", listener);
       void invokeDesktop("gofer:prepare-lifecycle-result", { requestId: "renderer-ready", ready: false });
     };
+  },
+  // Each step of a backend restart that keeps this window: stopping, starting, ready or
+  // failed. A failure sent before the page subscribed (a backend that didn't start at
+  // launch, while the app was still mounting) is handed to the new subscriber first.
+  onBackendRestart: (callback) => {
+    const listener = (_event, status) => callback(status);
+    ipcRenderer.on("gofer:backend-restart", listener);
+    if (lastBackendFailure) callback(lastBackendFailure);
+    return () => ipcRenderer.removeListener("gofer:backend-restart", listener);
   },
   developer: {
     info: () => invokeDesktop("gofer:developer-info"),
@@ -385,12 +419,12 @@ contextBridge.exposeInMainWorld("goferBrowser", {
     ...(options && typeof options === "object" && !Array.isArray(options) ? options : {}),
     action: typeof action === "string" ? action : "",
   }),
-  onGecko: (callback) => subscribeToBrowserEvent("gofer:gecko-state", callback),
+  onGecko: (callback) => subscribeToChannel("gofer:gecko-state", callback),
   // The user's Gecko tabs shared with Rem, with their pending approvals.
-  onGeckoShared: (callback) => subscribeToBrowserEvent("gofer:gecko-shared", callback),
+  onGeckoShared: (callback) => subscribeToChannel("gofer:gecko-shared", callback),
   // The Browser in its own window: "status", "focus", or "close" once the studio has taken the tabs back.
   browserWindow: (action) => ipcRenderer.invoke("gofer:browser-window", { action: typeof action === "string" ? action : "" }),
-  onBrowserWindow: (callback) => subscribeToBrowserEvent("gofer:browser-window", callback),
+  onBrowserWindow: (callback) => subscribeToChannel("gofer:browser-window", callback),
   // Raticode (chromium) tabs: where the tab's slot is, in which window, and
   // whether it shows. The page's view follows it.
   place: (id, slot = {}) => browserAction(id, "place", {
@@ -403,24 +437,24 @@ contextBridge.exposeInMainWorld("goferBrowser", {
   }),
   // A picture of the page, shown while Raticode draws something over it.
   viewSnapshot: (id) => browserAction(id, "view-snapshot"),
-  onFrame: (callback) => subscribeToBrowserEvent("gofer:browser-frame", callback),
-  onFirefox: (callback) => subscribeToBrowserEvent("gofer:browser-firefox", callback),
-  onAgentClose: (callback) => subscribeToBrowserEvent("gofer:browser-agent-close", callback),
-  onAgentOpen: (callback) => subscribeToBrowserEvent("gofer:browser-agent-open", callback),
-  onCommand: (callback) => subscribeToBrowserEvent("gofer:browser-command", callback),
-  onDownloads: (callback) => subscribeToBrowserEvent("gofer:browser-downloads", callback),
-  onMedia: (callback) => subscribeToBrowserEvent("gofer:browser-media", callback),
-  onLibraryChanged: (callback) => subscribeToBrowserEvent("gofer:browser-library-changed", callback),
-  onOpenFile: (callback) => subscribeToBrowserEvent("gofer:browser-open-file", callback),
-  onOpenTab: (callback) => subscribeToBrowserEvent("gofer:browser-open-tab", callback),
+  onFrame: (callback) => subscribeToChannel("gofer:browser-frame", callback),
+  onFirefox: (callback) => subscribeToChannel("gofer:browser-firefox", callback),
+  onAgentClose: (callback) => subscribeToChannel("gofer:browser-agent-close", callback),
+  onAgentOpen: (callback) => subscribeToChannel("gofer:browser-agent-open", callback),
+  onCommand: (callback) => subscribeToChannel("gofer:browser-command", callback),
+  onDownloads: (callback) => subscribeToChannel("gofer:browser-downloads", callback),
+  onMedia: (callback) => subscribeToChannel("gofer:browser-media", callback),
+  onLibraryChanged: (callback) => subscribeToChannel("gofer:browser-library-changed", callback),
+  onOpenFile: (callback) => subscribeToChannel("gofer:browser-open-file", callback),
+  onOpenTab: (callback) => subscribeToChannel("gofer:browser-open-tab", callback),
   // Raticode as the computer's web browser: links and web pages other apps open
   // with it, and the system's default-browser setting. The user makes the change
   // in the system's own settings; on Linux after a dialog from the main process.
   defaultBrowser: (action) => ipcRenderer.invoke("gofer:default-browser", {
     action: ["take-opens", "status", "open-settings", "make-default"].includes(action) ? action : "",
   }),
-  onExternalOpen: (callback) => subscribeToBrowserEvent("gofer:external-open", callback),
-  onState: (callback) => subscribeToBrowserEvent("gofer:browser-state", callback),
+  onExternalOpen: (callback) => subscribeToChannel("gofer:external-open", callback),
+  onState: (callback) => subscribeToChannel("gofer:browser-state", callback),
 });
 
 // Only plain values cross the bridge; credentials go straight to the main process.
@@ -470,13 +504,15 @@ contextBridge.exposeInMainWorld("goferTerminal", {
     ipcRenderer.invoke("gofer:terminal-close", {
       id: typeof id === "string" ? id : "",
     }),
+  // This window's terminals running a program other than their shell: [{ id, program }].
+  busy: () => ipcRenderer.invoke("gofer:terminal-busy"),
   completeEditor: (requestId) =>
     ipcRenderer.invoke("gofer:terminal-editor-complete", {
       requestId: typeof requestId === "string" ? requestId : "",
     }),
-  onData: (callback) => subscribeToTerminalEvent("gofer:terminal-data", callback),
-  onOpenEditor: (callback) => subscribeToTerminalEvent("gofer:terminal-open-editor", callback),
-  onExit: (callback) => subscribeToTerminalEvent("gofer:terminal-exit", callback),
+  onData: (callback) => subscribeToChannel("gofer:terminal-data", callback),
+  onOpenEditor: (callback) => subscribeToChannel("gofer:terminal-open-editor", callback),
+  onExit: (callback) => subscribeToChannel("gofer:terminal-exit", callback),
 });
 
 async function createTerminal(options = {}) {
@@ -532,11 +568,55 @@ function browserAction(id, action, extra = {}) {
   });
 }
 
-function subscribeToBrowserEvent(channel, callback) {
+// Every browser tab and terminal subscribes to the same few channels, so each
+// channel gets one ipcRenderer listener that hands the payload to all of its
+// subscribers. The listener is added with the first subscriber and removed with
+// the last one, and one subscriber that throws can't stop the rest.
+const channelSubscribers = new Map();
+
+function subscribeToChannel(channel, callback) {
   if (typeof callback !== "function") return () => {};
-  const listener = (_event, payload) => callback(payload);
-  ipcRenderer.on(channel, listener);
-  return () => ipcRenderer.removeListener(channel, listener);
+  let channelState = channelSubscribers.get(channel);
+  if (!channelState) {
+    const subscribers = new Set();
+    const listener = (_event, payload) => {
+      for (const subscriber of [...subscribers]) {
+        // A subscriber removed by an earlier one during this event is skipped.
+        if (!subscribers.has(subscriber)) continue;
+        try {
+          subscriber.callback(payload);
+        } catch (error) {
+          reportSubscriberError(channel, error);
+        }
+      }
+    };
+    channelState = { listener, subscribers };
+    channelSubscribers.set(channel, channelState);
+    ipcRenderer.on(channel, listener);
+  }
+  // A fresh entry per call keeps the old meaning when one callback subscribes
+  // twice: it runs twice, and each unsubscribe removes one of them.
+  const subscriber = { callback };
+  channelState.subscribers.add(subscriber);
+  return () => {
+    const current = channelSubscribers.get(channel);
+    if (!current?.subscribers.delete(subscriber) || current.subscribers.size) return;
+    channelSubscribers.delete(channel);
+    ipcRenderer.removeListener(channel, current.listener);
+  };
+}
+
+function reportSubscriberError(channel, error) {
+  // reportError raises the window "error" event, which the renderer log records.
+  if (typeof globalThis.reportError === "function") {
+    try {
+      globalThis.reportError(error);
+      return;
+    } catch {
+      // Fall through to the console.
+    }
+  }
+  console.error(`A ${channel} subscriber failed:`, error);
 }
 
 async function trustProjectRoot(targetPath) {
@@ -556,13 +636,6 @@ async function trustProjectRoot(targetPath) {
     }
     throw error;
   }
-}
-
-function subscribeToTerminalEvent(channel, callback) {
-  if (typeof callback !== "function") return () => {};
-  const listener = (_event, payload) => callback(payload);
-  ipcRenderer.on(channel, listener);
-  return () => ipcRenderer.removeListener(channel, listener);
 }
 
 function listDirectory(options = {}) {

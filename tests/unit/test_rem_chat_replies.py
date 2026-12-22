@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -13,6 +17,7 @@ from gofer.ui import rem_chat_replies
 from gofer.ui.chat_jobs import ChatJobs
 from gofer.ui.chat_steering import ChatSteering
 from gofer.ui.rem_home import RemHome
+from gofer.ui.rem_home_models import RemConflict
 from gofer.ui.rem_home_store import RemHomeStore
 
 
@@ -241,6 +246,111 @@ def test_the_window_brings_whole_groups_and_roots_sum_up_tasks_and_files(tmp_pat
     assert all("replies" not in m for m in window)
 
 
+def test_reply_extras_limits_replies_before_decoding(tmp_path: Path):
+    store = RemHomeStore(tmp_path)
+    ids = [f"m{number}" for number in range(10_000)]
+    with store.connect() as db:
+        store.message(db, "Any updates?", identity="ask", role="user")
+        db.executemany(
+            "INSERT INTO messages(id, body) VALUES(?, ?)",
+            (
+                (key, json.dumps({"id": key, "role": "rem", "body": key, "reply_root": "ask"}))
+                for key in ids
+            ),
+        )
+    window = store.conversation(limit=200)["messages"]
+    assert [m["id"] for m in window] == ids[-200:]
+    with patch.object(rem_chat_replies.json, "loads", wraps=json.loads) as decode:
+        extras = store.reply_extras(window)
+    assert [m["id"] for m in extras] == ["ask"]
+    assert decode.call_count <= 201
+    assert [m["id"] for m in store.conversation_thread("ask")] == ["ask", *ids]
+
+
+def test_reply_extras_limits_each_thread_before_skipping_shown_and_hidden_replies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(rem_chat_replies, "MAX_EXTRA_REPLIES", 3)
+    store = RemHomeStore(tmp_path)
+    with store.connect() as db:
+        store.message(db, "First", identity="a")
+        store.message(db, "Second", identity="b")
+        for number in range(4):
+            for root in ("a", "b"):
+                key = f"{root}{number}"
+                store.message(db, key, identity=key, refers_to=root, diagnostic="private")
+        store.message(db, "Replaced", identity="a4", refers_to="a", replaced_by="a5")
+        store.message(db, "Latest", identity="b4", refers_to="b")
+    page = store.page("a3", limit=3)["messages"]
+    assert [m["id"] for m in page] == ["b1", "a2", "b2"]
+    # Both threads keep replies 2 through 4. Neither overlap nor a hidden reply
+    # brings an older reply back into the extras.
+    extras = store.reply_extras(page)
+    assert [m["id"] for m in extras] == ["a", "b", "a3", "b3", "b4"]
+    assert all("diagnostic" not in m for m in extras)
+    assert [m["id"] for m in store.conversation_thread("a")] == ["a", "a0", "a1", "a2", "a3"]
+
+
+def test_a_roots_tasks_end_with_the_newest_heard_from_and_files_name_their_tasks(tmp_path: Path):
+    store = RemHomeStore(tmp_path)
+    shots = [tmp_path / f"shot-{n}.png" for n in range(3)]
+    for shot in shots:
+        shot.write_bytes(b"png")
+    with store.connect() as db:
+        store.message(db, "Do the three jobs", identity="u1", role="user")
+        for name in ("a", "b", "c"):
+            store.message(
+                db,
+                f"Started {name}.",
+                identity=f"queued-{name}",
+                refers_to="u1",
+                work={"task_id": name, "run_id": f"run-{name}", "state": "queued"},
+            )
+        # Task a, started first, finishes last; c's update links a's screenshot again.
+        store.message(
+            db,
+            "c is done.",
+            identity="finished-c",
+            refers_to="queued-c",
+            work={"task_id": "c", "run_id": "run-c", "state": "succeeded"},
+            files=[{"name": "shot-0.png", "path": str(shots[0])}],
+        )
+        store.message(
+            db,
+            "a is done.",
+            identity="finished-a",
+            refers_to="queued-a",
+            work={"task_id": "a", "run_id": "run-a", "state": "succeeded"},
+            files=[
+                {"name": "shot-0.png", "path": str(shots[0])},
+                {"name": "shot-1.png", "path": str(shots[1])},
+            ],
+        )
+        # Rem's own answer, with no task, links a file too.
+        store.message(
+            db,
+            "Here's the summary.",
+            identity="answer",
+            refers_to="u1",
+            files=[{"name": "shot-2.png", "path": str(shots[2])}],
+        )
+    window = store.conversation()["messages"]
+    rem_chat_replies.summarize(window, store.reply_extras(window))
+    [root] = [m for m in window if m["id"] == "u1"]
+    summary = root["replies"]
+    # The task heard from most recently is last, with its newest card and its first card's ID.
+    assert [(t["task_id"], t["state"], t["message_id"]) for t in summary["tasks"]] == [
+        ("b", "queued", "queued-b"),
+        ("c", "succeeded", "queued-c"),
+        ("a", "succeeded", "queued-a"),
+    ]
+    assert [(f["name"], f["task_ids"]) for f in summary["files"]] == [
+        ("shot-0.png", ["c", "a"]),
+        ("shot-1.png", ["a"]),
+        ("shot-2.png", []),
+    ]
+
+
 def test_an_unread_reply_shows_in_its_group_before_rem_reads_it(tmp_path: Path):
     store = RemHomeStore(tmp_path)
     with store.connect() as db:
@@ -337,6 +447,98 @@ def test_rems_answer_to_a_reply_and_its_tasks_join_the_replies(home: RemHome):
     assert len(joined) == 4  # the user's reply, Rem's reply and one card for each task
 
 
+def test_conversation_threads_reuse_unchanged_replies(tmp_path: Path):
+    store = RemHomeStore(tmp_path)
+    with store.connect() as db:
+        store.message(db, "Progress", identity="root", role="user")
+        db.executemany(
+            "INSERT INTO messages(id, body) VALUES(?, json_object("
+            "'id', ?, 'reply_root', 'root', 'role', 'rem', 'work', json_object('task_id', ?)))",
+            ((str(i), str(i), "task-1" if i == 10 else "task-2") for i in range(10_000)),
+        )
+
+    speaker_rows = 0
+
+    def count(cursor: sqlite3.Cursor, row: tuple[Any, ...]) -> sqlite3.Row:
+        nonlocal speaker_rows
+        # The speaker query returns root, ID, role, Rem and task for each message.
+        if len(row) == 5:
+            speaker_rows += 1
+        return sqlite3.Row(cursor, row)
+
+    def read() -> list[dict[str, Any]]:
+        with store.read() as db:
+            db.row_factory = count
+            return store.conversation_threads(db)
+
+    first = read()
+    assert first[0]["replies"] == 10_000 and first[0]["for_you"]
+    assert speaker_rows == 10_001
+    speaker_rows = 0
+    assert read() == first
+    assert speaker_rows == 0
+
+    # A caller can change its copy. Only settings and runs change in the store.
+    first[0]["rems"].clear()
+    store.change_conversation_thread("root", {"read": True, "title": "Status", "pinned": True})
+    with store.connect() as db:
+        add_run(store, db, "run-1", "manual:1")
+    [current] = read()
+    assert current["rems"] == ["rem"] and current["running"]
+    assert current["title"] == "Status" and current["pinned"]
+    assert not current["unread"] and not current["for_you"]
+    with store.connect() as db:
+        db.execute("UPDATE runs SET state='succeeded'")
+    assert not read()[0]["running"]
+    assert speaker_rows == 0
+
+
+def test_conversation_summaries_follow_the_readers_message_snapshot(tmp_path: Path):
+    store = RemHomeStore(tmp_path)
+    other = RemHomeStore(tmp_path)
+    with store.connect() as db:
+        store.message(db, "Plan", identity="plan")
+        store.message(db, "Ready", identity="ready", reply_root="plan")
+
+    with store.read() as before:
+        [original] = store.conversation_threads(before)
+        with store.connect() as writer:
+            writer.execute("UPDATE messages SET body=json_set(body, '$.body', 'Draft')")
+            assert store.conversation_threads(writer)[0]["title"] == "Draft"
+            writer.rollback()
+        # Two committed edits reuse the rolled-back counter, on another connection.
+        with other.connect() as writer:
+            writer.execute("UPDATE messages SET body=json_set(body, '$.body', 'Published')")
+        [current] = store.conversation()["conversation_threads"]
+        assert current["title"] == "Published"
+        assert store.conversation_threads(before) == [original]
+    assert store.conversation()["conversation_threads"] == [current]
+
+
+def test_concurrent_conversation_renames_compare_and_write_together(tmp_path: Path):
+    store = RemHomeStore(tmp_path)
+    with store.connect() as db:
+        store.message(db, "Travel plans", identity="plan")
+        store.message(db, "When?", identity="reply", reply_root="plan")
+    ready = Barrier(2)
+
+    def save(title: str) -> str | None:
+        ready.wait(timeout=10)
+        try:
+            store.change_conversation_thread(
+                "plan", {"expected_title": "Travel plans", "title": title}
+            )
+        except RemConflict:
+            return None
+        return title
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        answers = list(pool.map(save, ["Train times", "Hotel bookings"]))
+    [saved] = store.conversation()["conversation_threads"]
+    assert answers.count(None) == 1
+    assert saved["title"] in answers
+
+
 def test_conversation_threads_list_newest_activity_first_with_pins_names_and_read_marks(
     tmp_path: Path,
 ):
@@ -388,6 +590,21 @@ def test_conversation_threads_list_newest_activity_first_with_pins_names_and_rea
         store.message(db, "Fixed.", identity="f1", refers_to="queued-run-1")
     [login] = [t for t in store.conversation()["conversation_threads"] if t["id"] == "u1"]
     assert login["unread"] is True
+
+
+def test_conversation_read_rejects_invalid_sequences_and_cannot_cover_future_replies(tmp_path):
+    store = RemHomeStore(tmp_path)
+    with store.connect() as db:
+        store.message(db, "Any news?", identity="ask", role="user")
+        store.message(db, "Checking.", identity="reply-ask")
+    for invalid in (None, True, "2", 2.5, 0, -1):
+        with pytest.raises(ValueError, match="read_seq"):
+            store.change_conversation_thread("ask", {"read": True, "read_seq": invalid})
+    assert store.conversation()["conversation_threads"][0]["unread"]
+    store.change_conversation_thread("ask", {"read": True, "read_seq": 9999})
+    with store.connect() as db:
+        store.message(db, "Done.", identity="done", refers_to="reply-ask")
+    assert store.conversation()["conversation_threads"][0]["unread"]
 
 
 def test_a_self_work_card_no_one_answered_yet_is_a_conversation_thread_with_no_replies(
@@ -592,3 +809,139 @@ def test_finding_a_tasks_thread_reads_an_index_not_the_whole_chat(tmp_path: Path
         # Grouping a store from before threads existed reads the index too: done once, fast.
         db.execute("UPDATE messages SET body=json_remove(body, '$.reply_root')")
         assert rem_chat_replies.stamp_existing(db) == 2950
+
+
+def add_self_work_run(
+    db: Any,
+    run_id: str,
+    task_id: str,
+    objective: dict[str, str] | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    """A run self-work started, serving [objective] when given; returns its card's work."""
+    body: dict[str, Any] = {"id": run_id, "self_work": {"kind": "ticket"}, **extra}
+    if objective:
+        body["objective"] = objective
+    db.execute(
+        "INSERT INTO runs(id, task, occurrence, state, body) VALUES(?,?,?,?,?)",
+        (run_id, task_id, f"ticket:{run_id}:1", "queued", json.dumps(body)),
+    )
+    return {"task_id": task_id, "run_id": run_id, "self_work": "ticket"}
+
+
+SPEED = {"id": "obj-speed", "text": "Make  the board\nfaster"}
+DOCS = {"id": "obj-docs", "text": "Document every setting"}
+
+
+def test_self_work_on_one_objective_shares_one_conversation_thread(tmp_path: Path):
+    store = RemHomeStore(tmp_path)
+    with store.connect() as db:
+        a = add_self_work_run(db, "run-a", "task-a", SPEED)
+        store.message(db, "Started REM-1.", identity="queued-run-a", work=a)
+        b = add_self_work_run(db, "run-b", "task-b", SPEED)
+        store.message(db, "Started REM-2.", identity="queued-run-b", work=b)
+        c = add_self_work_run(db, "run-c", "task-c", DOCS)
+        store.message(db, "Started REM-3.", identity="queued-run-c", work=c)
+        # Ranking and research toward no objective share the Rem's other thread.
+        d = add_self_work_run(db, "run-d", "task-d")
+        store.message(db, "Ranking the backlog.", identity="queued-run-d", work=d)
+        e = add_self_work_run(db, "run-e", "task-e")
+        store.message(db, "Researching.", identity="queued-run-e", work=e)
+        # Another Rem's work toward no objective goes in that Rem's own.
+        f = add_self_work_run(db, "run-f", "task-f", rem_id="cody")
+        store.message(db, "Ranking.", identity="queued-run-f", work=f, rem_id="cody")
+        # A ticket the user moved to In progress is theirs: it keeps a thread of its own.
+        u = add_self_work_run(db, "run-u", "task-u", SPEED)
+        db.execute(
+            "UPDATE runs SET body=json_set(body, '$.self_work.origin', 'user') WHERE id='run-u'"
+        )
+        store.message(db, "Started REM-4.", identity="queued-run-u", work=u)
+        # A task's own updates still follow its first card into the objective's thread.
+        store.message(
+            db,
+            "REM-2 is done.",
+            identity="finished-run-b-0",
+            kind="task_update",
+            work=b,
+            refers_to="queued-run-b",
+        )
+        # A task started again from the board later joins the same thread.
+        again = add_self_work_run(db, "run-a2", "task-a2", SPEED)
+        store.message(db, "Started REM-1 again.", identity="queued-run-a2", work=again)
+    assert roots(store) == {
+        "queued-run-a": None,
+        "queued-run-b": "queued-run-a",
+        "queued-run-c": None,
+        "queued-run-d": None,
+        "queued-run-e": "queued-run-d",
+        "queued-run-f": None,
+        "queued-run-u": None,
+        "finished-run-b-0": "queued-run-a",
+        "queued-run-a2": "queued-run-a",
+    }
+    listed = {t["id"]: t for t in store.conversation()["conversation_threads"]}
+    assert [(k, t["title"], t["replies"], t["renamed"]) for k, t in listed.items()] == [
+        ("queued-run-a", "Make the board faster", 3, False),
+        ("queued-run-u", "Started REM-4.", 0, False),
+        ("queued-run-f", rem_chat_replies.OTHER_SELF_WORK, 0, False),
+        ("queued-run-d", rem_chat_replies.OTHER_SELF_WORK, 1, False),
+        ("queued-run-c", "Document every setting", 0, False),
+    ]
+    assert listed["queued-run-f"]["started_by"] == "cody"
+    # The root sums up every task in the thread, so each is one click away.
+    window = store.conversation()["messages"]
+    rem_chat_replies.summarize(window, store.reply_extras(window))
+    [root] = [m for m in window if m["id"] == "queued-run-a"]
+    assert [w["task_id"] for w in root["replies"]["tasks"]] == ["task-a", "task-b", "task-a2"]
+    # Pin, rename and read marks work on it like any thread; an empty name goes back to
+    # the objective's.
+    changed = store.change_conversation_thread(
+        "queued-run-a", {"pinned": True, "title": "Speed", "read": True}
+    )
+    assert (changed["pinned"], changed["title"], changed["unread"]) == (True, "Speed", False)
+    reset = store.change_conversation_thread(
+        "queued-run-a", {"title": "", "expected_title": "Speed"}
+    )
+    assert reset["title"] == "Make the board faster"
+    assert not reset["renamed"] and reset["pinned"] and not reset["unread"]
+    # New self-work on that objective makes the thread unread again.
+    with store.connect() as db:
+        g = add_self_work_run(db, "run-g", "task-g", SPEED)
+        store.message(db, "Started REM-5.", identity="queued-run-g", work=g)
+    [speed] = [t for t in store.conversation()["conversation_threads"] if t["pinned"]]
+    assert (speed["id"], speed["replies"], speed["unread"]) == ("queued-run-a", 4, True)
+
+
+def test_self_work_threads_are_found_through_an_index(tmp_path: Path):
+    store = RemHomeStore(tmp_path)
+    with store.connect() as db:
+        plan = " ".join(
+            str(row[-1])
+            for row in db.execute(
+                "EXPLAIN QUERY PLAN SELECT id, json_extract(body, '$.reply_root') FROM messages "
+                f"WHERE json_extract(body, '$.{rem_chat_replies.SELF_WORK_THREAD}')=? "
+                "ORDER BY seq LIMIT 1",
+                ("objective:x",),
+            )
+        )
+    assert "message_self_work_thread" in plan
+
+
+def test_self_work_from_before_keeps_its_threads(tmp_path: Path):
+    store = RemHomeStore(tmp_path)
+    with store.connect() as db:
+        # A card self-work wrote before its objective had a thread stays a thread of its own.
+        old = add_self_work_run(db, "run-old", "task-old", SPEED)
+        db.execute(
+            "INSERT INTO messages(id, body) VALUES(?, ?)",
+            ("queued-run-old", json.dumps({"id": "queued-run-old", "role": "rem", "work": old})),
+        )
+        new = add_self_work_run(db, "run-new", "task-new", SPEED)
+        store.message(db, "Started REM-6.", identity="queued-run-new", work=new)
+        later = add_self_work_run(db, "run-later", "task-later", SPEED)
+        store.message(db, "Started REM-7.", identity="queued-run-later", work=later)
+    assert roots(store) == {
+        "queued-run-old": None,
+        "queued-run-new": None,
+        "queued-run-later": "queued-run-new",
+    }

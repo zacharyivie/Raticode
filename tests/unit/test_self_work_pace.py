@@ -3,7 +3,7 @@
 import json
 import random
 import sqlite3
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -53,27 +53,131 @@ def test_the_line_runs_from_zero_to_the_aim_before_the_reset():
     assert pacing.line_at(START - timedelta(hours=1), START, finish, 97) == 0
 
 
-def test_on_an_even_pace_one_start_waits_for_the_line():
-    # 82.5 hours in: the line is at 48.5%.
+def test_on_the_line_the_next_start_is_when_the_line_passes_the_percent_used_now():
+    # 82.5 hours in: the line is at 48.5%. On it, nothing new starts.
     clock = hours(82.5)
     found = pacing.plan([weekly(48.5, clock)], {}, 0, clock)
     assert found.state == pacing.AHEAD and found.starts == 0
     assert found.line == pytest.approx(48.5)
-    # The next start comes once the line has room for one task: 1.5 points, about 2.6 hours.
-    assert found.next_start_at is not None
-    assert found.next_start_at - clock == pytest.approx(
-        timedelta(hours=2.55), abs=timedelta(minutes=1)
-    )
+    # At 49% the next start is when the line reaches 49%: 49/97 of 165 hours, with no room
+    # added for the task that starts then.
+    found = pacing.plan([weekly(49, clock)], {}, 0, clock)
+    assert found.next_start_at == START + timedelta(hours=165) * (49 / 97)
+    # And a moment later, with the line just past 49%, one task starts.
+    later = found.next_start_at + timedelta(seconds=1)
+    assert pacing.plan([weekly(49, later)], {}, 0, later).starts == 1
 
 
-def test_behind_the_line_fills_threads_and_room_is_kept_for_running_tasks():
+def test_behind_the_line_one_task_per_room_runs_at_once():
     clock = hours(82.5)
     found = pacing.plan([weekly(40, clock)], {}, 0, clock)
-    # 8.5 points under the line, 1.5 per task: 5 may start.
+    # 8.5 points under the line, 1.5 per task: 5 may run at once.
     assert found.state == pacing.ROOM and found.starts == 5
-    # Each running task keeps its 1.5 points.
     assert pacing.plan([weekly(40, clock)], {}, 2, clock).starts == 3
-    assert pacing.plan([weekly(40, clock)], {}, 5, clock).starts == 0
+    # Half a point under the line still starts one task.
+    assert pacing.plan([weekly(48, clock)], {}, 0, clock).starts == 1
+    # Running tasks that fill the room hold new work without a time: never the reset.
+    busy = pacing.plan([weekly(40, clock)], {}, 5, clock)
+    assert busy.state == pacing.BUSY and busy.starts == 0 and busy.next_start_at is None
+    key, text = pacing.limit(busy, "Claude Code", UTC, clock) or ("", "")
+    assert key == "pace_busy"
+    assert text == (
+        "Holding new work: Claude Code's weekly allowance is 40% used, 8.5% under its pace "
+        "line (48.5%), and the 5 self-work tasks running on it already take that room. More "
+        "start as running work finishes or the line rises. Running work finishes normally."
+    )
+    assert "reset" not in text
+
+
+# The reported Claude Code week of 9 December: aim 100%, 3 hours before the reset, which is
+# Fri 00:00 in the user's zone (UTC-5). Readings from the user's usage store.
+CLAUDE_RESET = datetime(2026, 12, 11, 5, tzinfo=UTC)
+CLAUDE_FINISH = CLAUDE_RESET - timedelta(hours=3)
+CLAUDE_BEGAN = CLAUDE_RESET - pacing.WEEK
+EASTERN = timezone(timedelta(hours=-5))
+
+
+def claude_week(used: float, clock: datetime) -> list[pacing.Window]:
+    return [
+        weekly(used, clock, resets=CLAUDE_RESET, label="Weekly allowance"),
+        weekly(0, clock, resets=CLAUDE_RESET, window_id="seven_day_fable", label="Weekly Fable"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("used", "clock", "running", "message"),
+    [
+        # 16:30 UTC, 4 tasks running. Before: next start Thu 05:19 (room for 5 tasks added),
+        # and the reset with 12 or more running.
+        (
+            83,
+            datetime(2026, 12, 9, 16, 30, tzinfo=UTC),
+            4,
+            "83% used, 3.3% ahead of its pace line (79.7%). Next start around 16:57, when the "
+            "line reaches 83%.",
+        ),
+        # 18:55 UTC, 10 tasks running. Before: "It starts again after the reset at Fri 00:00",
+        # because 85 + 1.5 points for each of 11 tasks passed the 100% aim.
+        (
+            85,
+            datetime(2026, 12, 9, 18, 55, tzinfo=UTC),
+            10,
+            "85% used, 3.8% ahead of its pace line (81.2%). Next start around 20:15, when the "
+            "line reaches 85%.",
+        ),
+        # 23:16 UTC, nothing running. Before: "Next start around Thu 03:40", 1.5 points later.
+        (
+            88,
+            datetime(2026, 12, 9, 23, 16, tzinfo=UTC),
+            0,
+            "88% used, 4.2% ahead of its pace line (83.8%). Next start around Thu 01:12, when "
+            "the line reaches 88%.",
+        ),
+    ],
+)
+def test_the_reported_week_waits_only_for_the_line_to_reach_the_percent_used_now(
+    used: float, clock: datetime, running: int, message: str
+):
+    """Reported 9 December: "83% usage used does not mean you should wait until the reset on
+    Friday." The hold and the next start follow only the percent used now, the line and the
+    aim: no room is added for running tasks or the next one."""
+    found = pacing.plan(claude_week(used, clock), {}, running, clock, target=100)
+    assert found.state == pacing.AHEAD and found.held
+    # The next start is when the line reaches the percent used now, whatever is running.
+    reached = CLAUDE_BEGAN + (CLAUDE_FINISH - CLAUDE_BEGAN) * (used / 100)
+    assert found.next_start_at == reached < CLAUDE_RESET - timedelta(hours=20)
+    for others in (0, 4, 10, 15):
+        again = pacing.plan(claude_week(used, clock), {}, others, clock, target=100)
+        assert again.next_start_at == reached
+    key, text = pacing.limit(found, "Claude Code", EASTERN, clock) or ("", "")
+    assert key == "pace"
+    assert text == (
+        f"Holding new work: Claude Code's weekly allowance (Weekly allowance) is {message} "
+        "Running work finishes normally."
+    )
+    assert "reset" not in text
+    # The status Settings shows says the same.
+    view = pacing.view(found, {"allowance_mode": "pace"}, "Claude Code", EASTERN, clock)
+    assert view["next_start_at"] == reached.isoformat()
+    assert view["message"] == text.removesuffix(pacing.AFTER)
+    # Once the line passes the percent, work starts with nothing running.
+    after = reached + timedelta(minutes=1)
+    assert pacing.plan(claude_week(used, after), {}, 0, after, target=100).starts == 1
+
+
+def test_the_reported_week_keeps_the_aim_and_waits_for_the_reset_only_at_it():
+    clock = datetime(2026, 12, 9, 18, 55, tzinfo=UTC)
+    # A 90% aim draws a lower line: 85% is reached at 85/90 of the way to it.
+    found = pacing.plan(claude_week(85, clock), {}, 10, clock, target=90)
+    assert found.next_start_at == CLAUDE_BEGAN + (CLAUDE_FINISH - CLAUDE_BEGAN) * (85 / 90)
+    # At the aim, nothing more starts this week: the reset is the next start, and says why.
+    at_aim = pacing.plan(claude_week(90, clock), {}, 0, clock, target=90)
+    assert at_aim.held and at_aim.next_start_at is None
+    assert (pacing.limit(at_aim, "Claude Code", EASTERN, clock) or ("", ""))[1] == (
+        "Holding new work: Claude Code's weekly allowance (Weekly allowance) is 90% used, "
+        "which reaches the aim (90%). It starts again after the reset at Fri 00:00. Running "
+        "work finishes normally."
+    )
 
 
 def test_ahead_of_the_line_nothing_starts_and_the_sentence_says_when():
@@ -291,7 +395,9 @@ def test_codex_paces_its_5_hour_and_weekly_windows_together():
     finish = CODEX_WEEK_RESET - timedelta(hours=3)
     assert found.window == windows[1]
     assert found.line == pytest.approx(10 + 87 * 2 / ((finish - began) / timedelta(hours=1)))
-    assert found.held
+    # 11% is just under that line (11.07%): one task starts, and a second waits for room.
+    assert found.state == pacing.ROOM and found.starts == 1
+    assert pacing.plan(windows, history, 1, clock).state == pacing.BUSY
 
 
 def test_the_week_binds_before_a_5_hour_window_is_used_up():
@@ -328,13 +434,13 @@ def test_a_5_hour_window_ahead_of_its_own_line_holds_and_is_named():
     five = five_hour(40, clock, hours(86.5))
     found = pacing.plan([weekly(30, clock), five], {}, 0, clock)
     assert found.held and found.window == five and found.line == pytest.approx(19.4)
-    # The line reaches 40% plus room for one task (50%) at 50/97 of 5 hours: 17:04.
-    assert found.next_start_at == hours(81.5) + pacing.FIVE_HOURS * (50 / 97)
+    # The line reaches the 40% used now at 40/97 of 5 hours: 16:33.
+    assert found.next_start_at == hours(81.5) + pacing.FIVE_HOURS * (40 / 97)
     key, text = pacing.limit(found, "Claude Code", UTC, clock) or ("", "")
     assert key == "pace"
     assert text.startswith(
         "Holding new work: Claude Code's 5-hour limit is 40% used, 20.6% ahead of its pace "
-        "line (19.4%). Next start around 17:04."
+        "line (19.4%). Next start around 16:33, when the line reaches 40%."
     )
     # Behind its line, it leaves room: 10 points a task.
     calm = five_hour(5, clock, hours(86.5))
@@ -561,6 +667,196 @@ def test_daily_cap_and_pace_are_one_choice():
     ):
         with pytest.raises(ValueError):
             pacing.resolve(off, bad)
+
+
+# Reading the store ------------------------------------------------------------------------
+
+STORE_CLOCK = datetime(2026, 12, 10, 12, tzinfo=UTC)
+STORE_WEEK_RESET = STORE_CLOCK + timedelta(days=3)
+
+
+def stored_window(
+    window_id: str, percent: float, *, label: str = "", resets: datetime | None = None, **more: Any
+) -> dict[str, Any]:
+    window: dict[str, Any] = {"id": window_id, "label": label, "unit": "percent", "used": percent}
+    if resets is not None:
+        window["resets_at"] = resets.isoformat()
+    return window | more
+
+
+def store_limits(
+    data: Path,
+    windows: list[Any],
+    observed: datetime,
+    *,
+    model: str = "",
+    profile: str = "",
+    provider: str = "claude_code",
+) -> None:
+    with usage_db(data, write=True) as db:
+        db.execute(
+            "INSERT OR REPLACE INTO usage_rate_limits VALUES (?, ?, ?, ?, ?)",
+            (provider, profile, model, observed.isoformat(), json.dumps(windows)),
+        )
+
+
+def test_read_windows_keeps_each_windows_newest_reading_from_the_poll_and_the_turns(
+    tmp_path: Path,
+):
+    clock, week_reset = STORE_CLOCK, STORE_WEEK_RESET
+    five_reset = clock + timedelta(hours=3)
+    # Settings > Usage polled the default sign-in 10 minutes ago.
+    poll = {
+        "id": "claude_code",
+        "provider": "claude_code",
+        "status": "available",
+        "observed_at": (clock - timedelta(minutes=10)).isoformat(),
+        "windows": [
+            stored_window("seven_day", 40, label="Weekly", resets=week_reset),
+            stored_window("five_hour", 20, label="Five-hour allowance", resets=five_reset),
+            stored_window(
+                "credits",
+                12,
+                label="Credits",
+                resets=clock + timedelta(days=4),
+                starts_at=(clock - timedelta(days=10)).isoformat(),
+            ),
+            # Not read: a window that isn't a dict, one without an id, one whose reset has
+            # passed, and one that is neither weekly, 5-hour nor credits.
+            "seven_day",
+            {"label": "Weekly", "unit": "percent", "used": 99},
+            stored_window("seven_day_opus", 90, label="Weekly Opus", resets=clock),
+            stored_window("extra_usage", 50, label="Extra usage"),
+        ],
+    }
+    with usage_db(tmp_path, write=True) as db:
+        db.execute(
+            "INSERT INTO usage_snapshots VALUES (?, ?, ?)",
+            ("claude_code", json.dumps(poll), clock.isoformat()),
+        )
+    # Turns' rate-limit readings five minutes later: the newest reading wins even when lower,
+    # and on a tie the higher percent wins, whichever model's row is read first.
+    five_ago = clock - timedelta(minutes=5)
+    store_limits(
+        tmp_path,
+        [
+            stored_window("seven_day", 42, label="Weekly", resets=week_reset),
+            stored_window("five_hour", 18, label="Five-hour allowance", resets=five_reset),
+        ],
+        five_ago,
+    )
+    store_limits(
+        tmp_path,
+        [stored_window("seven_day", 41, label="Weekly", resets=week_reset)],
+        five_ago,
+        model="a",
+    )
+    store_limits(
+        tmp_path,
+        [stored_window("seven_day", 44, label="Weekly", resets=week_reset)],
+        five_ago,
+        model="z",
+    )
+    # A reading 30 seconds after the clock counts; one 2 minutes after it is left out.
+    store_limits(
+        tmp_path,
+        [stored_window("five_hour", 25, label="Five-hour allowance", resets=five_reset)],
+        clock + timedelta(seconds=30),
+        model="edge",
+    )
+    store_limits(
+        tmp_path,
+        [stored_window("seven_day", 99, label="Weekly", resets=week_reset)],
+        clock + timedelta(minutes=2),
+        model="future",
+    )
+    # Another account's reading of the same provider.
+    other = "work-usage-id"
+    store_limits(
+        tmp_path,
+        [stored_window("seven_day", 70, label="Weekly", resets=week_reset)],
+        five_ago,
+        profile=other,
+    )
+
+    found = {w.id: w for w in pacing.read_windows("claude_code", tmp_path, clock)}
+    assert set(found) == {"seven_day", "five_hour", "credits"}
+    week, five, credits = found["seven_day"], found["five_hour"], found["credits"]
+    assert (week.kind, week.percent, week.observed_at) == (pacing.WEEKLY, 44, five_ago)
+    assert (week.resets_at, week.period, week.label) == (week_reset, pacing.WEEK, "Weekly")
+    assert (five.kind, five.percent, five.period) == (pacing.FIVE_HOUR, 25, timedelta(hours=5))
+    assert five.observed_at == clock + timedelta(seconds=30)
+    # The credits window's period is its start to its reset: 14 days.
+    assert (credits.kind, credits.percent) == (pacing.CREDITS, 12)
+    assert credits.period == timedelta(days=14)
+    assert credits.starts_at == clock - timedelta(days=10)
+    assert credits.observed_at == clock - timedelta(minutes=10)
+
+    # The other account reads its own rows only, never the default sign-in's poll.
+    theirs = pacing.read_windows("claude_code", tmp_path, clock, profile=other)
+    assert [(w.id, w.percent) for w in theirs] == [("seven_day", 70)]
+    # A minute before the clock the +30 s reading is out of range, so the newest 5-hour reading
+    # is the turns' 18% from -5 min, not the poll's higher 20% from -10 min.
+    before = {
+        w.id: w for w in pacing.read_windows("claude_code", tmp_path, clock - timedelta(minutes=1))
+    }
+    assert (before["five_hour"].percent, before["five_hour"].observed_at) == (18, five_ago)
+    assert before["seven_day"].percent == 44
+    # Before the turns' readings, the poll's own are the newest.
+    earlier = clock - timedelta(minutes=8)
+    found = {w.id: w for w in pacing.read_windows("claude_code", tmp_path, earlier)}
+    assert {k: w.percent for k, w in found.items()} == {
+        "seven_day": 40,
+        "five_hour": 20,
+        "credits": 12,
+        "seven_day_opus": 90,
+    }
+
+
+def test_read_history_keeps_the_last_reading_before_the_5_hour_span(tmp_path: Path):
+    from gofer.core.usage_allowance_history import record_allowance_readings
+
+    clock, reset = STORE_CLOCK, STORE_WEEK_RESET
+    with usage_db(tmp_path, write=True) as db:
+        for ago, percent in ((9, 60), (7, 62), (3, 70), (1, 75)):
+            written = record_allowance_readings(
+                db,
+                "claude_code",
+                "",
+                [stored_window("seven_day", percent, label="Weekly", resets=reset)],
+                (clock - timedelta(hours=ago)).isoformat(),
+            )
+            assert written == 1
+
+    history = pacing.read_history("claude_code", tmp_path, clock)
+    assert list(history) == ["seven_day"]
+    # -7 h is the last reading before the 5 1/2 hours, so it is the percent in force when the
+    # current 5-hour window began; -9 h is older than it and left out.
+    assert [(row["observed_at"], row["used_percent"]) for row in history["seven_day"]] == [
+        ((clock - timedelta(hours=ago)).isoformat(), percent)
+        for ago, percent in ((7, 62), (3, 70), (1, 75))
+    ]
+    assert pacing.read_history("claude_code", tmp_path, clock, profile="work-usage-id") == {}
+
+    # The week's current reading is ahead of this 5-hour window's share, so the week binds,
+    # with a line that starts at the 70% saved before the window began two hours ago.
+    store_limits(
+        tmp_path,
+        [
+            stored_window("seven_day", 76, label="Weekly", resets=reset),
+            stored_window(
+                "five_hour", 20, label="Five-hour allowance", resets=clock + timedelta(hours=3)
+            ),
+        ],
+        clock - timedelta(minutes=2),
+    )
+    found = pacing.plan_account({}, "claude_code", tmp_path, 0, clock)
+    assert found.held and found.state == pacing.AHEAD and found.starts == 0
+    assert found.window is not None and found.window.id == "seven_day"
+    assert found.five is not None and found.five.id == "five_hour" and found.share
+    # 70% plus 2 of the 71 hours from the window's start to the aim's finish of the 27% left.
+    assert found.line == pytest.approx(70 + 27 * 2 / 71)
+    assert found.used == 76
 
 
 # Self-work --------------------------------------------------------------------------------

@@ -1,7 +1,10 @@
 package dev.raticode.mobile
 
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -47,11 +50,14 @@ class SelfWorkObjectivesUiTest {
     private val global get() = objectives.items.single { it.id == "g1" }
     private val trading = "22222222-2222-5222-8222-222222222222"
 
+    private val shown = mutableStateOf(view)
+    private var saveStop: suspend (JSONObject) -> String? = { null }
+
     private fun show() = compose.setContent {
         RaticodeTheme {
-            Surface(color = MaterialTheme.colorScheme.background) {
-                SelfWorkBody(view, null, busy = false, connected = true, error = null, showSettings = true, onSettings = {},
-                    projectsEnabled = true, onProjects = {}, onTicket = {}, onStop = { stopSent += it }, onObjectives = { objectivesSent += it },
+            Surface(modifier = Modifier.systemBarsPadding(), color = MaterialTheme.colorScheme.background) {
+                SelfWorkBody(shown.value, null, busy = false, connected = true, error = null, showSettings = true, onSettings = {},
+                    projectsEnabled = true, onProjects = {}, onTicket = {}, onStop = { stopSent += it; saveStop(it) }, onObjectives = { objectivesSent += it },
                     onSeen = {}) { settingsSent += it }
             }
         }
@@ -229,12 +235,84 @@ class SelfWorkObjectivesUiTest {
         compose.onNodeWithTag("selfWorkStopSave").assertIsEnabled().performClick()
         compose.waitForIdle()
         val sent = stopSent.single()
-        assertSame(Kanban.stopParams(view.stop, "  REM-1 is done ", "23:30", "tomorrow"), sent)
+        assertSame(Kanban.stopParams(view.stop!!, "  REM-1 is done ", "23:30", "tomorrow"), sent)
         assertEquals(4L, sent.getLong("expected_revision"))
         assertEquals("REM-1 is done", sent.getString("condition"))
         assertEquals("""{"time":"23:30","day":"tomorrow"}""", sent.getJSONObject("no_later_than").toString())
         compose.onNodeWithTag("selfWorkStopEditor").assertDoesNotExist()
         assertTrue(objectivesSent.isEmpty() && settingsSent.isEmpty())
+    }
+
+    @Test fun aNewConditionDuringATimeEditMustBeReviewedBeforeSaving() {
+        show()
+        node("selfWorkStopEdit").performClick()
+        val condition = compose.onNodeWithTag("selfWorkStopCondition")
+        val time = compose.onNodeWithTag("selfWorkStopTime")
+        val save = compose.onNodeWithTag("selfWorkStopSave")
+        time.performTextReplacement("17:00")
+        compose.onNodeWithTag("selfWorkStopDay:today").performClick()
+        val newer = view.stop!!.copy(revision = 5, condition = "REM-220 is done", noLaterThanLabel = "6 PM today",
+            noLaterThan = "2026-12-14T23:00:00Z", label = "Stops when “REM-220 is done”, or at 6 PM today at the latest")
+        compose.runOnIdle { shown.value = view.copy(stop = newer) }
+        save.assertIsNotEnabled().assertIsDisplayed()
+        compose.onNode(hasText(newer.label) and hasAnyAncestor(isDialog())).assertIsDisplayed()
+        condition.assertTextContains("REM-205 to REM-212 are done")
+        time.assertTextContains("17:00")
+        Screenshots.take("stop-newer-condition.png")
+        compose.onNodeWithTag("selfWorkStopUpdate").performClick()
+        condition.assertTextContains(newer.condition)
+        assertNothingSent()
+        val answer = kotlinx.coroutines.CompletableDeferred<String?>()
+        saveStop = { answer.await() }
+        save.assertIsEnabled().performClick()
+        save.assertIsNotEnabled()
+        assertSame(Kanban.stopParams(newer, newer.condition, "17:00", "today"), stopSent.single())
+        answer.complete("That time has already passed.")
+        compose.onNodeWithText("That time has already passed.").assertIsDisplayed()
+        time.assertTextContains("17:00")
+        compose.onNodeWithTag("selfWorkStopDay:today").assertIsSelected()
+        Screenshots.take("stop-refused-time.png")
+        time.performTextClearance()
+        time.performTextInput("20:00")
+        saveStop = { null }
+        save.performClick()
+        compose.onNodeWithTag("selfWorkStopEditor").assertDoesNotExist()
+        assertSame(Kanban.stopParams(newer, newer.condition, "20:00", "today"), stopSent.last())
+    }
+
+    @Test fun firstSaveSendsZeroAndKeepsTheDraftAfterAConcurrentCreationAndTimeChange() {
+        val initial = view.stop!!.copy(revision = 0, active = false, condition = "", label = "", noLaterThan = "", noLaterThanLabel = "")
+        val newer = initial.copy(active = true, revision = 1, condition = "Finish the release", label = "Stops when “Finish the release”")
+        shown.value = view.copy(stop = initial, settings = view.settings.copy(enabled = true))
+        show()
+        node("selfWorkStopAdd").performClick()
+        val condition = compose.onNodeWithTag("selfWorkStopCondition")
+        val save = compose.onNodeWithTag("selfWorkStopSave")
+        condition.performTextReplacement("Finish the review")
+        saveStop = {
+            shown.value = shown.value.copy(stop = newer)
+            "The stop condition changed."
+        }
+        save.performClick()
+        save.assertIsNotEnabled()
+        assertEquals(0L, stopSent.single().getLong("expected_revision"))
+        compose.onNodeWithText("The stop condition changed.").assertIsDisplayed()
+        compose.onNode(hasText(newer.label) and hasAnyAncestor(isDialog())).assertIsDisplayed()
+        condition.assertTextContains("Finish the review")
+        compose.onNodeWithTag("selfWorkStopUpdate").performClick()
+        val timed = newer.copy(revision = 2, noLaterThan = "2026-12-14T23:00:00Z", noLaterThanLabel = "6 PM today",
+            label = "Stops when “Finish the release”, or at 6 PM today at the latest")
+        compose.runOnIdle { shown.value = shown.value.copy(stop = timed) }
+        save.assertIsNotEnabled()
+        compose.onNode(hasText(timed.label) and hasAnyAncestor(isDialog())).assertIsDisplayed()
+        compose.onNodeWithTag("selfWorkStopUpdate").performClick()
+        condition.assertTextContains("Finish the review")
+        saveStop = { null }
+        save.performClick()
+        compose.onNodeWithTag("selfWorkStopEditor").assertDoesNotExist()
+        assertEquals(2, stopSent.size)
+        assertEquals(2L, stopSent.last().getLong("expected_revision"))
+        assertFalse(stopSent.last().has("no_later_than"))
     }
 
     @Test fun clearSendsClearStopParams() {
@@ -247,6 +325,61 @@ class SelfWorkObjectivesUiTest {
         assertEquals(4L, sent.getLong("expected_revision"))
         assertTrue(objectivesSent.isEmpty() && settingsSent.isEmpty())
     }
+
+    private fun refusedClear(refreshFirst: Boolean) {
+        val reply = kotlinx.coroutines.CompletableDeferred<String?>()
+        saveStop = { reply.await() }
+        show()
+        val clear = node("selfWorkStopClear")
+        clear.performClick()
+        clear.assertIsNotEnabled()
+        assertSame(Kanban.clearStopParams(view.stop!!), stopSent.single())
+
+        val newer = view.stop!!.copy(revision = 5, condition = "REM-220 is done", noLaterThanLabel = "6 PM today",
+            noLaterThan = "2026-12-14T23:00:00Z", label = "Stops when “REM-220 is done”, or at 6 PM today at the latest")
+        val reason = "The stop condition changed. Check it and try again."
+        val refusal = compose.onNodeWithText(reason, substring = true)
+        fun refresh() {
+            compose.runOnIdle { shown.value = view.copy(stop = newer) }
+            compose.onNodeWithText(newer.label).assertIsDisplayed()
+        }
+        if (refreshFirst) {
+            refresh()
+            clear.assertIsNotEnabled()
+            reply.complete(reason)
+        } else {
+            reply.complete(reason)
+            refusal.assertIsDisplayed()
+            refresh()
+        }
+        refusal.assertIsDisplayed()
+        clear.assertIsEnabled()
+        assertEquals(1, stopSent.size)
+        if (refreshFirst) {
+            Screenshots.take("stop-refused-clear.png")
+            val retry = kotlinx.coroutines.CompletableDeferred<String?>()
+            saveStop = { retry.await() }
+            clear.performClick()
+            clear.assertIsNotEnabled()
+            refusal.assertDoesNotExist()
+            assertSame(Kanban.clearStopParams(newer), stopSent.last())
+            retry.complete(null)
+            clear.assertIsEnabled()
+            refusal.assertDoesNotExist()
+        } else {
+            compose.runOnIdle { shown.value = view.copy(stop = newer.copy(active = false, revision = 6, condition = "",
+                noLaterThan = "", noLaterThanLabel = "", label = "")) }
+            clear.assertDoesNotExist()
+            refusal.assertIsDisplayed()
+            compose.onNodeWithText("Dismiss").performClick()
+            refusal.assertDoesNotExist()
+            assertEquals(1, stopSent.size)
+        }
+    }
+
+    @Test fun clearRefusalSurvivesAnEarlierRefreshUntilRetry() = refusedClear(refreshFirst = true)
+
+    @Test fun clearRefusalSurvivesALaterRefreshUntilDismissed() = refusedClear(refreshFirst = false)
 
     // Approve its own backlog tickets ---------------------------------------------------------------------------------
 

@@ -767,6 +767,48 @@ def test_ui_server_log_endpoint_passes_only_details(monkeypatch, tmp_path) -> No
     assert captured["kwargs"] == {"include_details": False}
 
 
+def test_account_picker_reads_skip_setup_comparisons(
+    data_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from gofer.core import provider_accounts as accounts
+
+    source = tmp_path / "shared-setup"
+    source.mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(source))
+    rules = source / "CLAUDE.md"
+    rules.write_text("original")
+    names = ("a", "b", "c", "d")
+    for name in names:
+        accounts.create_account(
+            name, provider="claude_code", data_dir=data_dir, copy_shared_setup=True
+        )
+    rules.write_text("updated")
+    compare = Mock(wraps=accounts.setup_changes)
+    monkeypatch.setattr(accounts, "setup_changes", compare)
+    monkeypatch.setattr(
+        accounts, "account_status", Mock(return_value={"state": accounts.SIGNED_IN})
+    )
+    reading = {"seven_day": 42, "five_hour": 10}
+    monkeypatch.setattr(accounts, "last_reading", lambda profile, data_dir: reading)
+
+    path = "/api/provider/accounts"
+    picker = cast(dict[str, Any], _request(data_dir, "GET", path + "?setup=0").json())
+    assert compare.call_count == 0
+    assert [row["label"] for row in picker["accounts"]] == [
+        f"Claude Code · {name}" for name in names
+    ]
+    assert all(row["state"] == accounts.SIGNED_IN for row in picker["accounts"])
+    assert all(row["last_reading"] == reading for row in picker["accounts"])
+
+    full = cast(dict[str, Any], _request(data_dir, "GET", path).json())
+    assert compare.call_count == 4
+    for row in full["accounts"]:
+        assert row.pop("setup_changes") == ["CLAUDE.md"]
+    assert picker == full
+
+
 def test_provider_settings_discovery_routes(monkeypatch, tmp_path) -> None:
     calls = []
 
@@ -1095,10 +1137,15 @@ def test_ui_server_streams_local_transcription_sessions(monkeypatch, tmp_path) -
 
     monkeypatch.setattr(provider_preferences, "get_data_dir", lambda: tmp_path)
 
-    def fake_start(*, data_dir, engine, engine_chosen):
+    purposes: list[str] = []
+    listened: list[object] = []
+
+    def fake_start(*, data_dir, engine, engine_chosen, purpose, listen_for):
         assert data_dir == tmp_path
         # The recognizer chosen in Settings > Devices; the OS's own until changed.
         assert (engine, engine_chosen) == ("system", False)
+        purposes.append(purpose)
+        listened.append(listen_for)
         return {"sessionId": session_id}
 
     def fake_chunk(body):
@@ -1139,11 +1186,71 @@ def test_ui_server_streams_local_transcription_sessions(monkeypatch, tmp_path) -
         body={"sessionId": session_id},
     )
 
+    # RT Computer Use's wake word checks say so, for the log; anything else is ignored.
+    _request(tmp_path, "POST", "/api/chat/transcribe/start", body={"purpose": "wake"})
+    _request(tmp_path, "POST", "/api/chat/transcribe/start", body={"purpose": ["wake"]})
+    # They name the words to listen for, such as the wake word; anything but a list is ignored.
+    _request(
+        tmp_path,
+        "POST",
+        "/api/chat/transcribe/start",
+        body={"purpose": "wake", "listenFor": ["computer", "unmute"]},
+    )
+    _request(tmp_path, "POST", "/api/chat/transcribe/start", body={"listenFor": "computer"})
+
     assert started.status == 201
     assert started.json() == {"sessionId": session_id}
+    assert purposes == ["", "wake", "", "wake", ""]
+    assert listened == [(), (), (), ["computer", "unmute"], ()]
     assert chunked.json() == {"text": "words as"}
     assert finished.json() == {"text": "words as spoken"}
     assert cancelled.json() == {"cancelled": True}
+
+
+def test_ui_server_updates_the_live_voice_queue_with_the_threads_provider(
+    monkeypatch, tmp_path
+) -> None:
+    from gofer.ui import computer_queue
+
+    calls: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+
+    def fake_update(heard, view, chosen, data_dir):
+        calls.append((heard, view, chosen))
+        return {
+            "instructions": [{"id": None, "text": heard}],
+            "updated": True,
+            "reason": "",
+            "model": "Haiku 5.5",
+            "ms": 640,
+        }
+
+    def fake_choose(provider, model):
+        return {"provider": provider, "model": model}
+
+    monkeypatch.setattr(computer_queue, "choose", fake_choose)
+    monkeypatch.setattr(computer_queue, "update", fake_update)
+
+    queue: dict[str, Any] = {"instructions": [], "finished": []}
+    path = "/api/chat/computer-queue"
+    updated = _request(
+        tmp_path,
+        "POST",
+        path,
+        body={"heard": "Open Mail", "queue": queue, "provider": "codex", "model": "gpt-6.1-sol"},
+    )
+    refused = _request(
+        tmp_path, "POST", path, body={"heard": "Open Mail", "queue": [], "provider": "codex"}
+    )
+    nameless = _request(tmp_path, "POST", path, body={"heard": "Open Mail", "queue": queue})
+
+    assert updated.status == 200
+    reply = updated.json()
+    assert isinstance(reply, dict)
+    assert reply["instructions"] == [{"id": None, "text": "Open Mail"}]
+    assert reply["ms"] == 640
+    assert calls == [("Open Mail", queue, {"provider": "codex", "model": "gpt-6.1-sol"})]
+    assert refused.status == 400 and refused.json() == {"error": "queue must be an object"}
+    assert nameless.status == 400 and nameless.json() == {"error": "provider must be a string"}
 
 
 def test_ui_server_tidies_a_dictation_that_continues_earlier_words(monkeypatch, tmp_path) -> None:
@@ -1217,7 +1324,7 @@ def test_ui_server_reports_and_saves_the_speech_recognizer(monkeypatch, tmp_path
     assert saved.json() == {"saved": True, "engine": "offline", "chosen": True}
     started: dict[str, object] = {}
 
-    def fake_start(*, data_dir, engine, engine_chosen):
+    def fake_start(*, data_dir, engine, engine_chosen, purpose="", listen_for=()):
         started.update(engine=engine, chosen=engine_chosen)
         return {"sessionId": "b" * 32}
 
@@ -2486,7 +2593,36 @@ def test_usage_refresh_route(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         "start": "2026-01-01",
         "end": "2026-01-02",
         "tz": None,
+        "sections": ["allowance", "tokens"],
     }
+    allowance = _request(tmp_path, "POST", "/api/usage/refresh?sections=allowance", body={})
+    assert cast(dict[str, Any], allowance.json())["query"]["sections"] == ["allowance"]
+    assert _request(tmp_path, "POST", "/api/usage/refresh?sections=x", body={}).status == 400
+
+
+def test_usage_overview_reads_each_tab_on_its_own(tmp_path: Path) -> None:
+    """Settings › Usage reads its two tabs apart, so neither waits for the other."""
+    allowance = cast(
+        dict[str, Any], _request(tmp_path, "GET", "/api/usage/overview?sections=allowance").json()
+    )
+    assert len(allowance["accounts"]) == 9
+    assert not {"activity", "series", "api_cost", "verified_work", "standing_parts"} & set(
+        allowance
+    )
+    tokens = cast(
+        dict[str, Any],
+        _request(tmp_path, "GET", "/api/usage/overview?range=7d&tz=UTC&sections=tokens").json(),
+    )
+    assert "accounts" not in tokens and "rem_claude_account" not in tokens
+    assert tokens["range"]["key"] == "7d" and tokens["activity"]["calls"] == 0
+    assert {"series", "api_cost", "verified_work", "standing_parts"} <= set(tokens)
+    # Without sections, as the CLI and the phone ask, both come back together.
+    both = cast(dict[str, Any], _request(tmp_path, "GET", "/api/usage/overview?range=7d").json())
+    assert {"accounts", "activity", "api_cost", "verified_work"} <= set(both)
+    assert both["activity"] == tokens["activity"]
+    refused = _request(tmp_path, "GET", "/api/usage/overview?sections=allowance,costs")
+    assert refused.status == 400
+    assert "Unknown usage section" in cast(dict[str, Any], refused.json())["error"]
 
 
 def test_report_theme_generation_route(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2788,6 +2924,28 @@ def test_start_at_login_api_writes_the_entry(
     disabled = _request(tmp_path, "POST", "/api/rattish/triggers/login", body={"enabled": False})
     assert json.loads(disabled.body)["login"]["enabled"] is False
     assert not entry.exists()
+
+
+def test_pause_state_shows_start_at_login_like_the_triggers_section(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    workflow_id = _trigger_workflow(tmp_path)
+
+    def both() -> tuple[dict[str, Any], dict[str, Any]]:
+        pause = _request(tmp_path, "GET", "/api/rattish/triggers/pause")
+        section = _request(tmp_path, "GET", f"/api/rattish/triggers?workflowId={workflow_id}")
+        assert (pause.status, section.status) == (200, 200), pause.text()
+        return json.loads(pause.body)["login"], json.loads(section.body)["login"]
+
+    login, section_login = both()
+    assert login["enabled"] is False
+    assert login == section_login
+    for enabled in (True, False):
+        _request(tmp_path, "POST", "/api/rattish/triggers/login", body={"enabled": enabled})
+        login, section_login = both()
+        assert login["enabled"] is enabled
+        assert login == section_login
 
 
 def test_deleting_a_workflow_removes_its_triggers(tmp_path: Path) -> None:

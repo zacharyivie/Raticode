@@ -20,7 +20,10 @@ conversation has, answered on its own thread, so several Rems reply at the same 
 Messages given to a Rem while its lane replies get a reply of their own beside that one
 (rem_reply_slots), up to its limit; only past it do they queue for the lane.
 The user's message records ``routed_to`` (and ``auto_routed`` when Rem chose), which
-the apps show as a small "Auto-routed to NAME" line; the default Rem posts nothing.
+the apps show as a small "Auto-routed to NAME" line; the default Rem posts nothing. When
+the routing call failed or named no Rem and work went to the first Rem with the project,
+it also records ``route_guess``, and the line says Rem couldn't decide. Send to… under the
+line hands the message to another Rem (``mark_sent``): it then records ``sent_by_you``.
 """
 
 from __future__ import annotations
@@ -29,7 +32,7 @@ import json
 import logging
 import sqlite3
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Any
 
 from gofer.ui import rem_objectives as objectives_store
@@ -172,13 +175,15 @@ def route(
     read: list[dict[str, Any]],
     projects: Sequence[Mapping[str, Any]],
     ask: Callable[[str, str], Mapping[str, Any]] | None,
+    guessed: set[str] | None = None,
 ) -> dict[str, tuple[list[str], bool]]:
     """Who answers each of ``read``: message id -> (Rem ids, whether Rem chose).
 
     ``ask(system, prompt)`` makes the routing call, only for messages ``decide`` can't
     place; it may raise, and its answer is kept only where it names a Rem that message
     may go to. With no added Rems nothing is asked and every message stays with the
-    default Rem.
+    default Rem. Work the call couldn't place goes to the first Rem with the project it
+    names; those messages' ids are added to ``guessed``.
     """
     with store.read() as db:
         listed = rems.everyone(db, store)
@@ -203,12 +208,22 @@ def route(
             target = rems.DEFAULT_ID
         else:
             target = sorted(undecided[identity], key=[str(i["id"]) for i in listed].index)[0]
+            if guessed is not None:
+                guessed.add(identity)
         routes[identity] = ([target], target != rems.DEFAULT_ID)
     return routes
 
 
-def mark_routed(db: sqlite3.Connection, routes: Mapping[str, tuple[list[str], bool]]) -> None:
-    """Record on each user message who it went to, for the apps' small note and filter."""
+def mark_routed(
+    db: sqlite3.Connection,
+    routes: Mapping[str, tuple[list[str], bool]],
+    guessed: Collection[str] = (),
+) -> None:
+    """Record on each user message who it went to, for the apps' small note and filter.
+
+    A message in ``guessed`` went to the first Rem with its project because Rem couldn't
+    decide (``route``): it records ``route_guess`` too.
+    """
     for identity, (targets, chosen) in routes.items():
         if targets == [rems.DEFAULT_ID] and not chosen:
             continue
@@ -219,10 +234,27 @@ def mark_routed(db: sqlite3.Connection, routes: Mapping[str, tuple[list[str], bo
         message["routed_to"] = targets
         if chosen:
             message["auto_routed"] = True
+            if identity in guessed:
+                message["route_guess"] = True
         db.execute(
             "UPDATE messages SET body=? WHERE id=?",
             (json.dumps(message, ensure_ascii=False, sort_keys=True), identity),
         )
+
+
+def mark_sent(db: sqlite3.Connection, message: dict[str, Any], rem_id: str) -> dict[str, Any]:
+    """Record that the user sent their read ``message`` to ``rem_id`` with Send to….
+
+    It goes to that Rem alone, and the apps' note says the user sent it, not Rem. Returns
+    the message as stored now.
+    """
+    changed = {k: v for k, v in message.items() if k not in {"auto_routed", "route_guess"}}
+    changed.update(routed_to=[rem_id], sent_by_you=True)
+    db.execute(
+        "UPDATE messages SET body=? WHERE id=?",
+        (json.dumps(changed, ensure_ascii=False, sort_keys=True), str(message["id"])),
+    )
+    return changed
 
 
 def direct(
@@ -284,15 +316,7 @@ def give(db: sqlite3.Connection, store: Any, rem_id: str, ids: list[str], owner:
 
 def start(lane: dict[str, Any], ids: list[str], owner: str) -> None:
     lane.pop("batch", None)
-    if len(ids) > 1:
-        lane["batch"] = list(ids)
-    lane.update(
-        turn_state="replying",
-        pending=ids[-1],
-        reply_owner=owner,
-        turn_label=unread_chat.reading_label(len(ids)),
-        draft_reply=None,
-    )
+    lane.update(unread_chat.reading_state(ids, owner), draft_reply=None)
 
 
 def next_queued(db: sqlite3.Connection, store: Any, rem_id: str, owner: str) -> bool:
@@ -331,7 +355,8 @@ class LaneWorkers:
     def start(self, rem_id: str, target: Callable[[str], None]) -> None:
         if self.busy(rem_id):
             return
-        self.cancels[rem_id] = threading.Event()
+        # A Cancel made before the thread started is kept, so the thread sees it.
+        self.cancels.setdefault(rem_id, threading.Event())
         thread = threading.Thread(
             target=target, args=(rem_id,), daemon=True, name=f"rem-lane-{rem_id}"
         )

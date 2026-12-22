@@ -55,6 +55,6 @@ def test_second_brain_web_capture_refuses_hosts_that_resolve_to_them(
     def resolve(host: str, port: int, *args: Any, **kwargs: Any) -> list[Any]:
         return [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", (address, port, 0, 0))]
 
-    monkeypatch.setattr(brain_research.socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
     with pytest.raises(ValueError, match="private, loopback or local network"):
         brain_research.fetch_public_page("https://sneaky.example/feed", threading.Event())

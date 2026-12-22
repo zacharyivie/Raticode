@@ -1,0 +1,365 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raticode.dev/protocol/v2/live.schema.json",
+  "title": "Live records: RT Computer Use state, controls, phone microphone audio and screen preview, never stored or replayed",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 2
+        },
+        "type": {
+          "const": "live.watch"
+        },
+        "computer": {
+          "type": "boolean"
+        },
+        "preview": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "version",
+        "type",
+        "computer",
+        "preview"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 2
+        },
+        "type": {
+          "const": "live.control"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "control": {
+          "enum": [
+            "answer",
+            "resume",
+            "stop",
+            "voice_start",
+            "voice_stop",
+            "clear_queue",
+            "wake_start",
+            "wake_stop"
+          ]
+        },
+        "approval_id": {
+          "type": "string",
+          "pattern": "^a[0-9]{1,9}$"
+        },
+        "value": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "session": {
+          "type": "string",
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "version",
+        "type",
+        "id",
+        "control"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 2
+        },
+        "type": {
+          "const": "live.audio"
+        },
+        "stream": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "purpose": {
+          "enum": [
+            "voice",
+            "wake"
+          ]
+        },
+        "data": {
+          "type": "string",
+          "maxLength": 8534,
+          "pattern": "^[A-Za-z0-9_-]*$"
+        },
+        "end": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "version",
+        "type",
+        "stream",
+        "seq",
+        "purpose",
+        "data"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 2
+        },
+        "type": {
+          "const": "live.computer"
+        },
+        "state": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "type": "boolean"
+            },
+            "reason": {
+              "type": "string",
+              "maxLength": 300
+            },
+            "active": {
+              "type": "boolean"
+            },
+            "label": {
+              "type": "string",
+              "maxLength": 60
+            },
+            "status": {
+              "type": "string",
+              "maxLength": 200
+            },
+            "paused": {
+              "type": "boolean"
+            },
+            "steps": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "approvals": {
+              "type": "array",
+              "maxItems": 8,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^a[0-9]{1,9}$"
+                  },
+                  "kind": {
+                    "enum": [
+                      "app",
+                      "action",
+                      "question"
+                    ]
+                  },
+                  "app": {
+                    "type": "string",
+                    "maxLength": 60
+                  },
+                  "text": {
+                    "type": "string",
+                    "maxLength": 300
+                  },
+                  "choices": {
+                    "type": "array",
+                    "maxItems": 4,
+                    "items": {
+                      "type": "string",
+                      "maxLength": 40
+                    }
+                  }
+                },
+                "required": [
+                  "id",
+                  "kind",
+                  "app",
+                  "text",
+                  "choices"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "thread_id": {
+              "type": "string",
+              "maxLength": 128
+            },
+            "session": {
+              "type": "string",
+              "maxLength": 128
+            },
+            "voice": {
+              "enum": [
+                "",
+                "starting",
+                "listening",
+                "waiting-for-silence"
+              ]
+            },
+            "voice_status": {
+              "type": "string",
+              "maxLength": 60
+            },
+            "voice_source": {
+              "enum": [
+                "",
+                "desktop",
+                "phone"
+              ]
+            },
+            "queue": {
+              "type": "array",
+              "maxItems": 32,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "text": {
+                    "type": "string",
+                    "maxLength": 300
+                  },
+                  "running": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "text",
+                  "running"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "reply": {
+              "type": "string",
+              "maxLength": 2000
+            },
+            "failed": {
+              "type": "boolean"
+            },
+            "can_start": {
+              "type": "boolean"
+            },
+            "wake_word": {
+              "type": "string",
+              "maxLength": 40
+            },
+            "phone_wake": {
+              "type": "boolean"
+            },
+            "preview": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "supported",
+            "reason",
+            "active"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "version",
+        "type",
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 2
+        },
+        "type": {
+          "const": "live.result"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "code": {
+          "enum": [
+            "invalid",
+            "unavailable",
+            "conflict",
+            "unauthorized",
+            "ended"
+          ]
+        },
+        "detail": {
+          "type": "string",
+          "maxLength": 300
+        }
+      },
+      "required": [
+        "version",
+        "type",
+        "id",
+        "ok"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 2
+        },
+        "type": {
+          "const": "live.preview"
+        },
+        "frame": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1280
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1280
+        },
+        "jpeg": {
+          "type": "string",
+          "maxLength": 60000,
+          "pattern": "^[A-Za-z0-9_-]*$"
+        }
+      },
+      "required": [
+        "version",
+        "type",
+        "frame",
+        "width",
+        "height",
+        "jpeg"
+      ],
+      "additionalProperties": false
+    }
+  ]
+}

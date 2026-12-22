@@ -12,17 +12,7 @@ import pytest
 
 from gofer.devices.application import DeviceApplication
 from gofer.devices.registry import DeviceRegistry, PairingError
-
-
-class MemorySecrets:
-    def __init__(self) -> None:
-        self.values: dict[str, str] = {}
-
-    def get(self, account: str) -> str | None:
-        return self.values.get(account)
-
-    def put(self, account: str, value: str) -> None:
-        self.values[account] = value
+from tests.helpers.stand_ins import MemorySecrets
 
 
 @pytest.fixture

@@ -172,7 +172,11 @@ async def test_the_reported_blocked_settings_are_kept_and_the_missing_models_app
 
     # Before the fix this was exactly: claude-opus-5-5, fable, sonnet[1m], fable[1m].
     allowed = [model["id"] for model in payload["models"] if model["listed"]]
-    assert allowed == [*FULL_IDS, "sonnet[1m]", "fable[1m]"]
+    assert [m for m in allowed if not m.endswith("@fast")] == [*FULL_IDS, "sonnet[1m]", "fable[1m]"]
+    assert [m for m in allowed if m.endswith("@fast")] == [
+        "claude-opus-5-5@fast",
+        "claude-opus-5@fast",
+    ]
     assert payload["deniedModels"] == REPORTED_SETTINGS["deniedModels"]
     assert not {model["id"] for model in payload["models"]} & set(REPORTED_SETTINGS["deniedModels"])
     assert payload["defaultModel"] == "claude-opus-5-5"
@@ -502,3 +506,58 @@ def test_providers_without_aliases_never_run_discovery_for_a_block_check(
     with pytest.raises(ValueError, match="Allow this model"):
         preferences.save_commit_message_preference({"provider": "codex", "model": "gpt-blocked"})
     assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("days", "soon"), [(2, True), (20, False)])
+async def test_discovery_reads_when_the_default_sign_in_ends(
+    monkeypatch: pytest.MonkeyPatch, days: int, soon: bool
+) -> None:
+    import subprocess
+    from datetime import UTC, datetime, timedelta
+
+    from gofer.core import claude_accounts, provider_accounts
+
+    ends = (datetime.now(UTC) + timedelta(days=days)).isoformat()
+    status_calls: list[list[str]] = []
+
+    def status(command: list[str], **_options: Any) -> subprocess.CompletedProcess[str]:
+        status_calls.append(command)
+        body = {"loggedIn": True, "email": "a@example.com", "loginExpiresAt": ends}
+        return subprocess.CompletedProcess(command, 0, json.dumps(body), "")
+
+    default_status = provider_accounts.default_status
+    monkeypatch.setattr(claude_accounts, "_claude_executable", lambda: "/fake/claude")
+    monkeypatch.setattr(
+        provider_accounts,
+        "default_status",
+        lambda adapter: default_status(adapter, run=status),
+    )
+
+    capability = await discover(monkeypatch)
+    payload = capability.to_ui_payload(executable="/fake/claude", resolve_executable=False)
+
+    assert status_calls == [["/fake/claude", "auth", "status", "--json"]]
+    assert capability.discovery_status == "ready"
+    assert payload["signInEndsAt"] == ends
+    assert payload["signInEndsSoon"] is soon
+    noted = provider_accounts.take_sign_in_ends()
+    assert noted == ({("claude_code", ""): ends} if soon else {})
+
+
+@pytest.mark.asyncio
+async def test_discovery_still_works_when_the_sign_in_status_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gofer.core import provider_accounts
+
+    def broken(adapter: provider_accounts.AccountAdapter) -> dict[str, Any]:
+        raise OSError("no status")
+
+    monkeypatch.setattr(provider_accounts, "default_status", broken)
+
+    capability = await discover(monkeypatch)
+
+    assert capability.discovery_status == "ready"
+    assert capability.sign_in_ends_at is None
+    assert capability.to_ui_payload(resolve_executable=False)["signInEndsSoon"] is False

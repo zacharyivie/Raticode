@@ -92,6 +92,9 @@ internal object ThreadIcons {
     val Music = lucide("Music", "M9 18V5l12-2v13", "M9 18a3 3 0 1 1 -6 0a3 3 0 1 1 6 0", "M21 16a3 3 0 1 1 -6 0a3 3 0 1 1 6 0")
     val Link = lucide("Link", "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71", "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71")
     val Lock = lucide("Lock", "M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2z", "M7 11V7a5 5 0 0 1 10 0v4")
+    val LockOpen = lucide("LockOpen", "M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2z", "M7 11V7a5 5 0 0 1 9.9-1")
+    val Shuffle = lucide("Shuffle", "m18 14 4 4-4 4", "m18 2 4 4-4 4", "M2 18h2q2 0 3.5-2l5-8q1.5-2 3.5-2h6",
+        "M2 6h2q2 0 3.5 2", "M22 18h-6q-2 0-3.5-2")
     val WrapText = lucide("WrapText", "M3 6h18", "M3 12h15a3 3 0 1 1 0 6h-4", "m16 16-2 2 2 2", "M3 18h7")
     val Code = lucide("Code", "m16 18 6-6-6-6", "m8 6-6 6 6 6")
     val Eye = lucide("Eye", "M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0", "M15 12a3 3 0 1 1 -6 0a3 3 0 1 1 6 0")

@@ -359,8 +359,11 @@ REM_ROUTES = {
     "GET /api/rem/calls",
     "GET /api/rem/context",
     "GET /api/rem/conversation",
+    "GET /api/rem/conversation-threads/*",
     "GET /api/rem/decisions",
     "GET /api/rem/landing",
+    "GET /api/rem/commits",
+    "GET /api/rem/commits/landing",
     "GET /api/rem/screenshot-review",
     "GET /api/rem/events",
     "GET /api/rem/history",
@@ -390,10 +393,12 @@ REM_ROUTES = {
     "POST /api/rem/kanban/window",
     "POST /api/rem/memories",
     "POST /api/rem/messages",
+    "POST /api/rem/messages/*/route",
     "POST /api/rem/messages/*/take-back",
     "POST /api/rem/messages/*/undo-memory",
     "POST /api/rem/objectives",
     "POST /api/rem/objectives/ask",
+    "POST /api/rem/conversation-threads",
     "POST /api/rem/conversation-threads/*",
     "POST /api/rem/read-now",
     "POST /api/rem/reply/cancel",
@@ -401,6 +406,7 @@ REM_ROUTES = {
     "POST /api/rem/reset",
     "POST /api/rem/runs/*/acknowledge",
     "POST /api/rem/runs/acknowledge",
+    "POST /api/rem/tasks/archive",
     "POST /api/rem/runs/*/cancel",
     "POST /api/rem/runs/*/pause",
     "POST /api/rem/runs/*/resume",
@@ -432,6 +438,7 @@ WORKFLOW_ROUTES = {
     "GET /api/workflows/*/retention",
     "GET /api/workflows/*/run-worktrees",
     "GET /api/workflows/*/tests",
+    "GET /api/workflows/*/tests/case-from-run/*",
     "GET /api/workflows/*/tests/results/*",
     "POST /api/workflows",
     "POST /api/workflows/*/approvals/*/approve",
@@ -484,8 +491,10 @@ CHAT_ROUTES = {
     "POST /api/chat/transcribe/engines/test",
     "POST /api/chat/transcribe/finish",
     "POST /api/chat/transcribe/model",
+    "POST /api/chat/transcribe/prepare",
     "POST /api/chat/transcribe/start",
     "POST /api/chat/voice-tidy",
+    "POST /api/chat/computer-queue",
 }
 
 
@@ -515,6 +524,10 @@ FINAL_ROUTES = {
     "GET /api/classifiers/jev",
     "GET /api/computers",
     "GET /api/computers/placement",
+    "POST /api/computer/phone-phrase",
+    "POST /api/computer/rem-answer",
+    "POST /api/computer/rem-check",
+    "POST /api/computer/goal-stop",
     "GET /api/devices",
     "GET /api/doctor",
     "GET /api/generation-jobs",
@@ -577,11 +590,11 @@ def _dispatched(key: str) -> bool:
 
 
 def test_route_table_declares_every_moved_route() -> None:
-    assert len(REM_ROUTES) == 66
-    assert len(WORKFLOW_ROUTES) == 33
-    assert len(CHAT_ROUTES) == 26
+    assert len(REM_ROUTES) == 72
+    assert len(WORKFLOW_ROUTES) == 34
+    assert len(CHAT_ROUTES) == 28
     assert len(INLINE_ROUTES) == 10
-    assert len(FINAL_ROUTES) == 51
+    assert len(FINAL_ROUTES) == 55
     assert table_routes() == (
         PILOT_ROUTES | REM_ROUTES | WORKFLOW_ROUTES | CHAT_ROUTES | INLINE_ROUTES | FINAL_ROUTES
     )

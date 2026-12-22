@@ -5,20 +5,34 @@ const LEVELS = ["debug", "info", "warn", "error"];
 const LEVEL_ALIASES = { warning: "warn", critical: "error", fatal: "error", trace: "debug", verbose: "debug", log: "info" };
 
 function redactLog(value) {
+  // Each pattern matches the same text as its twin in app_log.py; the cases in
+  // tests/fixtures/log-redaction-cases.json run through both, so they can't drift apart.
   // ANSI color sequences start with the ESC control character.
   // eslint-disable-next-line no-control-regex
   return String(value).replace(/\x1b\[[0-9;]*m/g, "")
+    // A whole PEM private key, across lines, or to the end when the log cut it short.
+    .replace(/-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY[A-Z ]{0,20}-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY[A-Z ]{0,20}-----|$)/g, "[redacted private key]")
     // HTTP token68 credentials can contain +, /, ~ and trailing = padding.
     .replace(/(bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, "$1[redacted]")
     .replace(/(authorization["']?\s*[:=]\s*["']?basic\s+)[A-Za-z0-9._~+/-]+=*/gi, "$1[redacted]")
+    // A Cookie or Set-Cookie header holds several values, so it is hidden to the end of the line.
+    .replace(/\b((?:set-)?cookie\s*:\s*)(?![\s"'])[^\r\n]+/gi, "$1[redacted]")
+    // Signature and one-time code parameters, only after a URL's ? or # (or & between
+    // parameters), so "exit code=1" stays readable.
+    .replace(/((?:[?&#]|&amp;)(?:x-amz-signature|x-amz-credential|x-goog-signature|sig|signature|code)=)[^&#\s"'<>]+/gi, "$1[redacted]")
     // Consume the entire quoted value, including escaped quotes and spaces.
-    .replace(/((?:api[_-]?key|token|password|secret|authorization)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*(?:"|\\?$)|'(?:\\.|[^'\\])*(?:'|\\?$)|[^\s,"'}]+)/gi, "$1[redacted]")
+    .replace(/((?:api[_-]?key|token|password|passwd|pwd|secret|authorization|private[_-]?key|credentials?|cookie|session)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*(?:"|\\?$)|'(?:\\.|[^'\\])*(?:'|\\?$)|[^\s,"'}]+)/gi, "$1[redacted]")
     // The last @ in the authority separates userinfo from the host. Passwords
     // can contain earlier @ characters, and URL schemes are case insensitive.
     .replace(/(https?:\/\/)[^\s/?#"'<>]*@/gi, "$1[redacted]@")
     // Bare tokens with a well-known prefix: Raticode agent tokens, GitHub, OpenAI and
-    // Anthropic keys, Slack tokens and AWS access key IDs (same as app_log.py).
-    .replace(/\b(?:rtk_agent_|gh[opusr]_|github_pat_|sk-|xox[abprs]-|AKIA)[A-Za-z0-9_-]{12,}/g, "[redacted]")
+    // Anthropic keys, Slack tokens, AWS access key IDs, Google API keys, xAI, npm and
+    // Hugging Face tokens, GitLab personal access tokens and Stripe secret and restricted
+    // keys. Letters and digits only after xai-, npm_ and hf_, so names such as
+    // npm_config_cache stay readable.
+    .replace(/\b(?:(?:rtk_agent_|gh[opusr]_|github_pat_|sk-|xox[abprs]-|AKIA)[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{30,}|(?:xai-|npm_|hf_)[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{20,}|[sr]k_(?:live|test)_[A-Za-z0-9]{10,})/g, "[redacted]")
+    // JSON Web Tokens: a header and payload that each start as base64 of '{"', and a signature.
+    .replace(/(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g, "[redacted]")
     // Pairing invitations carry one-time secrets.
     .replace(/(raticode:\/\/pair\?)[^\s"'<>]*/gi, "$1[redacted]")
     .slice(0, 32768);

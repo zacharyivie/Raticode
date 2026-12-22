@@ -7,6 +7,14 @@ follows the project's written standards file and keeps to its glossary of shared
 pasting them. A ``blocker`` sends the work back as a repair. A ``should_fix`` sends it
 back once per run. A ``note`` never blocks: it is saved on the run (``review_notes``), shown in
 the task sheet, and left for a retro over run records to read.
+
+The first review round is judged on everything it finds. A later round, the review of a
+repair (``later_round``), may send the work back only for an earlier finding the repair
+left unfixed, for a regression, something that worked before the task's change and
+doesn't now, or for a problem the repair introduced: a bug in its own lines, or a security
+problem anywhere in code the task added. A new problem it finds then, such as an edge
+case nobody named before, is kept as a follow-up note instead of costing another repair
+(``bound_later_round``). Failed criteria and failed checks still send the work back in every round.
 """
 
 from __future__ import annotations
@@ -16,6 +24,13 @@ from typing import Any
 
 AXES = ("spec", "standards")
 SEVERITIES = ("blocker", "should_fix", "note")
+# Where a later round's finding comes from (LATER_ROUND): an earlier finding left unfixed,
+# a regression, a problem the repair itself introduced (or a security problem in code the
+# task added), or something new. Only the first three can send the work back then.
+ORIGINS = ("earlier", "regression", "introduced", "new")
+SENDS_BACK_LATER = frozenset({"earlier", "regression", "introduced"})
+# The start of a later round's new finding as it is kept on the run.
+FOLLOW_UP = "Follow-up, found after the first review: "
 # The project's standards file, first match wins: a dedicated standards file, then the
 # contributor guide, then the agent instructions most repositories already have.
 STANDARDS_FILES = ("CODING_STANDARDS.md", "CONTRIBUTING.md", "AGENTS.md")
@@ -40,6 +55,25 @@ REVIEW_FORMAT = (
     "an idea for later. A blocker sends the work back. A should_fix sends it back once. A "
     "note never does: it is saved for later review. Don't repeat a failed criterion as a "
     "finding, and don't invent findings to fill the list.\n"
+)
+
+# Added to the review of a repair: what may still send the work back after round one.
+LATER_ROUND = (
+    "This is a later review round: an earlier review sent this work back with "
+    "earlier_feedback, and the worker has repaired it. In this round the work goes back "
+    "only for (1) an earlier finding the repair left unfixed or only partly fixed, (2) a "
+    "regression, something that worked before this task's change (on its base commit) "
+    "and doesn't now, (3) a problem the repair introduced: a bug in lines the repair "
+    "added or changed since the earlier review, or a security problem (such as missing "
+    "authentication or authorization, an injection, or a secret or private data exposed "
+    "or logged) anywhere in code this task added, (4) an acceptance criterion that fails "
+    "as written, or (5) a failed check, proving test or device test. Give every finding "
+    "origin:earlier|regression|introduced|new. A blocker or should_fix of origin new, "
+    "such as an edge case of code the earlier review already saw that no review named "
+    "before, doesn't send the work back: Raticode keeps it as a follow-up note for later "
+    "work, so report it with its real severity and don't hunt for more of them. A "
+    "security problem or a bug the repair's own lines cause is introduced, never new. "
+    "Don't fail a criterion only for a new case.\n"
 )
 
 
@@ -144,15 +178,61 @@ def parse(value: Any) -> list[dict[str, str]]:
         if not isinstance(explanation, str) or not explanation.strip():
             raise ValueError("Reviewer finding has no explanation")
         file = entry.get("file")
-        findings.append(
-            {
-                "axis": axis,
-                "severity": severity,
-                "file": (file.strip() if isinstance(file, str) else "")[:FILE_CHARS],
-                "explanation": explanation.strip()[:EXPLANATION_CHARS],
-            }
-        )
+        parsed = {
+            "axis": axis,
+            "severity": severity,
+            "file": (file.strip() if isinstance(file, str) else "")[:FILE_CHARS],
+            "explanation": explanation.strip()[:EXPLANATION_CHARS],
+        }
+        # Only a later round asks for an origin; one it can't read counts as new there.
+        origin = str(entry.get("origin") or "").strip().casefold()
+        if origin in ORIGINS:
+            parsed["origin"] = origin
+        findings.append(parsed)
     return findings
+
+
+def later_round(run: dict[str, Any]) -> bool:
+    """Whether the run's next review is of a repair: round one sent the work back.
+
+    A recheck of round one in a fresh session is still round one. A retried review keeps
+    the rounds the run used, so it stays a later round; a new attempt starts again at one.
+    Only a review's own send-back counts (``review_rounds``): a repair for a failed check,
+    a missing report or an unreadable answer comes before any reviewer ran, so the first
+    real review after it is still round one and judges every finding.
+    """
+    return bool(run.get("review_rounds"))
+
+
+def bound_later_round(
+    findings: list[dict[str, str]], earlier_feedback: str
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """(findings that may still send the work back, the rest kept as follow-up notes).
+
+    In a later round a blocker or should-fix goes back only when it is an earlier finding
+    left unfixed, a regression, or a problem the repair introduced (a bug in its own lines,
+    or a security problem in code the task added). The reviewer says which (``origin``);
+    a finding whose explanation the earlier send-back already held word for word is an
+    earlier one even when the reviewer didn't say so. Notes are kept as they are.
+    """
+    kept: list[dict[str, str]] = []
+    follow_ups: list[dict[str, str]] = []
+    for found in findings:
+        earlier = found["explanation"] in earlier_feedback
+        if found["severity"] == "note" or earlier or found.get("origin") in SENDS_BACK_LATER:
+            kept.append(found)
+            continue
+        follow_ups.append(follow_up(found))
+    return kept, follow_ups
+
+
+def follow_up(found: dict[str, str]) -> dict[str, str]:
+    """A later round's new finding as the note kept on the run."""
+    note = {key: value for key, value in found.items() if key != "origin"}
+    note["severity"] = "note"
+    if not note["explanation"].startswith(FOLLOW_UP):
+        note["explanation"] = (FOLLOW_UP + note["explanation"])[:EXPLANATION_CHARS]
+    return note
 
 
 def split(
@@ -175,7 +255,12 @@ def split(
 def line(finding: dict[str, str]) -> str:
     where = f" in {finding['file']}" if finding.get("file") else ""
     label = finding["severity"].replace("_", "-")
-    return f"- [{label}, {finding['axis']}]{where}: {finding['explanation']}"
+    origin = {
+        "earlier": ", left from earlier",
+        "regression": ", regression",
+        "introduced": ", introduced by the repair or a security problem",
+    }.get(finding.get("origin", ""), "")
+    return f"- [{label}, {finding['axis']}{origin}]{where}: {finding['explanation']}"
 
 
 def feedback(findings: list[dict[str, str]]) -> str:

@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -21,13 +22,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.raticode.mobile.live.*
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.OffsetDateTime
@@ -57,10 +63,14 @@ internal fun Header(title: String, subtitle: String = "", onBack: (() -> Unit)? 
 internal fun Note(text: String, modifier: Modifier = Modifier) =
     Text(text, modifier, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
-/** Shows why a desktop screen is empty: offline, not allowed, failed or loading. */
+/**
+ * Shows why a desktop screen is empty: offline, not allowed, failed or loading. A screen kept from an earlier session
+ * ([SavedViews]) shows at once with a line saying when it came, until this session's answer replaces it; [savedNote]
+ * false leaves that line to the screen.
+ */
 @RequiresApi(29)
 @Composable
-internal fun DesktopGate(client: LiveClient, key: String, loading: String, content: @Composable () -> Unit) {
+internal fun DesktopGate(client: LiveClient, key: String, loading: String, savedNote: Boolean = true, content: @Composable () -> Unit) {
     val error = client.desktopErrors[key]
     val loaded = client.desktopViews.containsKey(key)
     when {
@@ -72,7 +82,23 @@ internal fun DesktopGate(client: LiveClient, key: String, loading: String, conte
         !loaded -> Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             LinearProgressIndicator(Modifier.fillMaxWidth()); Note(loading)
         }
-        else -> content()
+        !savedNote || key !in SavedViews.KEYS -> content()
+        else -> Column {
+            client.savedViewAt[key]?.let { at ->
+                SavedViewNote(SavedViews.note(at, System.currentTimeMillis(), client.connected, error, use24Hour = use24HourClock()))
+            }
+            // Keep the form at one call site when the first live reply removes the saved copy's note.
+            Box { content() }
+        }
+    }
+}
+
+/** The line over a screen showing the copy kept from an earlier session, or the last it saw offline. */
+@Composable
+internal fun SavedViewNote(text: String, tag: String = "savedViewNote") {
+    Surface(color = MaterialTheme.colorScheme.surfaceVariant, modifier = Modifier.fillMaxWidth().testTag(tag)) {
+        Text(text, Modifier.padding(horizontal = 16.dp, vertical = 8.dp).semantics { liveRegion = LiveRegionMode.Polite },
+            style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -98,17 +124,15 @@ internal fun cleanupText(cleanupAt: String): String {
     return "$base Your desktop removes it ${if (time.startsWith("in ")) time else "on $time"}."
 }
 
-private val WEEKDAYS =listOf("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
-
 internal fun scheduleText(schedule: RemSchedule): String {
     val at = if (schedule.localTime.isNotBlank()) " at ${schedule.localTime}" else ""
     return when (schedule.kind) {
         "daily" -> "Every day$at"
         "weekly" -> {
-            val days = WEEKDAYS.filter { it in schedule.weekdays }
+            val days = RemTaskForm.WEEKDAYS.filter { it in schedule.weekdays }
             when {
                 days.size == 7 -> "Every day$at"
-                days == WEEKDAYS.take(5) -> "Weekdays$at"
+                days == RemTaskForm.WEEKDAYS.take(5) -> "Weekdays$at"
                 days.isEmpty() -> "Weekly$at"
                 else -> days.joinToString(", ") { it.take(3).replaceFirstChar { c -> c.uppercase() } } + at
             }
@@ -141,23 +165,57 @@ internal fun ThreadComposer(value: String, onValue: (String) -> Unit, placeholde
 
 // Rem -----------------------------------------------------------------------
 
+// The chat polls again on entry. Its saved copy may predate the period, or the user may have cleared it.
+@RequiresApi(29)
+private suspend fun loadReportMessage(client: LiveClient, id: String): Boolean {
+    fun loaded() = (client.desktopViews["rem.home"] as? RemHome)?.messages.orEmpty().any { it.id == id } ||
+        client.remEarlier.any { it.id == id }
+    withTimeoutOrNull(30_000) {
+        snapshotFlow { !client.remHomeRefreshing || !client.connected }.first { it }
+    }
+    if (loaded()) return true
+    val home = client.desktopViews["rem.home"] as? RemHome ?: return false
+    if (!client.connected || !client.desktopControl || !home.search || (client.remEarlierCount ?: home.earlier) <= 0) return false
+    client.loadEarlierRem(through = id)
+    withTimeoutOrNull(60_000) {
+        snapshotFlow { !client.remHistoryBusy || !client.connected }.first { it }
+    }
+    // The notice above the chat explains a missing report, even when the earlier row is offscreen.
+    client.clearRemHistoryError()
+    return loaded()
+}
+
 @RequiresApi(29)
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffTaken: () -> Unit = {}, onSelfWork: () -> Unit = {},
-                     onTicket: ((RemTicket) -> Unit)? = null, openDecision: String? = null, onDecisionOpened: () -> Unit = {}) {
+                     onTicket: ((RemTicket) -> Unit)? = null, openDecision: String? = null, onDecisionOpened: () -> Unit = {},
+                     openReport: String? = null, onReportOpened: () -> Unit = {}) {
     // The Rem tab opens to the chat. Tapping Rem's status opens the task list as its own screen, with a back arrow.
     var nav by rememberSaveable(stateSaver = RemNav.Saver) { mutableStateOf(RemNav()) }
     var creating by rememberSaveable { mutableStateOf(false) }
     // Every Rem's picture at the top of the chat; tapping one filters the chat to it, as on the desktop, and the
     // Conversations screen to the threads it wrote in.
     var remFilter by rememberSaveable { mutableStateOf<String?>(null) }
-    // Reply on the Conversations screen: the message the chat's message box quotes next, handed over as the chat opens.
-    var paneReply by remember { mutableStateOf<RemReference?>(null) }
-    // The chat keeps its draft, reply, scroll position and attached files while tasks, a task, a thread, memories or decisions are open.
+    var previousFilter by rememberSaveable { mutableStateOf<String?>(null) }
+    val selectRem: (String?) -> Unit = { remFilter = it; previousFilter = null }
+    // The chat keeps its draft, reply, scroll position and attached files while tasks, a task, a thread, memories or decisions
+    // are open, and so does each opened conversation thread.
     val saved = rememberSaveableStateHolder()
+    // A task temporarily covers Conversations. Only leaving Conversations ends its search.
+    LaunchedEffect(nav.conversations) { if (!nav.conversations) saved.removeState("conversations") }
     // Files handed over for the message box open the chat, where the message box is.
     LaunchedEffect(handoff?.id) { if (handoff != null) nav = RemNav() }
+    // The Rem tab might have been left on a task, a conversation thread or a search.
+    var pendingReport by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(openReport) {
+        if (openReport != null) {
+            creating = false
+            nav = RemNav()
+            pendingReport = openReport
+            onReportOpened()
+        }
+    }
     // A tapped question opens the Decisions screen on it.
     var focusDecision by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(openDecision) { if (openDecision != null) { focusDecision = openDecision; nav = RemNav(decisions = true); onDecisionOpened() } }
@@ -183,8 +241,8 @@ internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffT
             // A task opened from a conversation thread covers it until Back.
             nav.conversations && nav.taskId == null && nav.threadId == null ->
                 RemConversationsScreen(client, home, nav.conversationId, onOpen = { nav = nav.copy(conversationId = it) },
-                    onReply = { message -> paneReply = RemRich.replyTarget(message); nav = RemNav() }, onTask = { nav = nav.copy(taskId = it) },
-                    remFilter = remFilter, onRemFilter = { remFilter = it }) { nav = nav.back() }
+                    onTask = { nav = nav.copy(taskId = it) },
+                    remFilter = remFilter, onRemFilter = selectRem, saved = saved) { nav = nav.back() }
             // A task opened from a question's asked line covers the decisions until Back.
             nav.decisions && nav.taskId == null && nav.threadId == null ->
                 RemDecisionScreen(client, focusDecision, onFocused = { focusDecision = null }, onTask = { nav = nav.copy(taskId = it) }) { nav = nav.back() }
@@ -223,17 +281,6 @@ internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffT
                 LaunchedEffect(client.remTakenBack) { client.remTakenBack?.let { putBack(it, RemRich.takenBackFiles(it)); client.restoredTakenBack() } }
                 // Tapping the message box's reply bar scrolls the chat to that message; the count makes a repeat tap count.
                 var showMessage by remember { mutableStateOf<Pair<String, Int>?>(null) }
-                // Reply from the Conversations screen: the quote goes in the message box, the chat goes to the message and
-                // the box takes the cursor.
-                var composerFocus by remember { mutableIntStateOf(0) }
-                LaunchedEffect(paneReply) {
-                    paneReply?.let { target ->
-                        replyTo = target
-                        showMessage = target.id to (showMessage?.second ?: 0) + 1
-                        composerFocus += 1
-                        paneReply = null
-                    }
-                }
                 // Search covers the chat without replacing it, so closing it finds the chat, draft and files as they were.
                 var searching by rememberSaveable { mutableStateOf(false) }
                 var query by rememberSaveable { mutableStateOf("") }
@@ -249,15 +296,29 @@ internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffT
                     if (query.isNotBlank()) kotlinx.coroutines.delay(RemSearch.DELAY_MS)
                     client.searchRem(query)
                 }
-                val jump: (String) -> Unit = { id ->
-                    foundWords = RemSearch.terms(query)
+                fun jump(id: String, words: List<String> = RemSearch.terms(query)) {
+                    foundWords = words
                     foundMessage = id to (foundMessage?.second ?: 0) + 1
                     searching = false; opening = null
+                }
+                var reportNotice by remember { mutableStateOf("") }
+                LaunchedEffect(pendingReport) {
+                    val id = pendingReport ?: return@LaunchedEffect
+                    closeSearch()
+                    reportNotice = "Opening report…"
+                    if (loadReportMessage(client, id)) {
+                        reportNotice = ""
+                        jump(id, emptyList())
+                    } else {
+                        reportNotice = if (client.connected) "This report is unavailable in Rem’s chat."
+                            else "Connect to your desktop to load this report."
+                    }
+                    pendingReport = null
                 }
                 LaunchedEffect(client.remJump) { client.remJump?.let { (id, _) -> if (id == opening) jump(id) } }
                 LaunchedEffect(client.remHistoryBusy) { if (!client.remHistoryBusy && client.remHistoryError.isNotBlank()) opening = null }
                 if (searching) RemSearchBar(query, { query = it }, onSearch = { client.searchRem(query) }, onClose = closeSearch)
-                else RemHeader(home, remFilter.takeIf { home?.severalRems == true }, { remFilter = it }, buildList {
+                else RemHeader(home, remFilter.takeIf { home?.severalRems == true }, selectRem, buildList {
                     add(RemHeaderItem("Tasks", ThreadIcons.Log, "remTasks", detail = RemNav.tasksCount(listed)) { nav = nav.copy(tasks = true) })
                     if (home != null) add(RemHeaderItem("Search chat", ThreadIcons.Search, "remSearch") { searching = true })
                     // The conversation threads, as the desktop's Conversations pane; an older desktop sends no list.
@@ -268,20 +329,31 @@ internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffT
                     if (home?.decisions == true && client.desktopControl) add(RemHeaderItem("Decisions", ThreadIcons.Scale, "remDecisions",
                         waiting = home.decisionsWaiting) { nav = nav.copy(decisions = true) })
                 })
+                if (reportNotice.isNotBlank()) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Note(reportNotice, Modifier.weight(1f).padding(vertical = 8.dp).semantics { liveRegion = LiveRegionMode.Polite })
+                    if (pendingReport == null) TextButton(onClick = { reportNotice = "" }) { Text("Dismiss") }
+                }
                 if (client.kanban == true && !searching) SelfWorkBanner(client, onSelfWork)
-                if (home != null && !searching) RemShowing(home, remFilter.takeIf { home.severalRems }) { remFilter = it }
+                // A Rem on a fallback provider, or whose self-work stopped because its provider broke.
+                if (home != null && !searching) ProviderFallbackBanners(client, home, remFilter.takeIf { home.severalRems })
+                if (home != null && !searching && home.severalRems) RemShowing(home, remFilter, selectRem, previousFilter)
                 Box(Modifier.weight(1f)) {
                     DesktopGate(client, "rem.home", "Loading Rem from your desktop…") {
                         if (home != null) {
                             // A suggested reply sends at once, under the same rules as the Send button, and leaves the draft alone.
                             // Rem replying doesn't stop it. Each one sends once for the reply it sits under, so a second tap
                             // before the chips redraw doesn't send it twice.
-                            val canSend = RemSend.canFollowUp(client.connected, client.desktopControl, client.remHeld != null)
+                            val canSend = RemSend.canFollowUp(client.desktopControl, client.remHeld != null)
                             val followedUp = remember(home.messages.lastOrNull()?.id) { mutableSetOf<String>() }
                             val sendFollowUp: (String) -> Unit = { text -> if (followedUp.add(text)) client.sendRemMessage(text, emptyList(), onFailed = { followedUp.remove(text) }) }
                             RemConversation(client, home, onTask = { nav = nav.copy(taskId = it) }, onThread = { nav = nav.copy(threadId = it) }, onSuggest = { draft = it },
                                 onFollowUp = sendFollowUp.takeIf { canSend }, onReply = { target: RemReference -> replyTo = target }.takeIf { client.desktopControl && home.replies }, showRequest = showMessage,
                                 foundRequest = foundMessage, foundWords = foundWords,
+                                onHiddenResult = { id ->
+                                    previousFilter = remFilter
+                                    remFilter = null
+                                    jump(id, foundWords)
+                                },
                                 onEditHeld = { held ->
                                     // Words typed meanwhile stay, after the returned message.
                                     draft = listOf(held.text, draft).filter { it.isNotBlank() }.joinToString("\n").take(4000)
@@ -292,8 +364,12 @@ internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffT
                                 onEdit = { taken: RemRich.Edit -> edit = taken }.takeIf { client.desktopControl && home.editCancelled },
                                 onEditUnread = { message: RemMessage -> putBack(message, RemRich.editUnread(message)) }.takeIf { client.desktopControl && home.editUnread },
                                 filter = remFilter.takeIf { home.severalRems },
-                                onThreadRead = { id: String -> client.desktopAction(RemConversations.CHANGE, RemConversations.change(id, read = true)) }
-                                    .takeIf { client.connected && client.desktopControl && home.conversationThreads != null })
+                                onThreadRead = { thread: RemConversationThread -> client.desktopAction(RemConversations.CHANGE, RemConversations.change(thread, read = true)) }
+                                    .takeIf { client.connected && client.desktopControl && home.conversationThreads != null },
+                                // "7 more tasks" under a conversation's first message opens it, as tapping it in Conversations does.
+                                onOpenConversation = { id: String ->
+                                    nav = nav.copy(conversations = true, conversationId = id)
+                                }.takeIf { home.conversationThreads != null })
                         }
                     }
                     if (searching && home != null) RemSearchResults(client.remSearch, opening, if (opening != null || client.remHistoryBusy) "" else client.remHistoryError,
@@ -307,7 +383,7 @@ internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffT
                 if (client.desktopControl) Box(if (searching) Modifier.hiddenKeepingState() else Modifier) { RemComposer(client, home, draft, replyTo.takeIf { home?.replies == true },
                     onReplyTo = { replyTo = it }, onShowReply = { id -> showMessage = id to (showMessage?.second ?: 0) + 1 },
                     restored = restored, onRestored = { restored = emptyList() }, handoff = handoff, onHandoffTaken = onHandoffTaken,
-                    edit = edit, onEdit = { edit = it }, focusRequest = composerFocus) { draft = it } }
+                    edit = edit, onEdit = { edit = it }) { draft = it } }
             }
         }
     }
@@ -453,6 +529,9 @@ private fun RemTaskView(client: LiveClient, id: String, onBack: () -> Unit, onTh
                     task.lastRun?.takeIf { it.attention && task.activeRun == null }?.let { run ->
                         TextButton(onClick = { client.desktopAction("rem.run.acknowledge", JSONObject().put("run_id", run.id)) }, enabled = !busy) { Text("Dismiss") }
                     }
+                    // Only a desktop that takes rem.task.edit offers Edit, once this task's own read (with its prompt) is in.
+                    if (client.desktopRemTaskEdit && client.desktopViews[key] is RemTask) RemTaskEdit(task, client.projects, Rems.taskChoices(home?.rems.orEmpty(), home?.remsFormer.orEmpty(), task.remId, client.desktopRems), busy || "rem.task:${task.id}" in client.desktopBusy,
+                        client.connected, client::desktopAction)
                     TextButton(onClick = { confirmDelete = true }, enabled = !busy, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Delete") }
                 }
                 task.dependency?.takeIf { it.prerequisites.isNotEmpty() }?.let { dependency ->
@@ -563,26 +642,56 @@ internal fun ClampedText(text: String, lines: Int, modifier: Modifier = Modifier
     }
 }
 
+/** New task on Rem's task list; Done when goes only to a desktop that takes it. */
 @RequiresApi(29)
+@Composable
+private fun NewRemTask(client: LiveClient, onDone: () -> Unit) =
+    RemTaskDialog(null, client.projects, emptyList(), client.desktopRemTaskEdit, client.connected, client::desktopAction, onDone)
+
+/**
+ * Edit on a task's page: the New task form filled in from [task]. Saving sends only what changed, with the revision the page
+ * shows. [rems] is the Rem menu's choices, empty unless the user has two or more Rems.
+ */
+@Composable
+internal fun RemTaskEdit(task: RemTask, projects: Map<String, String>, rems: List<RemPerson>, busy: Boolean, connected: Boolean,
+                         send: (String, JSONObject) -> Unit) {
+    var editing by rememberSaveable(task.id) { mutableStateOf(false) }
+    OutlinedButton(onClick = { editing = true }, enabled = !busy, modifier = Modifier.testTag("remTaskEdit")) { Text("Edit") }
+    // Opened again after a save, it starts from the task's newest version.
+    if (editing) key(task.revision) { RemTaskDialog(task, projects, rems, true, connected, send) { editing = false } }
+}
+
+/** The New task form, or Edit's copy of [task]. [doneWhen] shows the Done when list, which only a desktop that takes it gets. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun NewRemTask(client: LiveClient, onDone: () -> Unit) {
-    var title by rememberSaveable { mutableStateOf("") }
-    var prompt by rememberSaveable { mutableStateOf("") }
-    var type by rememberSaveable { mutableStateOf("errand") }
-    var project by rememberSaveable { mutableStateOf<String?>(null) }
-    var kind by rememberSaveable { mutableStateOf("once") }
-    var time by rememberSaveable { mutableStateOf("09:00") }
-    var days by rememberSaveable { mutableStateOf(listOf("monday")) }
-    var hours by rememberSaveable { mutableStateOf("24") }
-    val validTime = time.matches(Regex("([01]?\\d|2[0-3]):[0-5]\\d"))
-    val validHours = hours.toIntOrNull()?.let { it in 1..8760 } == true
-    val valid = title.isNotBlank() && prompt.isNotBlank() && (kind !in setOf("daily", "weekly") || validTime) &&
-        (kind != "weekly" || days.isNotEmpty()) && (kind != "interval" || validHours)
-    AlertDialog(onDismissRequest = onDone, title = { Text("New Rem task") }, text = {
-        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(title, { title = it.take(160) }, Modifier.fillMaxWidth(), label = { Text("Title") }, singleLine = true)
-            OutlinedTextField(prompt, { prompt = it.take(8000) }, Modifier.fillMaxWidth(), label = { Text("What should Rem do?") }, minLines = 3, maxLines = 6)
+internal fun RemTaskDialog(task: RemTask?, projects: Map<String, String>, rems: List<RemPerson>, doneWhen: Boolean, connected: Boolean,
+                          send: (String, JSONObject) -> Unit, onDone: () -> Unit) {
+    val start = remember(task?.id) { RemTaskForm.draft(task) }
+    var title by rememberSaveable { mutableStateOf(start.title) }
+    var prompt by rememberSaveable { mutableStateOf(start.prompt) }
+    var type by rememberSaveable { mutableStateOf(start.type) }
+    var project by rememberSaveable { mutableStateOf(start.projectId) }
+    var kind by rememberSaveable { mutableStateOf(start.kind) }
+    var time by rememberSaveable { mutableStateOf(start.time) }
+    var days by rememberSaveable { mutableStateOf(start.days) }
+    var repeatEvery by rememberSaveable { mutableStateOf(start.repeatEvery) }
+    var repeatUnit by rememberSaveable { mutableStateOf(start.repeatUnit) }
+    var criteria by rememberSaveable { mutableStateOf(start.criteria) }
+    var remId by rememberSaveable { mutableStateOf(start.remId) }
+    val draft = RemTaskDraft(title, prompt, type, project, kind, time, days, repeatEvery, criteria, remId, repeatUnit)
+    val phoneZone = ZoneId.systemDefault().id
+    val zone = RemTaskForm.scheduleZone(task, phoneZone)
+    val changes = task?.let { RemTaskForm.edit(it, draft, phoneZone) }
+    val valid = RemTaskForm.valid(draft) && (task == null || changes != null)
+    val label = RemTaskForm.saveLabel(task, changes)
+    AlertDialog(onDismissRequest = onDone, title = { Text(if (task == null) "New Rem task" else "Edit task") }, text = {
+        Column(Modifier.verticalScroll(rememberScrollState()).testTag("remTaskForm"), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(title, { title = it.take(160) }, Modifier.fillMaxWidth().testTag("remTaskTitle"), label = { Text("Title") }, singleLine = true)
+            // A prompt the page shows cut short stays as it is; changing it here would drop its end.
+            val locked = RemTaskForm.promptLocked(task)
+            OutlinedTextField(prompt, { prompt = it.take(RemTaskForm.PROMPT_LIMIT) }, Modifier.fillMaxWidth().testTag("remTaskPromptField"),
+                label = { Text("What should Rem do?") }, minLines = 3, maxLines = 6, readOnly = locked,
+                supportingText = if (locked) { { Text("This prompt is too long to change on the phone. Change it on your computer.") } } else null)
             Text("Type", style = MaterialTheme.typography.titleSmall)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 listOf("errand" to "Errand", "research" to "Research", "develop" to "Develop", "maintain" to "Maintain", "reminder" to "Reminder").forEach { (value, label) ->
@@ -591,34 +700,79 @@ private fun NewRemTask(client: LiveClient, onDone: () -> Unit) {
             }
             Text("Project", style = MaterialTheme.typography.titleSmall)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                FilterChip(project == null, { project = null }, label = { Text("Rem chooses") })
-                client.projects.forEach { (id, name) -> FilterChip(project == id, { project = id }, label = { Text(name) }) }
+                FilterChip(project == null, { project = null }, label = { Text(if (task == null) "Rem chooses" else "No project") })
+                if (start.projectId == RemTaskForm.KEPT_PROJECT) FilterChip(project == RemTaskForm.KEPT_PROJECT, { project = RemTaskForm.KEPT_PROJECT }, label = { Text(task!!.project) })
+                projects.forEach { (id, name) -> FilterChip(project == id, { project = id }, label = { Text(name) }) }
+            }
+            // Who runs it from its next run, as the desktop's Rem menu; only with two or more Rems.
+            if (task != null && rems.isNotEmpty()) {
+                Text("Rem", style = MaterialTheme.typography.titleSmall)
+                FlowRow(Modifier.testTag("remTaskRem"), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    rems.forEach { rem -> FilterChip(remId == rem.id, { remId = rem.id }, label = { Text(rem.name) }) }
+                }
+                Note("Its next runs use this Rem's models and accounts.")
             }
             Text("When", style = MaterialTheme.typography.titleSmall)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("once" to "Now", "daily" to "Daily", "weekly" to "Weekly", "interval" to "Repeat").forEach { (value, label) ->
-                    FilterChip(kind == value, { kind = value }, label = { Text(label) })
+            if (task != null && !RemTaskForm.scheduleEditable(task.schedule)) {
+                // A Custom schedule, as the desktop shows a schedule its form can't hold: words only, no time to change.
+                Text(scheduleWithZone(task.schedule), Modifier.testTag("remTaskScheduleText"), style = MaterialTheme.typography.bodyMedium)
+                Note("Change this schedule on your computer, or ask Rem.")
+            } else {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("once" to if (task == null) "Now" else "Once", "daily" to "Daily", "weekly" to "Weekly", "interval" to "Repeat").forEach { (value, label) ->
+                        FilterChip(kind == value, { kind = value }, label = { Text(label) })
+                    }
+                }
+                if (kind in setOf("daily", "weekly")) FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    OutlinedTextField(time, { time = it.take(5) }, Modifier.width(132.dp).testTag("remTaskTime"), singleLine = true,
+                        label = { Text("Time (HH:MM)") }, isError = !RemTaskForm.timeOk(time))
+                    Note(zone, Modifier.align(Alignment.CenterVertically))
+                }
+                if (kind == "weekly") FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    RemTaskForm.WEEKDAYS.forEach { day -> FilterChip(day in days, { days = if (day in days) days - day else days + day },
+                        label = { Text(day.take(3).replaceFirstChar { it.uppercase() }) }) }
+                }
+                if (kind == "interval") {
+                    val invalid = draft.repeatMinutes() == null
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(repeatEvery, { repeatEvery = it }, Modifier.width(100.dp).testTag("remTaskRepeat"),
+                            label = { Text("Every") }, singleLine = true, isError = invalid,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            RepeatUnit.entries.forEach { unit ->
+                                FilterChip(repeatUnit == unit, { repeatUnit = unit }, label = { Text(unit.label) })
+                            }
+                        }
+                    }
+                    if (invalid) Text("Enter a whole number from 1 to %,d %s.".format(repeatUnit.maximum, repeatUnit.label.lowercase()),
+                        color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 }
             }
-            if (kind in setOf("daily", "weekly")) OutlinedTextField(time, { time = it.take(5) }, Modifier.fillMaxWidth(), singleLine = true,
-                label = { Text("Time on your desktop (HH:MM)") }, isError = !validTime)
-            if (kind == "weekly") FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                WEEKDAYS.forEach { day -> FilterChip(day in days, { days = if (day in days) days - day else days + day },
-                    label = { Text(day.take(3).replaceFirstChar { it.uppercase() }) }) }
+            if (doneWhen) {
+                val checksLocked = RemTaskForm.criteriaLocked(task)
+                Text("Done when", style = MaterialTheme.typography.titleSmall)
+                if (checksLocked) Note("A check may be cut short on this phone. Edit these checks on your computer.")
+                if (criteria.isEmpty()) Note("Rem checks the work against each line before it calls the task done.")
+                criteria.forEachIndexed { index, line ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(line, { value -> criteria = criteria.mapIndexed { i, old -> if (i == index) RemTaskForm.limitCriterion(value) else old } },
+                            Modifier.weight(1f).testTag("remTaskCriterion"), placeholder = { Text("Something you can check") }, maxLines = 3, readOnly = checksLocked)
+                        if (!checksLocked) IconButton(onClick = { criteria = criteria.filterIndexed { i, _ -> i != index } }, modifier = Modifier.testTag("remTaskRemoveCriterion")) {
+                            Icon(ThreadIcons.Close, "Remove “${line.trim().ifBlank { "empty line" }}”", Modifier.size(18.dp))
+                        }
+                    }
+                }
+                if (!checksLocked && criteria.size < RemTaskForm.CRITERIA_LIMIT) TextButton(onClick = { criteria = criteria + "" }, modifier = Modifier.testTag("remTaskAddCriterion")) {
+                    Icon(ThreadIcons.Plus, null, Modifier.size(16.dp)); Spacer(Modifier.width(6.dp)); Text("Add a line")
+                }
             }
-            if (kind == "interval") OutlinedTextField(hours, { hours = it.filter(Char::isDigit).take(4) }, Modifier.fillMaxWidth(), singleLine = true,
-                label = { Text("Every how many hours?") }, isError = !validHours)
-            Note("Rem runs this on your desktop with its normal approvals.")
+            if (label == "Save and update") Note("Rem will update the running thread with these changes.")
+            else if (task == null) Note("Rem runs this on your desktop with its normal approvals.")
         }
-    }, confirmButton = { TextButton(enabled = valid && client.connected, onClick = {
-        val schedule = JSONObject().put("kind", kind)
-        if (kind in setOf("daily", "weekly")) schedule.put("local_time", time).put("timezone", ZoneId.systemDefault().id)
-        if (kind == "weekly") schedule.put("weekdays", JSONArray(WEEKDAYS.filter { it in days }))
-        if (kind == "interval") schedule.put("every_minutes", (hours.toIntOrNull() ?: 24) * 60)
-        client.desktopAction("rem.task.create", JSONObject().put("title", title.trim()).put("type", type).put("prompt", prompt.trim())
-            .put("schedule", schedule).apply { project?.let { put("project_id", it) } })
+    }, confirmButton = { TextButton(enabled = valid && connected, modifier = Modifier.testTag("remTaskSave"), onClick = {
+        if (task == null) send(RemTaskForm.CREATE, RemTaskForm.create(draft, zone, doneWhen)) else changes?.let { send(RemTaskForm.EDIT, it) }
         onDone()
-    }) { Text("Add task") } }, dismissButton = { TextButton(onClick = onDone) { Text("Cancel") } })
+    }) { Text(label) } }, dismissButton = { TextButton(onClick = onDone) { Text("Cancel") } })
 }
 
 
@@ -821,7 +975,7 @@ internal const val PRIVACY_POLICY_URL = "https://raticode.dev/docs/privacy"
 internal fun MorePage(client: LiveClient, bar: List<String> = LiveNavigation.DEFAULT, onOpen: (String) -> Unit) {
     val context = LocalContext.current
     Column(Modifier.fillMaxSize()) {
-        Header("More", if (client.connected) "Encrypted ${client.route}" else "Offline")
+        Header("More", if (!client.paired) "Not paired" else if (client.connected) "Encrypted ${client.route}" else "Offline")
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).testTag("moreList")) {
             ConversationRow("Child lock", "", "Stops every touch in Raticode until your phone's screen lock is entered") { dev.raticode.mobile.childlock.ChildLockRuntime.engage(context) }
             val appLock = remember { dev.raticode.mobile.applock.AppLockRuntime.get(context) }
@@ -829,11 +983,15 @@ internal fun MorePage(client: LiveClient, bar: List<String> = LiveNavigation.DEF
             // Every destination left off the bottom bar stays one tap away here.
             LiveNavigation.omitted(bar).forEach { destination ->
                 when (destination.page) {
-                    "Workflows" -> WorkflowsRow(client) { onOpen("Workflows") }
+                    "Workflows" -> if (client.paired) WorkflowsRow(client) { onOpen("Workflows") }
+                        else ConversationRow(destination.title, "", PhoneFeatures.MORE_LINE) { onOpen("Workflows") }
+                    // Before pairing the board holds only this phone's tickets, so its row is named like the page it opens.
+                    "Kanban" -> ConversationRow(if (client.paired) destination.title else "Board", "", moreRowText(client, destination.page, context)) { onOpen("Kanban") }
                     else -> ConversationRow(destination.title, "", moreRowText(client, destination.page, context)) { onOpen(destination.page) }
                 }
             }
-            ConversationRow("Connection", "", if (client.connected) "Connected over ${client.route}" else "Reconnect or change the desktop address") { onOpen("Desktop") }
+            if (!client.paired) ConversationRow("Pair with your computer", "", "Scan the QR code from Raticode on your computer, or paste an invitation") { onOpen("Desktop") }
+            else ConversationRow("Connection", "", if (client.connected) "Connected over ${client.route}" else "Reconnect or change the desktop address") { onOpen("Desktop") }
             ConversationRow("Bottom bar", "", "Choose which destinations the bar shows") { onOpen(LiveNavigation.NAV_BAR) }
             ConversationRow("Open with Raticode", "", "Make Raticode the default browser, or open web pages, PDFs and other files from other apps") { onOpen(LiveNavigation.OPEN_WITH) }
             ConversationRow("People Rem can reach", "", "Who “brother” or “Mom” means on call and text cards. Kept on this phone") { onOpen(LiveNavigation.PEOPLE) }
@@ -843,8 +1001,11 @@ internal fun MorePage(client: LiveClient, bar: List<String> = LiveNavigation.DEF
                 openInBrowser(context, PRIVACY_POLICY_URL)
             }
             Spacer(Modifier.height(16.dp))
-            Note(if (client.desktopControl) "This phone can use Raticode on your computer. Work runs there under its approval policies."
-                else DESKTOP_OFF)
+            Note(when {
+                !client.paired -> PAIR_LATER
+                client.desktopControl -> "This phone can use Raticode on your computer. Work runs there under its approval policies."
+                else -> DESKTOP_OFF
+            })
         }
     }
 }
@@ -877,15 +1038,30 @@ private fun HelpRow() {
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 }
 
+/** The Voice assistant page's first line before pairing. */
+internal const val VOICE_UNPAIRED = "Phone commands such as calls, texts, timers, alarms and the flashlight work now. Anything else you say goes to Rem once this phone is paired."
+
+/** More's last line before pairing. */
+internal const val PAIR_LATER = "The browser, the board on this phone, folders on this phone and voice commands for the phone work without a computer. Pair this phone to use Rem and the rest."
+
 @RequiresApi(29)
-private fun moreRowText(client: LiveClient, page: String, context: android.content.Context) = when (page) {
+private fun moreRowText(client: LiveClient, page: String, context: android.content.Context) = when {
+    !client.paired && PhoneFeatures.needsComputer(page) -> PhoneFeatures.MORE_LINE
+    !client.paired && page == "Kanban" -> "Tickets kept on this phone. Rem's global board shows once paired"
+    !client.paired && page == "Explorer" -> "Open files from folders on this phone"
+    !client.paired && page == "Browser" -> "Browse the web on this phone"
+    else -> moreRowTextPaired(client, page, context)
+}
+
+@RequiresApi(29)
+private fun moreRowTextPaired(client: LiveClient, page: String, context: android.content.Context) = when (page) {
     "Rem" -> "Chat with Rem and follow its tasks"
     "Threads" -> "Your desktop conversations"
-    "Kanban" -> if (client.desktopControl && client.kanban == false) Kanban.UPDATE_DESKTOP else "Every ticket, Rem's proposals and its self-work"
+    "Kanban" -> if (client.desktopControl && client.kanban == false) Kanban.UPDATE_DESKTOP else "Every ticket, Rem's proposals, its self-work and tickets on this phone"
     "SourceControl" -> if (client.desktopControl && client.sourceControl == false) "Update Raticode on your computer to use source control here"
         else "Branches, changes and recent commits"
     "Explorer" -> if (client.desktopControl && client.fileExplorer == false) "Update Raticode on your computer to browse its files here"
-        else "Browse and open files in your open projects"
+        else "Browse your open projects and folders on this phone"
     "Approvals" -> if (client.approvals.isEmpty()) "Workflow decisions" else "${client.approvals.size} waiting for you"
     "Settings" -> "Appearance, Rem defaults and self-work, editor and terminal"
     "Usage" -> "Provider limits and activity"
@@ -911,7 +1087,10 @@ internal fun VoicePage(client: LiveClient, onBack: (() -> Unit)?) {
     Column(Modifier.fillMaxSize()) {
         Header("Voice assistant", "Talk to Rem from anywhere on this phone", onBack)
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp).testTag("voicePage"),
-            verticalArrangement = Arrangement.spacedBy(12.dp)) { VoiceAssistantSettings(client) }
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (!client.paired) Callout(VOICE_UNPAIRED, PillTone.ACCENT, Modifier.testTag("voiceUnpaired"), icon = ThreadIcons.Info, title = "Not paired yet")
+            VoiceAssistantSettings(client)
+        }
     }
 }
 

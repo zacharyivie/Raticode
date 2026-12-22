@@ -3,6 +3,12 @@ import { SwitchControl } from "./SettingControls.jsx";
 import { setAnywhereStatus, useAnywhereStatus, voiceShortcutLabel } from "../lib/voiceShortcut.js";
 import { clockTime } from "../lib/timeText.js";
 
+export const DICTATE_ANYWHERE_LABEL = "Dictate to Rem from any app";
+
+export function dictationDescription(binding) {
+  return `Press ${voiceShortcutLabel(binding) || "the shortcut"} in any app, even with Raticode minimized, to start talking to Rem. Press it again, or stop talking for a few seconds, to finish. Your words go to Rem's message box, tidied and sent according to the settings above. The microphone opens only when you press it, and a small panel shows while Raticode listens. Change the key in Settings > Keybindings.`;
+}
+
 // Settings > Devices: the system-wide "Dictate to Rem from any app" shortcut. The desktop
 // app registers it; this says plainly whether that worked on this desktop, and on Linux
 // gives the command a desktop's own shortcut settings can run instead.
@@ -48,13 +54,13 @@ export default function DictateAnywhereSettings({ enabled, binding, onChange }) 
     <div className="py-3" data-dictate-anywhere={shownState}>
       <div className="flex items-center gap-5">
         <div className="min-w-0 flex-1">
-          <p className="text-xs font-semibold text-ink">Dictate to Rem from any app</p>
+          <p className="text-xs font-semibold text-ink">{DICTATE_ANYWHERE_LABEL}</p>
           <p className="mt-1 max-w-[54ch] text-[10px] leading-4 text-muted">
-            Press {label || "the shortcut"} in any app, even with Raticode minimized, to start talking to Rem. Press it again, or stop talking for a few seconds, to finish. Your words go to Rem&apos;s message box, tidied and sent according to the settings above. The microphone opens only when you press it, and a small panel shows while Raticode listens. Change the key in Settings &gt; Keybindings.
+            {dictationDescription(binding)}
           </p>
         </div>
         <div className="w-52 shrink-0">
-          <SwitchControl label="Dictate to Rem from any app" checked={enabled} onChange={(value) => onChange("devices.dictateAnywhere", value)} />
+          <SwitchControl label={DICTATE_ANYWHERE_LABEL} checked={enabled} onChange={(value) => onChange("devices.dictateAnywhere", value)} />
         </div>
       </div>
       {enabled ? (

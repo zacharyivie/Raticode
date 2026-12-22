@@ -427,6 +427,145 @@ def test_an_undo_recorded_in_a_transaction_waits_for_its_commit(
     assert view(home, task["id"])["workflow_switch"]["trigger_off"] is True
 
 
+def switch(home: RemHome, task_id: str, fingerprint: str | None = None) -> dict[str, Any]:
+    if fingerprint is None:
+        fingerprint = home.task_workflow(task_id, {"action": "preview"})["changes"]["fingerprint"]
+    return home.task_workflow(task_id, {"action": "switch", "fingerprint": fingerprint})
+
+
+def resume(home: RemHome, task_id: str, request_id: str = "resume") -> None:
+    current = view(home, task_id)
+    home.edit_task(
+        task_id,
+        {"request_id": request_id, "expected_revision": current["revision"], "enabled": True},
+        "edit",
+    )
+
+
+def switched_and_resumed(
+    home: RemHome, project: Path
+) -> tuple[dict[str, Any], dict[str, Any], Path, str]:
+    """Switch over, then Resume schedule: the task runs again and its trigger is off."""
+    task, draft, workflow = drafted(home, project)
+    trigger_id = str(switch(home, draft["id"])["trigger_id"])
+    resume(home, task["id"])
+    assert TriggerStore(home.data_dir).get(trigger_id).enabled is False
+    assert view(home, task["id"])["state"] == "enabled"
+    return task, draft, workflow, trigger_id
+
+
+def test_switching_again_after_resume_refuses_a_changed_workflow_and_keeps_its_trigger_off(
+    home: RemHome, project: Path
+) -> None:
+    task, _, workflow, trigger_id = switched_and_resumed(home, project)
+    reviewed = home.task_workflow(task["id"], {"action": "preview"})["changes"]["fingerprint"]
+    workflow.write_text(WORKFLOW.replace("echo collected", "echo changed"), encoding="utf-8")
+
+    with pytest.raises(ApprovalConflict):
+        switch(home, task["id"], reviewed)
+    # The reused trigger was turned on for the approval; the refusal turns it off again,
+    # so the changed workflow never runs and the task keeps its own schedule.
+    store = TriggerStore(home.data_dir)
+    assert [t.id for t in store.list_triggers()] == [trigger_id]
+    assert store.get(trigger_id).enabled is False
+    source = view(home, task["id"])
+    assert source["state"] == "enabled" and source["enabled"] is True
+    assert source["workflow_switch"]["active"] is False
+
+
+def test_switching_again_after_the_trigger_was_deleted_adds_a_new_one(
+    home: RemHome, project: Path
+) -> None:
+    task, _, workflow, trigger_id = switched_and_resumed(home, project)
+    store = TriggerStore(home.data_dir)
+    store.delete(trigger_id)
+
+    again = switch(home, task["id"])
+    assert again["trigger_id"] != trigger_id
+    [record] = store.list_triggers()
+    assert record.id == again["trigger_id"] and record.enabled
+    assert record.source_path == str(workflow.resolve())
+    assert approval_status(store, record).state == "approved"
+    source = view(home, task["id"])
+    assert source["state"] == "paused" and source["enabled"] is False
+    assert source["workflow_switch"]["trigger_id"] == record.id
+    assert source["workflow_switch"]["active"] is True
+
+
+def test_switching_again_after_the_workflow_moved_does_not_reuse_the_old_trigger(
+    home: RemHome, project: Path
+) -> None:
+    task, draft, workflow, trigger_id = switched_and_resumed(home, project)
+    moved = project / "flows" / "digest.rattish"
+    moved.parent.mkdir()
+    workflow.rename(moved)
+    finish_draft(home, draft["id"], f"Moved it.\n\nWorkflow draft: {moved}")
+
+    again = switch(home, task["id"])
+    store = TriggerStore(home.data_dir)
+    assert again["trigger_id"] != trigger_id
+    record = store.get(again["trigger_id"])
+    assert record.source_path == str(moved.resolve()) and record.enabled
+    assert approval_status(store, record).state == "approved"
+    # The old trigger still names the old path and stays off; it was not pointed elsewhere.
+    old = store.get(trigger_id)
+    assert old.source_path == str(workflow.resolve()) and old.enabled is False
+    source = view(home, task["id"])
+    assert source["state"] == "paused"
+    assert source["workflow_switch"]["workflow_path"] == str(moved.resolve())
+
+
+class _SwitchAgainBeforeSettling:
+    """The Rem store, with Switch over run between settle's pending read and its write."""
+
+    def __init__(self, home: RemHome, task_id: str) -> None:
+        self._home = home
+        self._task_id = task_id
+        self.switched: dict[str, Any] | None = None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._home.store, name)
+
+    def connect(self) -> Any:
+        if self.switched is None:
+            self.switched = switch(self._home, self._task_id)
+        return self._home.store.connect()
+
+
+def test_settling_leaves_the_trigger_on_when_switched_over_again_first(
+    home: RemHome, project: Path
+) -> None:
+    task, trigger_id = switched_over(home, project)
+    store = TriggerStore(home.data_dir)
+    # Resumed in a reply's transaction: the trigger turns off only when settled.
+    with home.store.connect() as db:
+        current = home.store.get(db, "tasks", task["id"])
+        home.edit_task(
+            task["id"],
+            {"request_id": "r1", "expected_revision": current["revision"], "enabled": True},
+            "edit",
+            db=db,
+        )
+    assert view(home, task["id"])["workflow_switch"]["trigger_off"] is False
+    assert store.get(trigger_id).enabled is True
+
+    # Switched over again after settle found the task pending but before it turned the
+    # trigger off: that switch's trigger stays on and the switch is left as it is.
+    racing = _SwitchAgainBeforeSettling(home, task["id"])
+    assert flow.settle_switches(racing, home.data_dir) == 0
+    assert racing.switched is not None and racing.switched["trigger_id"] == trigger_id
+    assert store.get(trigger_id).enabled is True
+    source = view(home, task["id"])
+    assert source["state"] == "paused"
+    assert source["workflow_switch"]["active"] is True
+    assert "trigger_off" not in source["workflow_switch"]
+
+    # Later ticks have nothing left to settle either.
+    home.tick()
+    assert store.get(trigger_id).enabled is True
+    assert len(store.list_triggers()) == 1
+
+
 def test_a_cron_schedule_reads_in_words_with_its_expression_only_when_unusual() -> None:
     words = {"kind": "cron", "cron": "0 9 * * mon", "timezone": "Europe/London"}
     assert flow.describe_schedule(words) == "every Monday at 9:00 (Europe/London)"

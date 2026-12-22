@@ -17,13 +17,6 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX fake CLI"
 
 
 @pytest.fixture
-def data_dir(tmp_path: Path) -> Path:
-    path = tmp_path / "data"
-    path.mkdir()
-    return path
-
-
-@pytest.fixture
 def signed_in(monkeypatch: pytest.MonkeyPatch) -> set[str]:
     """Stand in for `claude auth status`: the named accounts are signed in."""
     names: set[str] = set()
