@@ -48,7 +48,10 @@ test("the mark and bar show what is under their empty parts on a display without
   assert.ok(close(pixels.ringBand, [34, 211, 238], 60), `the ring itself: ${pixels.ringBand}`);
   assert.ok(close(pixels.label, [24, 24, 27], 40), `the label: ${pixels.label}`);
   assert.ok(close(pixels.pastLabel, white), `the mark window past its label: ${pixels.pastLabel}`);
-  assert.ok(close(pixels.barCard, [24, 24, 27], 40), `the bar's card: ${pixels.barCard}`);
+  // Much of the card is its dark background; the rest are its words and buttons, which
+  // fall on different points with different fonts. A card that isn't drawn has none.
+  const card = pixels.barCardSamples.filter((sample) => close(sample, [24, 24, 27], 40));
+  assert.ok(card.length >= pixels.barCardSamples.length * 0.4, `the bar's card: ${JSON.stringify(pixels.barCardSamples)}`);
   assert.ok(close(pixels.belowBarCard, white), `the window part below the bar's card: ${pixels.belowBarCard}`);
 });
 

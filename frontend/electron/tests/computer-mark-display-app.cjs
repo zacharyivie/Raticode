@@ -39,6 +39,9 @@ app.whenReady().then(async () => {
     label: pixel(BUTTON.x + 36 + 12, BUTTON.y),
     pastLabel: pixel(BUTTON.x - 36 + 300, BUTTON.y),
     barCard: pixel(bar.x + 230, bar.y + 40),
+    // The card behind the bar's words: a grid of points, because where a glyph lands
+    // depends on the display's fonts, and one point can fall on a letter.
+    barCardSamples: [20, 40, 60].flatMap((dy) => [60, 120, 180, 240, 300, 360, 400].map((dx) => pixel(bar.x + dx, bar.y + dy))),
     belowBarCard: pixel(bar.x + 60, bar.y + 180),
   };
   if (process.env.RATICODE_MARK_SHOT) {
