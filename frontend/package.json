@@ -1,6 +1,6 @@
 {
   "name": "gofer-flow-ui",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Local workflow automation studio for Raticode.",
   "author": {
     "name": "Raticode",
@@ -66,6 +66,7 @@
     "test:browser-downloads-browser": "electron --no-sandbox electron/tests/browser-downloads.browser.cjs",
     "test:preview-offline-browser": "electron --no-sandbox electron/tests/preview-offline.browser.cjs",
     "test:chat-html-preview-browser": "electron --no-sandbox electron/tests/chat-html-preview.browser.cjs",
+    "test:file-thumbnails-browser": "electron --no-sandbox electron/tests/file-thumbnails.browser.cjs",
     "test:browser-tab-bar-browser": "npm run build && electron --no-sandbox electron/tests/browser-tab-bar.browser.cjs",
     "test:browser-window-zoom-browser": "npm run build && electron --no-sandbox electron/tests/browser-window-zoom.browser.cjs",
     "test:browser-window-browser": "npm run build && electron --no-sandbox electron/tests/browser-window.browser.cjs",

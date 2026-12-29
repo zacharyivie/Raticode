@@ -75,6 +75,7 @@ MAX_MISSED_COUNTED = 2000
 # Finished pauses kept so cron times inside them count as skipped, not missed.
 PAUSE_WINDOWS_KEPT = 50
 PAUSED_SKIP_MESSAGE = "Skipped because all triggers were paused."
+OFF_WHILE_QUEUED = "Skipped because the trigger was turned off while this run was queued."
 # A run waiting for its provider's usage limit to reset, as run lists and the phone show it.
 USAGE_WAIT_LABEL = "Waiting for usage limit"
 RUNS_ONLY_WHILE_RUNNING_NOTICE = (

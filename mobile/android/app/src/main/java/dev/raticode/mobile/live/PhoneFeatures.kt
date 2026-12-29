@@ -19,7 +19,7 @@ object PhoneFeatures {
     )
 
     /** Pages that need no computer: [offered], plus More and the phone's own settings pages reached from it. */
-    private val onPhone = offered.map { it.page }.toSet() + setOf("More", "NavBar", "People", "AppLock", "OpenWith")
+    private val onPhone = offered.map { it.page }.toSet() + setOf("More", "NavBar", "People", "AppLock", "OpenWith", "Storage")
 
     /** Why each page needs the computer, shown on that page until the phone is paired. */
     private val reasons = mapOf(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -95,8 +96,10 @@ from gofer.rattish.workspaces import (
     list_registered_workflows,
     update_registered_workflow_name,
 )
+from gofer.ui import workflow_summaries
 from gofer.ui.chat import delete_workflow_chat_prompt, workflow_chat_prompt_path
 from gofer.ui.workflow_runs import run_error_message, workflow_run_summaries
+from gofer.ui.workflow_summaries import SourceStamp, WorkflowSummary
 from gofer.utils.atomic_output import atomic_binary_output
 from gofer.utils.logging import get_logger
 from gofer.utils.paths import get_data_dir
@@ -237,6 +240,8 @@ def list_workflow_payloads(
             _registered_rattish_payload(registered_workflow, base, registry=registry, assets=assets)
         )
 
+    if registry is not None:
+        workflow_summaries.save(base, registry.workflows, assets)
     errors.sort(key=lambda error: (error["path"], error["message"]))
     payload["legacyTomlFiles"] = _legacy_toml_files_payload(base)
     return payload
@@ -511,9 +516,32 @@ def _registered_rattish_payload(
     registry: RegistrySnapshot | None = None,
     assets: CompilationAssets | None = None,
 ) -> dict[str, Any]:
-    status = "Ready"
-    validation_error = None
-    name = workflow.name
+    """One workflow's list entry, reused while its file and registration are unchanged."""
+    assets = assets or CompilationAssets()
+    stamp = workflow_summaries.source_stamp(workflow)
+    remembered = workflow_summaries.recall(registry_dir, workflow, stamp, assets)
+    if remembered is not None:
+        return _summary_payload(workflow, stamp, remembered)
+    if stamp == workflow_summaries.MISSING:
+        # As compiling reports it, without building the compiler to find out.
+        summary, lasting = _unreadable_summary(workflow, FileNotFoundError()), True
+    else:
+        summary, lasting = _compiled_summary(
+            workflow, registry_dir, registry=registry, assets=assets
+        )
+    if lasting:
+        workflow_summaries.remember(registry_dir, workflow, stamp, assets, summary)
+    return _summary_payload(workflow, stamp, summary)
+
+
+def _compiled_summary(
+    workflow: RegisteredWorkflow,
+    registry_dir: Path,
+    *,
+    registry: RegistrySnapshot | None,
+    assets: CompilationAssets,
+) -> tuple[WorkflowSummary, bool]:
+    """Compile a workflow for its list entry, and whether the same file would give it again."""
     try:
         artifact = compile_rattish_file(
             workflow.entrypoint,
@@ -522,39 +550,51 @@ def _registered_rattish_payload(
             registry=registry,
             assets=assets,
         )
-        node_count = len(artifact.ir["nodes"])
-        route_count = sum(len(node["routes"]) for node in artifact.ir["nodes"])
-        inputs = rattish_workflow_inputs(artifact.ir["workflow"]["inputs"])
-        # The registry name is only refreshed when Studio saves the source, so
-        # files changed elsewhere must report the name they declare.
-        declared_name = artifact.ir["workflow"].get("name")
-        if isinstance(declared_name, str) and declared_name.strip():
-            name = declared_name.strip()
     except (RattishArtifactError, RattishError, OSError) as exc:
-        status = "Error"
         filesystem_error = exc if isinstance(exc, OSError) else exc.__cause__
         if isinstance(filesystem_error, OSError):
-            reason = (
-                "permission denied"
-                if isinstance(filesystem_error, PermissionError)
-                else "file changed or unavailable"
-            )
-            validation_error = f"Unable to compile workflow: {reason}. Retry on refresh."
-        else:
-            validation_error = _rattish_validation_summary(exc)
-            name = _declared_rattish_name(workflow.entrypoint) or name
-        node_count = 0
-        route_count = 0
-        inputs = {}
+            return _unreadable_summary(workflow, filesystem_error), False
+        return WorkflowSummary(
+            name=_declared_rattish_name(workflow.entrypoint) or workflow.name,
+            managed=workflow.managed,
+            validation_error=_rattish_validation_summary(exc),
+        ), isinstance(exc, RattishError)
+    # The registry name is only refreshed when Studio saves the source, so
+    # files changed elsewhere must report the name they declare.
+    declared_name = artifact.ir["workflow"].get("name")
+    return WorkflowSummary(
+        name=(declared_name.strip() if isinstance(declared_name, str) else "") or workflow.name,
+        managed=workflow.managed,
+        node_count=len(artifact.ir["nodes"]),
+        route_count=sum(len(node["routes"]) for node in artifact.ir["nodes"]),
+        inputs=rattish_workflow_inputs(artifact.ir["workflow"]["inputs"]),
+    ), True
+
+
+def _unreadable_summary(workflow: RegisteredWorkflow, error: OSError) -> WorkflowSummary:
+    reason = (
+        "permission denied" if isinstance(error, PermissionError) else "file changed or unavailable"
+    )
+    return WorkflowSummary(
+        name=workflow.name,
+        managed=workflow.managed,
+        validation_error=f"Unable to compile workflow: {reason}. Retry on refresh.",
+    )
+
+
+def _summary_payload(
+    workflow: RegisteredWorkflow, stamp: SourceStamp | None, summary: WorkflowSummary
+) -> dict[str, Any]:
     try:
-        updated_at = _updated_at(workflow.entrypoint)
+        # A stamp says when the file changed, which saves looking at it again.
+        updated_at = _time_text(stamp[2] / 1e9) if stamp else _updated_at(workflow.entrypoint)
     except OSError:
         updated_at = "Unknown"
     return {
         "id": workflow.workflow_id,
-        "name": name,
-        "description": f"{node_count} Rattish nodes, {route_count} routes.",
-        "status": status,
+        "name": summary.name,
+        "description": f"{summary.node_count} Rattish nodes, {summary.route_count} routes.",
+        "status": "Ready" if summary.validation_error is None else "Error",
         "updatedAt": updated_at,
         "sourcePath": str(workflow.entrypoint),
         "sourceFormat": "rattish",
@@ -563,12 +603,13 @@ def _registered_rattish_payload(
         "projectName": workflow.project_root.name or str(workflow.project_root),
         "workflowRoot": str(workflow.workflow_root),
         "relativeFolder": workflow.relative_folder,
-        "managed": workflow.managed,
-        "inputs": inputs,
-        "nodeCount": node_count,
-        "routeCount": route_count,
-        "invalid": validation_error is not None,
-        "validationError": validation_error,
+        "managed": summary.managed,
+        # A copy, so nothing a caller changes reaches the next listing.
+        "inputs": copy.deepcopy(summary.inputs),
+        "nodeCount": summary.node_count,
+        "routeCount": summary.route_count,
+        "invalid": summary.validation_error is not None,
+        "validationError": summary.validation_error,
     }
 
 
@@ -3004,4 +3045,8 @@ def _validate_chat_prompt_id(prompt_id: str) -> None:
 def _updated_at(path: Path | None) -> str:
     if path is None or not path.exists():
         return "Unknown"
-    return datetime.fromtimestamp(path.stat().st_mtime).strftime("%b %d, %Y %H:%M")
+    return _time_text(path.stat().st_mtime)
+
+
+def _time_text(seconds: float) -> str:
+    return datetime.fromtimestamp(seconds).strftime("%b %d, %Y %H:%M")

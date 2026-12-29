@@ -290,7 +290,8 @@ function renderBar(state) {
   list.replaceChildren(...(state.approvals || []).map((approval) => {
     const row = page.createElement("div");
     const warning = approval.kind === "action" && approval.text.startsWith("Warning:");
-    row.className = warning ? "approval warning" : "approval";
+    const question = approval.kind === "question" && !state.firstUse;
+    row.className = warning ? "approval warning" : question ? "approval question" : "approval";
     const text = page.createElement("p");
     text.textContent = approval.text;
     if (approval.note) {
@@ -671,13 +672,14 @@ function paintDrawing(time) {
     context.fill();
     context.restore();
   }
-  // Strokes and labels keep off the bar; the dim above passes under it, so no bright
+  // Strokes and labels keep off the bar and protected windows; the dim above passes under it, so no bright
   // patch is left around Stop.
   context.save();
-  if (keepClear.length) {
+  // Areas can touch or overlap, so each is cut out on its own.
+  for (const area of keepClear) {
     context.beginPath();
     context.rect(0, 0, width, height);
-    for (const area of keepClear) context.rect(area.x - 6, area.y - 6, area.width + 12, area.height + 12);
+    context.rect(area.x - 6, area.y - 6, area.width + 12, area.height + 12);
     context.clip("evenodd");
   }
   items.forEach((item, i) => {

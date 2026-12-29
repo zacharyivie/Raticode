@@ -1,0 +1,37 @@
+{
+  "date": "2026-12-28",
+  "about": "benchmarks/device_file_stream.py, one 8 MiB file (before_ms, whole_ms) and one 64 MiB file (large_ms) over a local proxy with each network's round trip and rate. Times are the desktop's and the network's; the phone's own work isn't included.",
+  "networks": {
+    "this computer": {
+      "rtt_ms": 0,
+      "megabits": null,
+      "before_ms": 9506.5,
+      "thumbnail_ms": 28.5,
+      "video_start_ms": 17.9,
+      "seek_ms": 6.7,
+      "whole_ms": 73.5,
+      "large_ms": 658.8
+    },
+    "Wi-Fi": {
+      "rtt_ms": 4,
+      "megabits": 300,
+      "before_ms": 9419.4,
+      "thumbnail_ms": 24.8,
+      "video_start_ms": 36.7,
+      "seek_ms": 21.7,
+      "whole_ms": 233.0,
+      "large_ms": 1827.9,
+      "network_floor_ms": 227.7
+    },
+    "Tailscale": {
+      "rtt_ms": 40,
+      "megabits": 50,
+      "before_ms": 28548.0,
+      "thumbnail_ms": 61.4,
+      "video_start_ms": 178.7,
+      "seek_ms": 127.3,
+      "whole_ms": 1394.5,
+      "network_floor_ms": 1382.2
+    }
+  }
+}

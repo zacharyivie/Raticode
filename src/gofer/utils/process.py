@@ -68,6 +68,7 @@ CREDENTIAL_ENV_VARS = (
     "GOFER_BROWSER_ADMIN_TOKEN",
     # RT Computer Use's admin token: whoever holds it can grant screen control.
     "GOFER_COMPUTER_ADMIN_TOKEN",
+    "GOFER_THUMBNAIL_TOKEN",
     "RATICODE_TOKEN",
     "RATICODE_TOKEN_FILE",
     # Raticode reads the Jev key only from the keychain. One exported for another tool

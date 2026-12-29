@@ -13,7 +13,6 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.ViewModelStore
 import androidx.test.platform.app.InstrumentationRegistry
-import dev.raticode.mobile.browser.BrowserControlsMotion
 import dev.raticode.mobile.browser.BrowserRules
 import dev.raticode.mobile.browser.BrowserRuntime
 import dev.raticode.mobile.browser.GeckoBrowser
@@ -50,7 +49,6 @@ import java.util.concurrent.TimeUnit
  */
 class BrowserKeyboardTypingTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
-    @get:Rule val keepControls = KeepBrowserControls()
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val app get() = instrumentation.targetContext.applicationContext as Application
 
@@ -149,7 +147,6 @@ class BrowserKeyboardTypingTest {
      */
     private fun typeInto(label: String, engine: String, prefix: String, content: String, field: String, before: Report, title: () -> String): List<String> {
         val failures = mutableListOf<String>()
-        val folded = shown("${prefix}ControlsStrip")
         val area = boundsInWindow(content)
         val origin = IntArray(2).also { instrumentation.runOnMainSync { compose.activity.window.decorView.getLocationOnScreen(it) } }
         val x = origin[0] + area.center.x.toInt()
@@ -205,45 +202,18 @@ class BrowserKeyboardTypingTest {
         // Firefox, keeps the layout viewport and shrinks only the visual one; Chromium's WebView shrinks both.
         if (kotlin.math.abs(now.visualHeight - dp(page.height)) > 8f) failures += "The page shows ${now.visualHeight} dp in a ${dp(page.height)} dp area. $facts"
         if (now.visualHeight < 200) failures += "The page has only ${now.visualHeight} dp to show. $facts"
-        // The field is in view, under the address strip and above the keyboard. Gecko scrolls to the field once, as the
+        // The field is in view, under the address bar and above the keyboard. Gecko scrolls to the field once, as the
         // keyboard opens; now and then it does so before its final viewport is known and stops up to 13 dp short, so its
         // field's bottom edge may sit that far under the keyboard (its words stay in view).
         val slack = if (engine == "gecko") 16 else 1
         if (now.top < now.visualTop - 1 || now.bottom > now.visualTop + now.visualHeight + slack) failures += "The field is out of view (${now.top}..${now.bottom} in ${now.visualTop}+${now.visualHeight}). $facts"
-        // The controls stay as they were: the page moving with the keyboard isn't the user scrolling, and unfolding them
-        // would push the field down behind the keyboard.
-        if (folded && !shown("${prefix}ControlsStrip")) failures += "The browser controls unfolded as the keyboard opened. $facts"
+        // The address bar keeps its buttons over the keyboard too.
+        if (!shown("${prefix}Reload") || !shown("${prefix}Tabs")) failures += "Reload or Tabs went as the keyboard opened. $facts"
         // And the words landed in it.
         if (now.focused != field) failures += "Focus moved to '${now.focused}'. $facts"
         if (now.value.length != words.length) failures += "The field holds '${now.value}', not '$words'. $facts"
         screenshot("$engine-$label")
         return failures
-    }
-
-    /**
-     * The page at its end with the browser's controls folded into the address strip, as they are after a few seconds
-     * of reading. The idle wait is made short, and opening and closing the browser's menu starts it again with that.
-     */
-    private fun loadFolded(prefix: String, title: () -> String, load: () -> Report): Report {
-        load()
-        BrowserControlsMotion.idleMillis = 300
-        try {
-            for (attempt in 1..3) {
-                if (shown("${prefix}ControlsStrip")) break
-                compose.onNodeWithTag("${prefix}Menu", useUnmergedTree = true).performClick()
-                // Back before the sheet is up would go back a page instead.
-                compose.waitUntil(5000) { shown("${prefix}MenuSheet") }
-                SystemClock.sleep(300)
-                shell("input keyevent KEYCODE_BACK")
-                compose.waitUntil(5000) { !shown("${prefix}MenuSheet") }
-                // waitUntil moves the test's clock on, which the idle wait's delay runs by.
-                if (runCatching { compose.waitUntil(4000) { shown("${prefix}ControlsStrip") } }.isSuccess) break
-            }
-            assertTrue("the controls folded while reading: '${title()}'", shown("${prefix}ControlsStrip"))
-        } finally { BrowserControlsMotion.idleMillis = Long.MAX_VALUE }
-        var last = ""
-        waitFor({ "the page stopped moving" }, 10000) { (title() == last && report(title()) != null).also { last = title(); SystemClock.sleep(300) } }
-        return report(title())!!
     }
 
     /** Both fields, in a plain window and in one that shrinks for the keyboard. [load] shows the page in [mode] and returns its first report. */
@@ -253,7 +223,7 @@ class BrowserKeyboardTypingTest {
             shrinkForKeyboard(shrink)
             for (mode in listOf("bottom", "sheet")) {
                 val label = "$mode${if (shrink) "-shrunk" else ""}"
-                val before = if (mode == "bottom") loadFolded(prefix, title) { load(mode) } else load(mode)
+                val before = load(mode)
                 failures += typeInto(label, engine, prefix, content, if (mode == "sheet") "comment" else "bottom", before, title)
                 val typed = report(title())?.value
                 hideKeyboard()

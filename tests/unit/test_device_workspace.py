@@ -922,3 +922,85 @@ def test_a_workspace_call_waits_out_another_threads_transaction(application, tmp
     assert registry.db.execute(
         "SELECT 1 FROM device_workspace_denied WHERE peer=? AND thread=?", (peer, thread)
     ).fetchone(), "the deny was rolled back with the other thread's transaction"
+
+
+def test_unchanged_threads_are_not_decrypted_again_for_polls_and_syncs(
+    application, tmp_path, monkeypatch
+):
+    """The window and the phone ask about every shared thread every 5 seconds."""
+    app, peer = application
+    shared = [share(app, peer, tmp_path, f"thread-{i}")[2] for i in range(60)]
+    tokens = {t["thread_id"]: app.workspace.sync_token(peer, t["thread_id"]) for t in shared}
+    whole: list[str] = []
+    details: list[str] = []
+    value, described = app.workspace.value, app.workspace.details
+
+    def counted_value(peer: str, thread: str) -> Any:
+        whole.append(thread)
+        return value(peer, thread)
+
+    def counted_details(peer: str, thread: str, *args: Any, **kwargs: Any) -> Any:
+        details.append(thread)
+        return described(peer, thread, *args, **kwargs)
+
+    monkeypatch.setattr(app.workspace, "value", counted_value)
+    monkeypatch.setattr(app.workspace, "details", counted_details)
+    for thread, token in tokens.items():
+        assert app.workspace.sync_token(peer, thread) == token
+
+    def sync(sequence: int, offset: int) -> Any:
+        payload = {
+            "after_sequence": None,
+            "limit": 100,
+            "include_thread_details": True,
+            "threads_offset": offset,
+        }
+        return app.handle(peer, event("sync.request", sequence, thread_id=None, payload=payload))[
+            -1
+        ]["payload"]
+
+    first = sync(1, 0)
+    assert len(details) == len(first["threads"]) == first["next_threads_offset"] == 50
+    second = sync(2, 50)
+    assert second["next_threads_offset"] is None
+    assert details == [t["thread_id"] for t in first["threads"] + second["threads"]]
+    assert sorted(details) == sorted(tokens)
+    assert whole == []
+
+    context, meta, _ = share(app, peer, tmp_path, "thread-0")
+    whole.clear()
+    changed = shared[0]["thread_id"]
+    app.workspace.exchange(peer, {**meta, "pinned": True}, [], context, 1)
+    whole.clear()
+    assert app.workspace.details(peer, changed, context)["group"] == "pinned"
+    assert app.workspace.sync_token(peer, changed) != tokens[changed]
+    assert set(whole) <= {changed}
+
+
+def test_a_thread_summary_follows_rolled_back_and_removed_copies(application, tmp_path):
+    app, peer = application
+    _, _, shared = share(app, peer, tmp_path)
+    thread = shared["thread_id"]
+    value = app.workspace.value(peer, thread)
+
+    def store(title: str) -> None:
+        app.workspace.put(
+            peer, thread, {**value, "metadata": {**value["metadata"], "title": title}}
+        )
+
+    def title() -> Any:
+        return app.workspace.summary(peer, thread)["metadata"]["title"]
+
+    with pytest.raises(RuntimeError), app.registry.transaction():
+        store("Undone")
+        assert title() == "Undone"
+        raise RuntimeError("rolled back")
+    assert title() == "Shared project"
+    # The same version number as the copy that was rolled back, with other contents.
+    store("Kept")
+    assert title() == "Kept"
+    app.workspace.remove(peer, thread)
+    assert app.workspace.summary(peer, thread) is None
+    assert app.workspace._summaries[peer] == {}
+    app.workspace.forget_peer(peer)
+    assert app.workspace._summaries == {}

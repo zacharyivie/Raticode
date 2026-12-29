@@ -1,0 +1,10 @@
+{
+  "op": "open",
+  "id": 1,
+  "source": {
+    "kind": "link",
+    "source": "rem",
+    "message_id": "reply-1",
+    "href": "/home/user/notes/plan.html"
+  }
+}

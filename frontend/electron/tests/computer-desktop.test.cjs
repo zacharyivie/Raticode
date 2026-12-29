@@ -190,7 +190,7 @@ async function until(check, what) {
 
 // startComputerUse with the fakes, a private userData folder and a tool caller holding a
 // claimed capability, as the turn's MCP server does.
-async function start(t, { driver = fakeDriver(), platform = "linux", env = {}, claimEsc = true, createControl, actionLimit, phoneReady, onPhone, onInstruction, backendRequest, onVoiceState } = {}) {
+async function start(t, { driver = fakeDriver(), platform = "linux", env = {}, claimEsc = true, createControl, actionLimit, phoneReady, onPhone, onInstruction, backendRequest, onVoiceState, onNeedsUser } = {}) {
   const electron = fakeElectron({ claimEsc });
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), "computer-desktop-"));
   const started = await startComputerUse({
@@ -211,6 +211,7 @@ async function start(t, { driver = fakeDriver(), platform = "linux", env = {}, c
     ...(onInstruction ? { onInstruction } : {}),
     ...(backendRequest ? { backendRequest } : {}),
     ...(onVoiceState ? { onVoiceState } : {}),
+    ...(onNeedsUser ? { onNeedsUser } : {}),
   });
   let closed = false;
   const close = () => { if (!closed) { closed = true; started.close(); } };
@@ -1251,9 +1252,21 @@ test("an unsupported desktop says why in its status and in every tool call", asy
   electron.from({ id: "another page" }, { action: "stop" });
   assert.deepEqual(electron.created, []);
 
+  const other = await start(t, { driver: null, platform: "freebsd", env: {} });
+  assert.match((await other.admin({ action: "status" })).reason, /isn't available on freebsd/);
+  assert.equal(other.electron.bar(), undefined);
+
+  // Windows has a driver too; its helper starts only when Rem first uses it.
+  const windows = await start(t, { driver: null, platform: "win32", env: {} });
+  const onWindows = await windows.admin({ action: "status" });
+  assert.deepEqual([onWindows.support, onWindows.reason, onWindows.active], ["windows", "", false]);
+  assert.ok(windows.started.control);
+
+  // macOS has a driver; it asks for its permissions when Rem first uses it.
   const mac = await start(t, { driver: null, platform: "darwin", env: {} });
-  assert.match((await mac.admin({ action: "status" })).reason, /isn't available on macOS/);
-  assert.equal(mac.electron.bar(), undefined);
+  const status = await mac.admin({ action: "status" });
+  assert.deepEqual([status.support, status.reason, status.active], ["macos", "", false]);
+  assert.ok(mac.started.control);
 });
 
 test("a supported desktop gets the X11 driver without connecting to it yet", () => {
@@ -1261,7 +1274,17 @@ test("a supported desktop gets the X11 driver without connecting to it yet", () 
   assert.equal(support.kind, "x11");
   assert.equal(driver.kind, "x11");
   driver.close();
-  assert.deepEqual(desktopDriver({ platform: "win32", env: {} }), { support: driverSupport({ platform: "win32", env: {} }), driver: null });
+  assert.deepEqual(desktopDriver({ platform: "freebsd", env: {} }), { support: driverSupport({ platform: "freebsd", env: {} }), driver: null });
+});
+
+test("Windows gets the Windows driver, which builds and starts its helper only when first used", () => {
+  const { support, driver } = desktopDriver({ platform: "win32", env: {}, userData: "C:\\Users\\me\\AppData\\Roaming\\Raticode" });
+  assert.deepEqual(support, { kind: "windows" });
+  assert.equal(driver.kind, "windows");
+  // Nothing has started: no screen to compare against yet.
+  assert.equal(driver.screenVersion, null);
+  driver.close();
+  assert.match(driverSupport({ platform: "freebsd" }).reason, /runs on Windows, on macOS and on Linux with X11/);
 });
 
 test("only native KDE offers remembered access and forgetting stops live voice and revokes the grant", { skip: process.platform !== "linux" }, async t => {
@@ -1658,12 +1681,14 @@ test("the backend relays the paired phone's Talk, audio and wake word to the win
   assert.deepEqual(await admin({ action: "phone", event: "audio", stream: "s1", data: "", end: true }), { ok: true });
   assert.deepEqual(await admin({ action: "phone", event: "wake", on: true }), { ok: true });
   assert.deepEqual(await admin({ action: "phone", event: "stop" }), { ok: true });
+  assert.deepEqual(await admin({ action: "phone", event: "stop", lost: true, on: true }), { ok: true });
   assert.deepEqual(relayed, [
     { event: "start" },
     { event: "audio", data: "AAAA_-", stream: "s1", purpose: "voice", end: false },
     { event: "audio", data: "", stream: "s1", purpose: "voice", end: true },
     { event: "wake", on: true },
     { event: "stop" },
+    { event: "stop", lost: true },
   ]);
   assert.equal((await admin({ action: "phone", event: "audio", stream: "s1", data: "not base64!" })).ok, false);
   assert.equal((await admin({ action: "phone", event: "audio", stream: "s1", data: "A".repeat(9000) })).ok, false);
@@ -1676,8 +1701,11 @@ test("the backend relays the paired phone's Talk, audio and wake word to the win
   const watched = await admin({ action: "watch", after: status.version, timeoutMs: 50 });
   assert.equal(watched.version, status.version, "nothing changed before the timeout");
   assert.equal(watched.support, "x11");
-  // While Rem uses the computer, the phone's Talk waits for it to finish.
+  // The phone heard the wake word itself: the window knows the sound starts with it.
   windowOpen = true;
+  assert.deepEqual(await admin({ action: "phone", event: "start", wake: true }), { ok: true });
+  assert.deepEqual(relayed.at(-1), { event: "start", wake: true });
+  // While Rem uses the computer, the phone's Talk waits for it to finish.
   await tool({ action: "observe", screenshot: false });
   assert.deepEqual(await admin({ action: "phone", event: "start" }), { ok: false, detail: "Stop the current RT Computer Use session first." });
 });
@@ -1769,9 +1797,14 @@ test("the phone's preview comes from the window's masked capture as a JPEG", asy
 
 test("Rem answers questions in the thread it started for a typed instruction with live voice off", async (t) => {
   const asked = [];
+  const kept = [];
   const { admin, tool, started: desktop } = await start(t, {
     onInstruction: async () => ({ ok: true, owner: OWNER }),
     backendRequest: async (method, path, body) => {
+      if (path === "/api/computer/activity") {
+        kept.push({ method, body });
+        return { kept: true };
+      }
       asked.push({ method, path, body });
       return { answer: "Continue: the Steam window, not the browser.", ask_user: "" };
     },
@@ -1786,6 +1819,11 @@ test("Rem answers questions in the thread it started for a typed instruction wit
       view: { queue: [{ text: "Open Steam and launch Skyrim", state: "running" }], finished: [] },
     },
   }]);
+  // Rem's record of what RT Computer Use did gets the question with who answered it.
+  assert.deepEqual(kept, [{ method: "POST", body: {
+    owner: OWNER, kind: "question", text: "Two windows say Steam. Which one?",
+    answer: "Continue: the Steam window, not the browser.", by: "rem",
+  } }]);
   // Without live voice the bar's message area shows Rem's answer; its x clears it.
   const bar = desktop.control.status();
   assert.equal(bar.reply, "Answered from what you said: “Continue: the Steam window, not the browser.”");
@@ -1798,11 +1836,12 @@ test("Rem answers questions in the thread it started for a typed instruction wit
 // its goal (rem_computer_goals.py) and hears how each turn ended; with no answers left, the
 // fake backend answers with the ending it heard, so each case shows what was reported.
 const GOAL = { id: "goal1", turn: "turn1", text: "Beat Baldur's Gate" };
-async function directedThread(t, answers = []) {
+async function directedThread(t, answers = [], options = {}) {
   const checks = [];
   const stops = [];
   const instructions = [];
   const desktop = await start(t, {
+    ...options,
     onInstruction: async (payload) => { instructions.push(payload); return { ok: true, owner: OWNER, threadId: "thread-1" }; },
     backendRequest: async (method, path, body) => {
       if (path === "/api/computer/goal-stop") {
@@ -1902,7 +1941,7 @@ test("each way a goal's turn can end reaches Rem as what it was, and only the us
       await until(() => thread.started.control.status().approvals?.length, "the question");
       await thread.endTurn();
       await asking;
-      return { ended: "unanswered" };
+      return { ended: "unanswered", asked: "Which save should I load?" };
     },
     // The user's action limit: Rem hears it, and the goal waits for the user.
     async actionLimit(thread) {
@@ -1929,12 +1968,14 @@ test("each way a goal's turn can end reaches Rem as what it was, and only the us
   for (const [name, run] of Object.entries(cases)) {
     await t.test(name, async (t) => {
       const thread = await directedThread(t);
-      const { ended, how = {}, stops = [] } = await run(thread);
+      const { ended, how = {}, stops = [], asked } = await run(thread);
       assert.deepEqual(await thread.check("Not done yet.", how), { outcome: `heard ${ended}`, message: "" });
       assert.equal(thread.checks.length, 1);
       assert.equal(thread.checks[0].ended, ended);
       assert.equal(thread.checks[0].goal, GOAL.id);
       if (ended === "failed") assert.equal(thread.checks[0].error, how.error);
+      // Rem shows the user what went unanswered, with Continue under it.
+      assert.equal(thread.checks[0].asked, asked);
       assert.deepEqual(thread.stops, stops);
       assert.deepEqual(await thread.check("Not done yet."), { outcome: "not-directed", message: "" });
     });
@@ -1948,6 +1989,25 @@ test("each way a goal's turn can end reaches Rem as what it was, and only the us
     assert.deepEqual(await thread.check("Not done."), { outcome: "replaced", message: "" });
     assert.deepEqual(thread.checks, []);
   });
+});
+
+test("a step only the user can take shows as a notification, since the app that needs it may cover Raticode", async (t) => {
+  const notices = [];
+  const notice = { title: "RT Computer Use needs you", body: "Sign in to Steam in its open sign-in window." };
+  const thread = await directedThread(t, [{ outcome: "needs_user", message: "", notice }], { onNeedsUser: (shown) => notices.push(shown) });
+  await thread.act();
+  await thread.endTurn();
+  assert.deepEqual(await thread.check("Steam is at its sign-in screen. Please sign in."), { outcome: "needs_user", message: "" });
+  assert.deepEqual(notices, [notice]);
+  // Continue starts the same goal's next turn in its thread; a turn that needs nothing says nothing.
+  const next = { ...GOAL, turn: "turn2" };
+  assert.deepEqual(await thread.admin({ action: "instruct", text: "The user says to go on with their goal.", goal: next, thread: "thread-1" }), { ok: true, started: true, thread: "thread-1" });
+  await thread.nextTurn();
+  await thread.act();
+  await thread.endTurn();
+  assert.deepEqual(await thread.check("Done."), { outcome: "heard turn-ended", message: "" });
+  assert.deepEqual([thread.checks[1].goal, thread.checks[1].turn], [GOAL.id, "turn2"]);
+  assert.deepEqual(notices, [notice]);
 });
 
 test("a stop while Rem checks the turn wins over Rem's answer to keep going, and Rem hears it", async (t) => {

@@ -13,6 +13,8 @@ data class DesktopFeatures(
     val fileLinks: Boolean = false,
     /** The desktop offers any Rem chat attachment with `rem.attachment`. */
     val attachmentFiles: Boolean = false,
+    /** The desktop takes file streams: files of any size, read while they load, and small pictures of them. */
+    val fileStreams: Boolean = false,
     /** The desktop sends result cards, progress and source previews (`media.preview`). */
     val richResults: Boolean = false,
     /** Voice tidying is on in desktop Settings, so dictations go through `rem.tidy`. */
@@ -69,6 +71,9 @@ data class DesktopFeatures(
     val computerUse: Boolean = false,
     /** RT Computer Use's live channel: the desktop pushes the card's state and takes `live.*` records (ComputerLive). */
     val computerLive: Boolean = false,
+    val phoneTools: Boolean = false,
+    /** Live voice starts from a phrase this phone heard the wake word in (`live.control`'s `wake`). */
+    val computerWake: Boolean = false,
     /** The desktop answers `computers.list` and takes `computers.set`. */
     val computers: Boolean = false,
     /** The desktop answers `computers.placement` and takes `computers.place`. */
@@ -121,6 +126,7 @@ data class DesktopFeatures(
             media = overview.media,
             fileLinks = overview.fileLinks,
             attachmentFiles = overview.attachmentFiles,
+            fileStreams = overview.fileStreams,
             richResults = overview.richResults,
             voiceTidy = overview.voiceTidy,
             reviewRetry = overview.reviewRetry,
@@ -148,7 +154,9 @@ data class DesktopFeatures(
             browser = overview.browser,
             posts = overview.posts,
             computerUse = overview.computerUse,
+            phoneTools = overview.phoneTools,
             computerLive = overview.computerUse && overview.computerLive,
+            computerWake = overview.computerUse && overview.computerLive && overview.computerWake,
             computers = overview.computers,
             computerPlacement = overview.computerPlacement,
             runThere = overview.runThere,

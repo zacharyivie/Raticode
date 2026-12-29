@@ -27,7 +27,6 @@ src/gofer/ui/rem_self_work.py:_start_research  # test seam: tests start a resear
 src/gofer/ui/rem_ticket_evidence.py:collect_rem  # test seam: tests gather and save one ticket's evidence on their own connection; the app gathers on a read snapshot (collect_rem_tickets)
 src/gofer/social/service.py:verify_log  # test seam: tests check the Posts audit log's hash chain; kept because removing the chain check isn't clearly security-neutral
 frontend/src/lib/remHomeSample.js:SAMPLE_PROJECTS  # test seam: the Rem home browser test loads the sample projects
-frontend/src/lib/remComposer.js:resetRemComposer  # test seam: tests empty Rem's shared composer between cases
 frontend/src/lib/secondBrainStore.js:resetSecondBrainStore  # test seam: tests empty the Second Brain store between cases
 frontend/src/lib/secondBrainStore.js:loadSampleLibrary  # test seam: the Second Brain unit tests and visual browser test load the sample library
 frontend/src/lib/colorContrast.js:contrastRatio  # test seam: the contrast tests measure stylesheet colors with the same luminance the usage chart uses

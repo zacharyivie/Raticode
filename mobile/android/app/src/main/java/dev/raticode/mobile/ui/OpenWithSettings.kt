@@ -153,7 +153,7 @@ internal fun OpenWithSettingsPage(onBack: () -> Unit) {
                     Text(kind.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            Note("Files open in a viewer of their own, read only and up to ${OpenTypes.MAX_BYTES / (1024 * 1024)} MB. Web pages and SVG drawings " +
+            Note("Files of any size open in a viewer of their own, read only. Web pages and SVG drawings " +
                 "show without running scripts, loading anything from the internet or reading other files. Nothing you open this way " +
                 "goes to Rem, a thread or your computer, and Raticode needs no permission to your phone's storage.")
             OutlinedButton(onClick = { if (!defaultAppsSettings(context)) problem = "This phone has no default-apps settings Raticode can open." },

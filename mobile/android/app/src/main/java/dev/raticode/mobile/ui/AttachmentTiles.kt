@@ -54,7 +54,8 @@ internal class AttachmentHost(
     val previews: () -> Map<String, MediaPreview>,
     val requestPreview: (String) -> Unit,
     val openImage: (String, (android.graphics.Bitmap?) -> Unit) -> Unit,
-    val readMedia: (String, (ByteArray?) -> Unit) -> Unit,
+    /** A video or sound to play, which the player closes. */
+    val openMedia: (String, (android.media.MediaDataSource?) -> Unit) -> Unit,
     val readText: (String, (TextPreview?) -> Unit) -> Unit,
     val open: (String, String) -> Unit,
     /** Whether the phone is connected, so an upload can say it is waiting rather than look stuck. */
@@ -74,15 +75,17 @@ internal class AttachmentHost(
     /** Whether the desktop sends linked files, and a fetch of a linked picture without a tap: (link, source, size). */
     val canFetchLinks: () -> Boolean = { false },
     val fetchLink: (ChatLink.File, LinkSource, Long) -> Unit = { _, _, _ -> },
+    /** Whether the desktop sends a thumbnail of any file, so every tile can show one without a download. */
+    val thumbnails: () -> Boolean = { false },
 ) {
     companion object {
         @androidx.annotation.RequiresApi(29)
         fun of(client: LiveClient, open: (String, String) -> Unit) = AttachmentHost({ client.files }, { client.mediaPreviews },
-            client::requestMediaPreview, client::openImage, client::readMedia, client::readText, open, { client.connected },
+            client::requestMediaPreview, client::openImage, client::openMedia, client::readText, open, { client.connected },
             { client.attachmentCopies }, { client.attachmentFetches }, { client.attachmentFiles },
             { message, file, auto -> if (auto) client.autoFetchAttachment(message, file) else client.fetchAttachment(message, file) },
             client::readPage, linkCopies = { client.linkCopies }, linkRefusals = { client.linkRefusals },
-            canFetchLinks = { client.fileLinks && client.connected }, fetchLink = client::autoFetchLink)
+            canFetchLinks = { client.fileLinks && client.connected }, fetchLink = client::autoFetchLink, thumbnails = { client.fileStreams })
     }
 }
 
@@ -120,8 +123,9 @@ internal fun AttachmentTile(id: String, name: String, size: Long, onRemove: (() 
     val held = local != null && FileTransfers.holds(local.direction, local.state)
     val mode = FileKinds.previewMode(name)
     val visual = mode == PreviewMode.IMAGE || mode == PreviewMode.VIDEO
-    val preview = if (visual && held) host?.previews?.invoke()?.get(fileId) else null
-    LaunchedEffect(fileId, held, preview == null) { if (visual && held && preview == null) host?.requestPreview?.invoke(fileId) }
+    val drawn = visual || local?.streamed == true
+    val preview = if (drawn && held) host?.previews?.invoke()?.get(fileId) else null
+    LaunchedEffect(fileId, held, preview == null) { if (drawn && held && preview == null) host?.requestPreview?.invoke(fileId) }
     val poster = (preview as? MediaPreview.Ready)?.poster
     val bitmap = remember(poster) { poster?.asImageBitmap() }
     var open by remember(id) { mutableStateOf(false) }
@@ -133,10 +137,12 @@ internal fun AttachmentTile(id: String, name: String, size: Long, onRemove: (() 
     val connected = host?.connected?.invoke() != false
     val fetch = host?.fetches?.invoke()?.get(id)
     val remote = if (messageId != null && onRemove == null && !held && !sending && download == null)
-        RemAttachments.remote(name, size, fetch, host?.canFetch?.invoke() == true, connected) else null
+        RemAttachments.remote(name, size, fetch, host?.canFetch?.invoke() == true, connected, host?.thumbnails?.invoke() == true) else null
     val file = RemFile(id, name, size)
-    LaunchedEffect(id, remote?.fetchable, fetch) {
-        if (visual && remote?.fetchable == true && fetch == null) host?.fetch?.invoke(messageId!!, file, true)
+    val thumbnails = host?.thumbnails?.invoke() == true
+    LaunchedEffect(id, remote?.fetchable, fetch, thumbnails) {
+        // With thumbnails, also while offline: the phone may have the file's picture from before.
+        if (remote != null && fetch == null && (thumbnails || visual && remote.fetchable)) host?.fetch?.invoke(messageId!!, file, true)
     }
     LaunchedEffect(held, openWhenReady) { if (held && openWhenReady) { openWhenReady = false; if (onView != null && mode == PreviewMode.IMAGE) onView() else open = true } }
     val moving = upload?.takeIf { sending } ?: download
@@ -313,7 +319,7 @@ private fun AttachmentPreview(host: AttachmentHost?, id: String, name: String, l
                 TextButton(onClick = { onClose(); host.open(id, name) }, colors = ViewerButton) { Text("Open in another app") }
             }
         }
-        PreviewMode.VIDEO -> VideoPlayerDialog(name, poster, load = { done -> host.readMedia(id, done) }, onClose = onClose,
+        PreviewMode.VIDEO -> VideoPlayerDialog(name, poster, load = { done -> host.openMedia(id, done) }, onClose = onClose,
             onOpenElsewhere = { onClose(); host.open(id, name) })
         PreviewMode.TEXT -> TextPreviewDialog(name, load = { done -> host.readText(id, done) }, onClose = onClose,
             onOpenElsewhere = { onClose(); host.open(id, name) })

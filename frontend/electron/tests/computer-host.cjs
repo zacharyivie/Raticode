@@ -3,6 +3,8 @@
 // service's address and admin token to the file named by RATICODE_TEST_COMPUTER_HOST_FILE
 // (mode 0600), then reads one JSON command per line from standard input:
 //   {"target": ["python3", "computer-target.py", OUT, CODE]}  start a window to use
+//   {"voice": {"owner": OWNER, "instructions": [...]}}        start live voice with this queue
+//   {"voiceEnd": true}                                        stop live voice
 //   {"timings": true}                                         calls since target
 //   {"shot": "/path/screen.png"}                               save the whole screen
 // and quits when standard input closes.
@@ -27,9 +29,11 @@ if (!file) {
 app.on("window-all-closed", () => {});
 app.whenReady().then(async () => {
   const timings = createComputerTimings();
+  let control;
+  let voiceTimer = 0;
   const computer = await startComputerUse({
     BrowserWindow, globalShortcut, ipcMain, nativeImage, screen, userData: path.dirname(file), ozone: "x11",
-    createControl: timings.createControl,
+    createControl: (options) => (control = timings.createControl(options)),
   });
   const children = new Set();
   const lines = readline.createInterface({ input: process.stdin });
@@ -42,6 +46,28 @@ app.whenReady().then(async () => {
         const child = spawn(command.target[0], command.target.slice(1), { stdio: "ignore" });
         children.add(child);
         child.once("exit", () => children.delete(child));
+      } else if (command.voice) {
+        // What the renderer's live voice session does before a worker turn (computerVoice.js).
+        const { owner, instructions } = command.voice;
+        const id = "voice-benchmark";
+        control.liveVoice("start", id, owner);
+        control.liveVoice("listening", id, owner);
+        control.liveVoice("update-queue", id, owner, 0, { items: instructions.map((text) => ({ id: null, text })), heard: "" });
+        const { accepted } = control.liveVoice("dispatch", id, owner, 0, { sequence: 1 });
+        if (accepted === false) throw new Error("Live voice didn't start.");
+        // Nobody speaks again: stop once the queue is done rather than wait for more.
+        clearInterval(voiceTimer);
+        voiceTimer = setInterval(() => {
+          const { active, queue } = control.liveVoice("status", id, owner);
+          if (active && queue?.instructions.length) return;
+          clearInterval(voiceTimer);
+          if (active) control.liveVoice("stop", id);
+        }, 200);
+        console.log(JSON.stringify({ plan: `${id}:1` }));
+        return;
+      } else if (command.voiceEnd) {
+        clearInterval(voiceTimer);
+        control.liveVoice("stop", "voice-benchmark");
       } else if (command.timings) {
         console.log(JSON.stringify({ calls: timings.snapshot() }));
         return;

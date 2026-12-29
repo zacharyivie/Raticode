@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { Loader2, Monitor, X } from "lucide-react";
 import { AttachmentTile } from "./AttachmentTiles.jsx";
 import { screenBridge, screenFileName, screenFromCapture, useScreenContextEnabled, useScreenStatus } from "../lib/screenContext.js";
-import { setRemScreen, updateRemComposer } from "../lib/remComposer.js";
+import { setRemScreen } from "../lib/remComposer.js";
+import { remComposerFor } from "../lib/remComposerState.js";
 
 // Show Rem your screen, in Rem's message box: the Screen button, the chooser of screens and
 // windows, and the screenshot waiting to be sent. Nothing is captured until you pick
@@ -18,17 +19,17 @@ async function take(sourceId = "") {
   }
 }
 
-function keep(result) {
+function keep(result, composer) {
   if (!result?.ok) {
-    if (result?.code !== "cancelled") updateRemComposer({ error: result?.error || "Raticode couldn't take a screenshot." });
+    if (result?.code !== "cancelled") composer.update({ error: result?.error || "Raticode couldn't take a screenshot." });
     return false;
   }
   const screen = screenFromCapture(result);
   if (!screen) {
-    updateRemComposer({ error: "The screenshot is too large to send to Rem." });
+    composer.update({ error: "The screenshot is too large to send to Rem." });
     return false;
   }
-  setRemScreen(screen);
+  setRemScreen(screen, composer);
   return true;
 }
 
@@ -56,7 +57,8 @@ export function ScreenButton({ disabled = false }) {
           return;
         }
         setWorking(true);
-        keep(await take());
+        const composer = remComposerFor();
+        keep(await take(), composer);
         setWorking(false);
       }}
     >
@@ -94,9 +96,10 @@ function ScreenChooser({ onClose }) {
 
   async function pick(source) {
     setTaking(source.id);
+    const composer = remComposerFor();
     const result = await take(source.id);
     setTaking("");
-    if (keep(result)) onClose();
+    if (keep(result, composer)) onClose();
     else if (result?.error) setState((current) => ({ ...current, error: result.error, code: result.code || "" }));
   }
 

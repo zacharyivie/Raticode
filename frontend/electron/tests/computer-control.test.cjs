@@ -4,9 +4,12 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { Hash } = require("node:crypto");
 const http = require("node:http");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const { createCapabilityRegistry, startAgentBrowserService } = require("../agent-browser.cjs");
 const {
-  browserRefusal, copiesToClipboard, createComputerControl, deniedKind, desktopShortcut, pasteKind, pressesEnter, processNames, riskyReason, typePieces,
+  browserRefusal, copiesToClipboard, createComputerControl, deniedKind, desktopShortcut, localPathRefusal, pasteKind, pressesEnter, processNames, riskyReason, typePieces,
 } = require("../computer-control.cjs");
 const { driverSupport } = require("../computer-desktop.cjs");
 const { createX11Driver, keysymFor, parseCombo } = require("../computer-x11.cjs");
@@ -172,6 +175,13 @@ function fakeDisplay({ windows, serverPids, width = 4, height = 2 }) {
       return property(0, 0, []);
     },
     3() { return packet(12, (reply) => { reply[26] = 2; }); }, // GetWindowAttributes: viewable
+    15() { // QueryTree: only the managed windows
+      return packet(ids.length * 4, (reply) => {
+        reply.writeUInt32LE(client.root, 8);
+        reply.writeUInt16LE(ids.length, 16);
+        ids.forEach((id, index) => reply.writeUInt32LE(id, 32 + index * 4));
+      });
+    },
     14(body) { // GetGeometry
       const info = windows[body.readUInt32LE(0)] ?? { x: 0, y: 0, width, height };
       return packet(0, (reply) => {
@@ -2421,11 +2431,47 @@ test("ctrl+v, ctrl+shift+v, shift+insert and a middle click are pastes; ctrl+c a
   }
   assert.equal(pasteKind({ type: "middle_click", x: 1, y: 1 }), "primary");
   for (const action of [{ type: "key", keys: "v" }, { type: "key", keys: "shift+v" }, { type: "key", keys: "ctrl+insert" },
-    { type: "key", keys: "insert" }, { type: "key", keys: "v+ctrl" }, { type: "type", text: "ctrl+v" }, { type: "click", x: 1, y: 1 }]) {
+    { type: "key", keys: "insert" }, { type: "type", text: "ctrl+v" }, { type: "click", x: 1, y: 1 }]) {
     assert.equal(pasteKind(action), "", JSON.stringify(action));
   }
   for (const keys of ["ctrl+c", "Ctrl+X", "control+c"]) assert.equal(copiesToClipboard({ type: "key", keys }), true, keys);
   for (const keys of ["ctrl+shift+c", "c", "ctrl+v", "shift+c"]) assert.equal(copiesToClipboard({ type: "key", keys }), false, keys);
+});
+
+test("an extra key never hides a paste, Enter, developer tools or delete combination from the plain key checks", async () => {
+  // The keys go down one by one, so the app has pasted by the time the last one arrives.
+  for (const keys of ["ctrl+v+a", "ctrl+a+v", "ctrl+v+shift", "v+ctrl", "shift+insert+a", "ctrl+v+right"]) {
+    assert.equal(pasteKind({ type: "key", keys }), "clipboard", keys);
+    assert.equal(copiesToClipboard({ type: "key", keys }), false, keys);
+  }
+  for (const keys of ["ctrl+m+a", "ctrl+j+shift"]) assert.equal(pressesEnter({ type: "key", keys }), true, keys);
+  for (const keys of ["ctrl+shift+i+a", "ctrl+u+a", "f12+a", "shift+f7+a", "ctrl+u+shift"]) {
+    assert.match(browserRefusal({ type: "key", keys }), /developer tools/, keys);
+  }
+  for (const keys of ["shift+delete+a", "shift+del", "delete+shift"]) assert.equal(riskyReason({ type: "key", keys }), `press ${keys}`, keys);
+  // Several plain keys, such as a diagonal walk in a game, are still one action.
+  for (const keys of ["w+d", "w+shift", "ctrl+shift+t", "ctrl+shift+u"]) {
+    const action = { type: "key", keys };
+    assert.deepEqual([pasteKind(action), pressesEnter(action), browserRefusal(action), riskyReason(action)], ["", false, "", ""], keys);
+  }
+
+  const { control, driver, asked } = setup({ answers: ["allow", "deny"] });
+  await act(control, [{ type: "click", x: 600, y: 300, intent: "focus the field" }]);
+  const { result } = await act(control, [{ type: "key", keys: "ctrl+v+a", intent: "select the text" }]);
+  assert.equal(asked.at(-1).text, "Rem wants to paste what you copied into firefox");
+  assert.equal(result.done, 0);
+  assert.equal(driver.input.some((item) => item[0] === "keys"), false, "nothing pressed after Deny");
+});
+
+test("typed text never carries control characters, which Windows edit boxes read as shortcuts such as paste", async () => {
+  const { control, driver } = setup({ answers: ["allow", "allow"] });
+  await act(control, [{ type: "click", x: 600, y: 300, intent: "focus the field" }]);
+  for (const text of ["\u0016", "note\u0016", "\u001b", "a\u007f", "\u0008"]) {
+    await assert.rejects(act(control, [{ type: "type", text, intent: "type a note" }]), /only visible characters, tabs and line breaks/, JSON.stringify(text));
+  }
+  assert.equal(driver.input.some((item) => item[0] === "type"), false);
+  const typed = await act(control, [{ type: "type", text: "a\tcafé 👍", intent: "type a note" }]);
+  assert.equal(typed.result.done, 1);
 });
 
 test("a paste in an app the user already allowed waits for an OK every time; a declined paste sends no key or click", async () => {
@@ -2676,13 +2722,59 @@ test("a browser never gets a privileged address or a developer-tools key from Re
   assert.equal(driver.input.length >= 2, true);
 });
 
-test("a browser gets a local document's file: address, never a folder, a hidden path or a key file", async () => {
+// A scratch folder with no hidden part on the way to it (a test run's own temp folder can sit
+// under ~/.local), so the file: rule's on-disk check sees ordinary documents.
+function plainScratchFolder() {
+  for (const base of [os.tmpdir(), "/tmp", "/var/tmp", "/dev/shm"]) {
+    try {
+      const dir = fs.realpathSync(fs.mkdtempSync(path.join(base, "rtcu-doc-")));
+      if (!dir.split(path.sep).some((part) => part.startsWith("."))) return dir;
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Not writable here: try the next folder.
+    }
+  }
+  return "";
+}
+
+test("a local path typed on its own in a browser follows the file: address rules", async (t) => {
+  // The address bar opens it like a file: address, so only a plain document goes through.
+  // Every refusal holds in any folder; the document needs one with no hidden part on the way.
+  const plain = plainScratchFolder();
+  const folder = plain || fs.mkdtempSync(path.join(os.tmpdir(), "local-path-"));
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(folder, ".ssh"));
+  fs.writeFileSync(path.join(folder, ".ssh", "id_ed25519"), "key");
+  fs.writeFileSync(path.join(folder, "report.html"), "<p>report</p>");
+  fs.symlinkSync(path.join(folder, ".ssh", "id_ed25519"), path.join(folder, "notes.txt"));
+  for (const text of [`${folder}/.ssh/`, `${folder}/.ssh/id_ed25519`, `  /${folder}/.ssh`, folder, `${folder}/notes.txt`, `${folder}/.ssh/\n`,
+    `/${folder.split("/")[1]}`, "~/.ssh/id_ed25519", "C:\\Users\\me\\.ssh", "c:/Users/me", "\\\\server\\share"]) {
+    assert.match(localPathRefusal({ type: "type", text }), /doesn't type a local file or folder's path/, JSON.stringify(text));
+  }
+  for (const text of [...(plain ? [`${plain}/report.html`] : []), "/help", "/", "// a comment", "/r/linux", "see /home/me", "and/or", "a: b", "~ 5 minutes"]) {
+    assert.equal(localPathRefusal({ type: "type", text }), "", text);
+  }
+  const firefox = { id: 2, app: "firefox", appInstance: "Navigator", title: "New Tab", x: 0, y: 0, width: 1500, height: 1400, focused: true };
+  const { control, driver } = setup({ driver: fakeDriver({ windows: [firefox] }) });
+  const { result } = await act(control, [{ type: "type", text: `${folder}/.ssh/`, intent: "open the folder" }]);
+  assert.equal(result.done, 0);
+  assert.match(result.stopped, /doesn't type a local file or folder's path/);
+  assert.equal(driver.input.some((item) => item[0] === "type"), false);
+});
+
+test("a browser gets a local document's file: address, never a folder, a hidden path or a key file", async (t) => {
   // 22 Dec, 10:42 PM: "open up the release audit HTML report from earlier in Firefox" was
   // refused at the address bar, so RT Computer Use asked the user to open it themselves.
   const firefox = { id: 2, app: "firefox", appInstance: "Navigator", title: "Mozilla Firefox", x: 0, y: 0, width: 1500, height: 1400, focused: true };
-  const opened = ["file:///home/doonk/Projects/second-brain/Reports/Raticode/combined-release-audit-2026-12-21.html",
-    "file:///home/me/My%20Reports/audit.PDF", "file://localhost/home/me/notes.md#findings", "  file:///home/me/shot.png  ",
-    "file:///C:/Users/me/Documents/report.htm"];
+  const home = plainScratchFolder();
+  if (!home) return t.skip("no writable temp folder without a hidden part");
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  for (const file of ["Reports/combined-release-audit-2026-12-21.html", "My Reports/audit.PDF", "notes.md", "shot.png"]) {
+    fs.mkdirSync(path.dirname(path.join(home, file)), { recursive: true });
+    fs.writeFileSync(path.join(home, file), "x");
+  }
+  const opened = [`file://${home}/Reports/combined-release-audit-2026-12-21.html`,
+    `file://${home}/My%20Reports/audit.PDF`, `file://localhost${home}/notes.md#findings`, `  file://${home}/shot.png  `];
   for (const text of opened) {
     assert.equal(browserRefusal({ type: "type", text }), "", text);
     const { control, driver } = setup({ driver: fakeDriver({ windows: [firefox] }) });
@@ -2694,6 +2786,21 @@ test("a browser gets a local document's file: address, never a folder, a hidden 
     assert.equal(result.result.done, 3, text);
     assert.equal(result.result.stopped, undefined, text);
     assert.equal(driver.input.filter((item) => item[0] === "type").map((item) => item[1]).join(""), text, text);
+  }
+  // Where a link leads counts, not how it is named: a cloned repo or an unpacked archive can
+  // ship notes.txt as a link to a key. Missing files and folders named like documents too.
+  fs.mkdirSync(path.join(home, "keys/.ssh"), { recursive: true });
+  fs.writeFileSync(path.join(home, "keys/.ssh/id_ed25519"), "KEY");
+  fs.writeFileSync(path.join(home, "keys/id_rsa"), "KEY");
+  fs.mkdirSync(path.join(home, "repo/listing.html"), { recursive: true });
+  fs.symlinkSync(path.join(home, "keys/.ssh/id_ed25519"), path.join(home, "repo/notes.txt"));
+  fs.symlinkSync(path.join(home, "keys/id_rsa"), path.join(home, "repo/readme.md"));
+  fs.symlinkSync(path.join(home, "keys/.ssh"), path.join(home, "repo/docs"));
+  fs.writeFileSync(path.join(home, "keys/.ssh/page.html"), "x");
+  const onDisk = [`file://${home}/repo/notes.txt`, `file://${home}/repo/readme.md`, `file://${home}/repo/docs/page.html`,
+    `file://${home}/repo/listing.html`, `file://${home}/repo/missing.html`];
+  for (const text of onDisk) {
+    assert.match(browserRefusal({ type: "type", text }), /doesn't type browser-internal addresses/, text);
   }
   const refused = ["file:///home/me/", "file:///home/me", "file:///", "file:///home/me/.ssh/id_ed25519",
     "file:///home/me/.ssh/notes.txt", "file:///home/me/%2Essh/notes.txt", "file:///home/me/x/../.ssh/a.txt",
@@ -3393,12 +3500,14 @@ test("Stop and a failed release keep the completed action, confirmed scroll coun
   assert.deepEqual(driver.input, [
     ["move", 1200, 600], ["move", 1300, 400], ["button", 5, true], ["button", 5, false],
   ]);
+  // Without button state the release goes out again; it fails again, so nothing else is sent.
   assert.equal((await act(control, [nextMove], OTHER)).result.done, 0, "no button state available");
+  assert.deepEqual(driver.input.at(-1), ["button", 5, false]);
   driver.point.buttons = 16;
   assert.equal((await act(control, [nextMove], OTHER)).result.done, 0, "button 5 still down");
   driver.point.buttons = 0;
   assert.equal((await act(control, [nextMove], OTHER)).result.done, 1);
-  assert.equal(driver.input.length, 5);
+  assert.equal(driver.input.length, 6);
 });
 
 test("a failed horizontal release cannot be cleared by the first five buttons being up", async () => {
@@ -4594,12 +4703,13 @@ test("keys and characters become X keysyms, and unknown keys fail before any inp
   assert.throws(() => parseCombo("ctrl+hyperspace"), /Unknown key/);
 });
 
-test("drivers exist for X11 and XWayland; other desktops say what is missing", () => {
+test("drivers exist for X11, XWayland, macOS and Windows; other desktops say what is missing", () => {
   assert.equal(driverSupport({ platform: "linux", env: { DISPLAY: ":0" } }).kind, "x11");
   assert.equal(driverSupport({ platform: "linux", env: { DISPLAY: ":0", WAYLAND_DISPLAY: "wayland-0" } }).kind, "xwayland");
   assert.match(driverSupport({ platform: "linux", env: { WAYLAND_DISPLAY: "wayland-0" } }).reason, /needs X11/);
-  assert.match(driverSupport({ platform: "darwin", env: {} }).reason, /macOS/);
-  assert.match(driverSupport({ platform: "win32", env: {} }).reason, /Windows/);
+  assert.deepEqual(driverSupport({ platform: "darwin", env: {} }), { kind: "macos" });
+  assert.deepEqual(driverSupport({ platform: "win32", env: {} }), { kind: "windows" });
+  assert.match(driverSupport({ platform: "freebsd", env: {} }).reason, /isn't available on freebsd/);
 });
 
 function post(url, token, body) {
@@ -5512,4 +5622,272 @@ test("the user's devices don't take over before Rem's own input has shown up as 
   assert.equal(result.done, 1);
   assert.equal(control.status().paused, false);
   control.stop();
+});
+
+const editField = [
+  { type: "click", x: 600, y: 100, intent: "Select the field" },
+  { type: "key", keys: "ctrl+a", intent: "Select all" },
+  { type: "type", text: "Notes", intent: "Fill in the name" },
+];
+function guardedEdit(control, actions = editField, options = {}) {
+  return control.handle({ action: "act", agent: OWNER, sameWindow: true, actions, screenshot: false, ...options });
+}
+
+test("sameWindow groups a predictable edit with one masked observation and keeps approvals", async () => {
+  const { control, driver, images, asked } = setup();
+  const { result } = await guardedEdit(control, editField, { screenshot: true, focusedDetails: true });
+  assert.equal(result.done, 3);
+  assert.deepEqual(driver.input, [["move", 1200, 200], ["button", 1, true], ["button", 1, false], ["keys", "ctrl+a"], ["type", "Notes"]]);
+  assert.deepEqual(asked.map(({ kind }) => kind), ["app"]);
+  assert.deepEqual(result.windows.map(({ title }) => title), ["Mail"]);
+  assert.equal(images().length, 1);
+  assert.equal(images()[0].image.data[0], 0x2a, "compact details must not narrow masking");
+  const enter = await guardedEdit(control, [{ type: "key", keys: "enter" }, { ...editField[0], intent: "Delete" }]);
+  assert.equal(enter.result.done, 2);
+  assert.deepEqual(asked.map(({ kind }) => kind), ["app", "action", "action"]);
+});
+
+for (const guarded of [true, false]) {
+  test(`sameWindow=${guarded} when a click opens a second window of the same app`, async () => {
+    const { control, driver } = setup();
+    driver.button = async (_, down) => {
+      if (!down) driver.list[1] = { ...driver.list[1], id: 20, title: "Unexpected dialog" };
+    };
+    const { result } = await guardedEdit(control, editField, { sameWindow: guarded });
+    assert.equal(result.done, guarded ? 1 : 3);
+    assert.deepEqual(driver.input.slice(1), guarded ? [] : [["keys", "ctrl+a"], ["type", "Notes"]]);
+    if (guarded) {
+      assert.equal(result.targetChanged, true);
+      assert.equal(result.windows.find((w) => w.focused).title, "Unexpected dialog");
+    }
+  });
+}
+
+for (const action of editField) {
+  test(`sameWindow checks identity again after approval for ${action.type}`, async () => {
+    const { control, driver } = setup({ onApproval() { driver.list[1].pid = 999; } });
+    const { result } = await guardedEdit(control, [action]);
+    assert.equal(result.targetChanged, true);
+    assert.equal(result.done, 0);
+    assert.deepEqual(driver.input, []);
+  });
+}
+
+test("sameWindow stops when focus disappears between typing pieces even above the same window", async () => {
+  const { control, driver } = setup();
+  const type = driver.type;
+  driver.type = (text) => {
+    driver.list[1].focused = false;
+    return type(text);
+  };
+  const { result } = await guardedEdit(control, [editField[0], { type: "type", text: "x".repeat(70) }, editField[1]]);
+  assert.equal(result.done, 1);
+  assert.equal(result.targetChanged, true);
+  assert.match(result.stopped, /64 of 70/);
+  assert.deepEqual(driver.input.slice(3), [["type", "x".repeat(64)]]);
+});
+
+test("sameWindow checks the topmost target before a press and between repeated presses", async () => {
+  for (const after of ["move", "release"]) {
+    const { control, driver } = setup();
+    const cover = () => driver.list.push({ ...driver.list[1], id: 8, focused: false });
+    const move = driver.move;
+    const button = driver.button;
+    driver.move = (x, y) => { if (after === "move") cover(); return move(x, y); };
+    driver.button = (b, down) => { if (after === "release" && !down) cover(); return button(b, down); };
+    const { result } = await guardedEdit(control, [{ ...editField[0], type: "double_click" }, editField[1]]);
+    assert.equal(result.targetChanged, true);
+    assert.equal(result.done, 0);
+    assert.deepEqual(driver.input.slice(1), after === "move" ? [] : [["button", 1, true], ["button", 1, false]]);
+  }
+});
+
+test("sameWindow refuses ambiguous focus, a covered drag and a move outside the window", async () => {
+  const { control, driver, asked } = setup();
+  driver.list.push({ ...driver.list[1], id: 8, x: 1300, width: 10 });
+  assert.equal((await guardedEdit(control)).result.targetChanged, true);
+  driver.list.at(-1).focused = false;
+  for (const action of [{ type: "move", x: 490, y: 10 }, { ...editField[0], type: "drag", toX: 800, toY: 100 }]) {
+    assert.equal((await guardedEdit(control, [action])).result.targetChanged, true);
+  }
+  await assert.rejects(guardedEdit(control, editField, { sameWindow: "true" }), /sameWindow/);
+  await assert.rejects(guardedEdit(control, editField, { focusedDetails: 1 }), /focusedDetails/);
+  assert.deepEqual(driver.input, []);
+  assert.deepEqual(asked, []);
+});
+
+test("focusedDetails keeps the permitted 61st window, hides restricted focus and leaves full lists available", async () => {
+  const { control, driver } = setup();
+  driver.list.push(...Array.from({ length: 59 }, (_, id) => ({ ...driver.list[1], id: 30 + id, focused: false, title: "Other" })));
+  const options = { action: "observe", agent: OWNER, screenshot: false };
+  const full = await control.handle(options);
+  assert.equal(full.result.windows[60].title, "Mail");
+  const focused = await control.handle({ ...options, focusedDetails: true });
+  assert.deepEqual(focused.result.windows, [full.result.windows[60]]);
+  const edit = await guardedEdit(control, [editField[1]], { focusedDetails: true });
+  assert.deepEqual(edit.result.windows, focused.result.windows);
+  assert.deepEqual(edit.result.pointer, full.result.pointer);
+  driver.list[1].app = "Konsole";
+  const denied = await control.handle({ ...options, focusedDetails: true });
+  assert.deepEqual(denied.result.windows, []);
+  assert.doesNotMatch(JSON.stringify(denied), /Mail|Other/);
+});
+
+test("sameWindow still expires a focused close-up when its target moves during approval", async () => {
+  const driver = dialogDriver();
+  const { control } = setup({ driver, onApproval() { driver.list[1].x++; } });
+  const { result: { regionRef } } = await control.handle(focusedView);
+  const click = { type: "click", regionRef, x: 20, y: 10 };
+  const { result } = await guardedEdit(control, [click]);
+  assert.equal(result.targetChanged, true);
+  driver.list = dialogDriver().list;
+  await assert.rejects(guardedEdit(control, [click]), /regionRef/);
+  assert.deepEqual(driver.input, []);
+});
+
+for (const event of ["Stop", "takeover", "dialog"]) {
+  test(`sameWindow releases a held drag and skips the next key on ${event}`, async () => {
+    const { control, driver } = setup();
+    const button = driver.button;
+    driver.button = (b, down) => {
+      if (down) {
+        if (event === "Stop") control.stop();
+        if (event === "takeover") driver.point.x++;
+        if (event === "dialog") driver.list[1].id++;
+      }
+      return button(b, down);
+    };
+    const drag = { ...editField[0], type: "drag", toX: 610, toY: 130 };
+    const { result } = await guardedEdit(control, [drag, editField[1]]);
+    assert.equal(result.done, 0);
+    // Moving the mouse doesn't pause Rem: the batch stops with why.
+    if (event === "takeover") {
+      assert.equal(result.paused, undefined);
+      assert.match(result.stopped, /pointer isn't where Rem moved it/);
+    }
+    if (event === "dialog") assert.equal(result.targetChanged, true);
+    assert.deepEqual(driver.input, [["move", 1200, 200], ["button", 1, true], ["button", 1, false]]);
+  });
+}
+
+test("sameWindow honors a denial and stops when an approved program becomes restricted", async () => {
+  const denied = setup({ answers: ["allow", "deny"] });
+  const risky = [{ ...editField[0], intent: "Delete this draft" }, editField[1]];
+  const declined = await guardedEdit(denied.control, risky);
+  assert.match(declined.result.stopped, /declined/);
+  assert.deepEqual(denied.driver.input, []);
+
+  const programs = {};
+  const driver = dialogDriver();
+  const { control } = setup({ driver, programs, onApproval() { programs[42] = ["konsole"]; } });
+  const { result } = await guardedEdit(control, [editField[1]], { focusedDetails: true });
+  assert.equal(result.targetChanged, true);
+  assert.deepEqual(result.windows, []);
+  assert.deepEqual(driver.input, []);
+});
+
+for (const stage of ["click", "close-up click", "second click", "held drag", "drag bend"]) {
+  test(`sameWindow stops on a one-pixel pointer move during the window scan before a ${stage}`, async () => {
+    const { control, driver } = setup();
+    // The focused browser starts at native x=1000. One pixel left is a terminal.
+    driver.list[0].width = 1000;
+    Object.assign(driver.list[1], { width: 1000, height: 600 });
+    const action = { type: "click", x: 500, y: 100 };
+    const expected = [["move", 1000, 200]];
+    const dragging = stage === "held drag" || stage === "drag bend";
+    if (dragging) {
+      Object.assign(action, { type: "drag", path: [{ x: 500, y: 150 }], toX: 550, toY: 200 });
+      expected.push(["button", 1, true]);
+      if (stage === "drag bend") expected.push(["move", 1000, 300]);
+    } else if (stage === "second click") {
+      action.type = "double_click";
+      expected.push(["button", 1, true], ["button", 1, false]);
+    } else if (stage === "close-up click") {
+      const { result } = await control.handle(focusedView);
+      Object.assign(action, { regionRef: result.regionRef, x: 0, y: 200 });
+    }
+    const scanning = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const windows = driver.windows;
+    driver.windows = async () => {
+      if (driver.input.length === expected.length) {
+        driver.windows = windows;
+        scanning.resolve(true);
+        await resume.promise;
+      }
+      return windows();
+    };
+    const pending = guardedEdit(control, [action, { type: "key", keys: "Tab" }]);
+    assert.equal(await Promise.race([scanning.promise, pending]), true, "reached the target scan");
+    assert.equal(driver.point.x, 1000);
+    driver.point.x = 999;
+    resume.resolve();
+    const { result } = await pending;
+    if (dragging) expected.push(["button", 1, false]);
+    assert.deepEqual(driver.input, expected);
+    assert.equal(result.done, 0);
+    assert.equal(result.paused, undefined, "moving the mouse doesn't pause Rem");
+    assert.equal(control.status().paused, false);
+    assert.match(result.stopped, /pointer isn't where Rem moved it/);
+    if (dragging) assert.match(result.stopped, stage === "drag bend" ? /1 of 2 drag moves/ : /0 of 2 drag moves/);
+  });
+}
+
+test("sameWindow checks program restrictions after the last pointer confirmation", async () => {
+  const programs = {};
+  const { control, driver } = setup({ programs });
+  driver.list[1].pid = 42;
+  const windows = driver.windows;
+  driver.windows = async () => {
+    if (driver.input.length === 1) {
+      driver.pointer = async () => {
+        programs[42] = ["konsole"];
+        return driver.point;
+      };
+    }
+    return windows();
+  };
+  const { result } = await guardedEdit(control);
+  assert.deepEqual(driver.input, [["move", 1200, 200]]);
+  assert.equal(result.done, 0);
+  assert.equal(result.targetChanged, true);
+  assert.equal(result.windows.find((window) => window.focused).title, "(hidden)");
+});
+
+test("a browser's own spellings of a local or internal address are refused, whole or typed in two pieces", async () => {
+  for (const text of ["ile:///home/me/.ssh/", "le:///etc/", "file//home/me/.ssh/", "file;///C:/Users/me/.ssh/", "chrome;//password-manager", "about;config"]) {
+    assert.match(browserRefusal({ type: "type", text }), /browser-internal addresses/, text);
+  }
+  for (const text of ["~", "~me/.ssh/id_ed25519", "C:", "C|\\Users\\me\\.ssh"]) assert.ok(localPathRefusal({ type: "type", text }), text);
+  for (const text of ["profile: me", "about time", "~5 minutes", "~20/30 people", "le chat", "C: drive", "edge cases; then"]) {
+    assert.equal(browserRefusal({ type: "type", text }) || localPathRefusal({ type: "type", text }), "", text);
+  }
+  const { control, driver } = setup();
+  driver.list = [{ id: 2, app: "firefox", appInstance: "Navigator", title: "Mail", x: 0, y: 0, width: 2560, height: 1440, focused: true }];
+  const type = (text) => ({ type: "type", text, intent: "Type" });
+  const split = await act(control, [type("C:x".slice(0, 1)), type(":\\Users\\me\\.ssh")]);
+  assert.equal(split.result.done, 1);
+  assert.match(split.result.stopped, /local file or folder's path/);
+  // A click or Tab starts a new field, so ordinary text isn't joined to it.
+  const apart = await act(control, [{ type: "key", keys: "tab", intent: "Next field" }, type("a"), { type: "key", keys: "tab", intent: "Next field" }, type("bout:blank")]);
+  assert.equal(apart.result.done, 4, apart.result.stopped);
+});
+
+test("a protected window that opens while a full picture is taken is hidden from Rem and from the phone's preview", async () => {
+  const { control, driver, images } = setup();
+  const terminal = { id: 9, app: "konsole", appInstance: "konsole", title: "~", x: 1200, y: 100, width: 40, height: 40 };
+  const { capture, list } = driver;
+  const spot = () => { const { image } = images().at(-1); return image.data[4 * (110 * image.width + 1210)]; };
+  await control.handle({ action: "observe", agent: OWNER, label: "Rem" });
+  assert.equal(spot(), 0xff, "the browser there shows without it");
+  driver.capture = async (rect) => {
+    const image = await capture.call(driver, rect);
+    driver.list = [...list, terminal];
+    return image;
+  };
+  await control.handle({ action: "observe", agent: OWNER, label: "Rem" });
+  assert.equal(spot(), 0x2a, "Rem's picture");
+  driver.list = list;
+  await control.preview();
+  assert.equal(spot(), 0x2a, "the phone's preview");
 });

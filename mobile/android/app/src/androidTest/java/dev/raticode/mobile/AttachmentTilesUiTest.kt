@@ -44,7 +44,7 @@ class AttachmentTilesUiTest {
             .mapIndexed { index, (name, size) -> LiveClient.LiveFile("f$index", "rem", name, "available", "upload", size, size) }
         val opened = mutableListOf<String>()
         val host = AttachmentHost(files = { held }, previews = { mapOf("f0" to MediaPreview.Ready(chart)) }, requestPreview = {},
-            openImage = { _, done -> done(chart) }, readMedia = { _, done -> done(null) },
+            openImage = { _, done -> done(chart) }, openMedia = { _, done -> done(null) },
             readText = { _, done -> done(TextPreview("# Launch notes\n\n- Ship the phone build", false)) }, open = { _, name -> opened += name })
         val now = ZonedDateTime.now().toOffsetDateTime().toString()
         val home = RemHome("idle", "codex", "", 0, listOf(
@@ -114,7 +114,7 @@ class AttachmentTilesUiTest {
         val held = listOf(LiveClient.LiveFile("r0", "rem", "report.html", "available", "upload", 900, 900))
         val reads = mutableListOf<String>()
         val host = AttachmentHost(files = { held }, previews = { emptyMap() }, requestPreview = {},
-            openImage = { _, done -> done(null) }, readMedia = { _, done -> done(null) },
+            openImage = { _, done -> done(null) }, openMedia = { _, done -> done(null) },
             readText = { _, done -> done(TextPreview("<h1>Source shown</h1>", false)) }, open = { _, _ -> },
             readPage = { id, done -> reads += id; done(TextPreview("<!doctype html><title>Memory</title><h1>Findings</h1>", false)) })
         compose.setContent {

@@ -202,6 +202,9 @@ object PhoneActions {
         return value
     }
 
+    fun navigation(query: String) = PhoneIntentSpec("android.intent.action.VIEW",
+        "google.navigation:q=" + encode(query), emptyMap(), fallbackUri = intent(PhoneAction.Place(query, true)).uri)
+
     /**
      * The intent a tapped card opens. None of these place a call, send anything or skip the other app's screen. Clock apps
      * act on the tap itself: Google Clock starts the timer and saves the alarm as it opens, so their cards say so.

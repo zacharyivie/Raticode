@@ -68,6 +68,17 @@ const messages = [
   { id: "t0-b", role: "rem", rem_id: "cody", body: "I'll take the phone side.", created_at: minutes(60), reply_root: "t0" },
   { id: "t0-c", role: "user", body: "Thanks, both of you.", created_at: minutes(1), reply_root: "t0" },
 ];
+const long = new URLSearchParams(location.search).has("long");
+const checks = ["I started with the desktop build.", "The installer opened on a clean machine.", "I checked the pairing guide.",
+  "The phone connected over Wi-Fi.", "I sent a message from the phone.", "The reply appeared on both devices.",
+  "Do the timestamps match?", "Yes. They also reflect the phone's time zone.", "What happened when the phone went offline?",
+  "The draft stayed in the message box.", "Did it send after reconnecting?", "Yes, and the conversation kept its place."];
+const all = Array.from({ length: 205 }, (_, i) => ({
+  id: "r" + (i + 1), role: checks[i]?.endsWith("?") ? "user" : "rem", created_at: minutes(205 - i),
+  body: checks[i] || "Release check " + (i + 1) + " passed.", reply_root: "plan", reply_seq: i + 2, previous_reply_seq: i ? i + 1 : 0,
+}));
+const plan = { id: "plan", role: "user", body: "Walk me through the release checklist.", created_at: minutes(206),
+  replies: { count: 200, ids: all.slice(5).map(m => m.id) } };
 window.fetch = async (input, options) => {
   const url = String(input);
   const params = new URL(url, location.href).searchParams;
@@ -83,6 +94,11 @@ window.fetch = async (input, options) => {
       { id: "answer", role: "rem", rem_id: "cody", body: "On Friday.", reply_root: "old", created_at: minutes(50000) },
     ] });
   }
+  if (long && url.endsWith("/conversation")) return Response.json({
+    conversation: { id: "rem", turn_state: "idle" }, messages: all.slice(5), reply_extras: [plan],
+    conversation_threads: [{ id: plan.id, title: "Release checklist", started_by: "user", replies: 205, seq: 206 }],
+  });
+  if (long && url.endsWith("/conversation-threads/plan?before=r6")) return Response.json({ messages: [plan, ...all.slice(0, 5)], has_more: false });
   const payload = url.endsWith("/conversation") ? { conversation: { id: "rem", turn_state: "idle" }, messages, conversation_threads: threads, rems }
     : url.endsWith("/tasks") ? { tasks: [] } : {};
   return new Response(JSON.stringify(payload), { headers: { "Content-Type": "application/json" } });
@@ -184,11 +200,52 @@ async function main() {
   win.webContents.setFrameRate(30);
   // The headless platform can start at 1x1 even with the window size set above.
   win.setContentSize(1440, 900);
+  let frame;
+  win.webContents.on("paint", (_event, _rect, image) => { frame = image; });
   const errors = [];
   win.webContents.on("console-message", details => { if (details.level === "error") { errors.push(details.message); console.error(`[page] ${details.message}`); } });
   const evaluate = code => win.webContents.executeJavaScript(code, true);
   const key = async keyCode => { for (const type of ["keyDown", "char", "keyUp"]) { if (type !== "char" || keyCode === "Enter") win.webContents.sendInputEvent({ type, keyCode }); } await sleep(200); };
-  const shot = async name => fs.writeFileSync(path.join(out, `${name}.png`), (await win.webContents.capturePage()).toPNG());
+  const shot = async name => {
+    const image = frame || await win.webContents.capturePage();
+    assert.ok(image.getSize().width >= 1000, `Missing desktop image for ${name}`);
+    fs.writeFileSync(path.join(out, `${name}.png`), image.toPNG());
+  };
+  // A routine refresh already has the root and replies 6..205. Both readers
+  // must insert 1..5 without moving reply 6, even as offscreen rows lay out.
+  for (const [name, open, scroll] of [
+    ["pane", ".rem-conversation-open", ".rem-conversations-scroll"],
+    ["full", ".rem-reply-open", ".rem-conversation-view .rem-stream"],
+  ]) {
+    await win.loadURL(`${base}?long`);
+    await evaluate("__rem.refreshRemHome()");
+    await sleep(500);
+    assert.equal(await evaluate("document.querySelector('.rem-reply-toggle[aria-expanded]').textContent"), "205 replies");
+    await evaluate(`document.querySelector('${open}').click()`);
+    await sleep(450);
+    const stream = `document.querySelector('${scroll}')`;
+    const ids = `[...${stream}.querySelectorAll('[data-message-id]')].map(m => m.dataset.messageId)`;
+    const top = `${stream}.querySelector('[data-message-id=r6]').getBoundingClientRect().top`;
+    await evaluate(`${stream}.scrollTop = 0`);
+    await sleep(450);
+    assert.equal((await evaluate(ids)).length, 201);
+    const y = await evaluate(top);
+    assert.ok(y > 0 && y < 750);
+    await shot(`earlier-replies-${name}`);
+    await evaluate(`${stream}.querySelector('.rem-earlier button').click()`);
+    await sleep(700);
+    assert.deepEqual(await evaluate(ids), ["plan", ...Array.from({ length: 205 }, (_, i) => "r" + (i + 1))]);
+    assert.ok(Math.abs(await evaluate(top) - y) < 2, name + ": reply 6 stays in place");
+    assert.equal(await evaluate(`Boolean(${stream}.querySelector('.rem-earlier button'))`), false);
+    await evaluate(`${stream}.scrollTop = 0`);
+    await sleep(300);
+    await shot(`first-reply-${name}`);
+  }
+  if (process.argv.includes("--pages-only")) {
+    assert.deepEqual(errors, []);
+    console.log("Both conversation views kept reply 6 in place and showed replies 1 through 205 in order.");
+    return;
+  }
   for (const theme of (process.env.CAPTURE_THEMES || "light,dark").split(",")) {
     for (const width of [300, 380, 520]) {
       const tag = `${theme}-${width}`;

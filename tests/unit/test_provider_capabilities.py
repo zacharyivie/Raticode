@@ -5,6 +5,7 @@ import json
 import os
 import threading
 import time
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -374,6 +375,50 @@ async def test_probe_puts_nvm_executable_directory_on_path(
     await provider_capabilities._run_probe([executable, "debug", "models"])
 
     assert seen_env["PATH"].split(os.pathsep)[0] == ("/home/user/.nvm/versions/node/v20.20.0/bin")
+
+
+@pytest.mark.asyncio
+async def test_a_model_an_old_copy_of_the_cli_lacks_names_that_copy_and_the_newer_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Started with another nvm Node version first on PATH, Raticode finds an older Claude
+    Code that doesn't know the model. The message has to say which copy that was."""
+
+    def install(node: str, version: str) -> Path:
+        prefix = tmp_path / "nvm" / "versions" / "node" / node
+        package = prefix / "lib" / "node_modules" / "@anthropic-ai" / "claude-code"
+        (package / "bin").mkdir(parents=True)
+        (package / "package.json").write_text(json.dumps({"version": version}))
+        program = package / "bin" / "claude.exe"
+        program.write_text("#!/bin/sh\n")
+        program.chmod(0o755)
+        (prefix / "bin").mkdir()
+        (prefix / "bin" / "claude").symlink_to(program)
+        return prefix / "bin" / "claude"
+
+    old, new = install("v20.20.0", "2.1.99"), install("v22.23.4", "2.1.355")
+    monkeypatch.setenv("NVM_DIR", str(tmp_path / "nvm"))
+    monkeypatch.setenv("PATH", str(old.parent))
+    capability = ProviderCapability.model_validate(
+        {
+            "id": "claude_code",
+            "display_name": "Claude Code",
+            "available": True,
+            "discovery_status": "ready",
+            "models": [{"id": "claude-opus-5-5", "display_name": "Opus 5.5", "efforts": []}],
+        }
+    )
+    with pytest.raises(ProviderCapabilityError) as refused:
+        provider_capabilities._validate_capability_selection(capability, "claude-opus-5-6", None)
+    assert str(refused.value) == (
+        "Model 'claude-opus-5-6' is not available in Claude Code on this host. Raticode used "
+        f"version 2.1.99 at {old}, and the newer 2.1.355 is at {new}. Choose that one in "
+        "Settings > Providers, or update the first, then try again"
+    )
+    # With no newer copy, updating is what's left.
+    monkeypatch.setenv("PATH", str(new.parent))
+    with pytest.raises(ProviderCapabilityError, match=r"2\.1\.355 at .* Update it, then try"):
+        provider_capabilities._validate_capability_selection(capability, "claude-opus-5-6", None)
 
 
 @pytest.mark.asyncio
@@ -944,9 +989,9 @@ def test_every_provider_payload_names_its_command_and_links_the_documented_setup
 
     from gofer.core.provider_capabilities import PROVIDER_BINARIES, PROVIDER_SETUP_URLS
 
-    setup_doc = (
-        Path(__file__).resolve().parents[2] / "website" / "docs" / "setup.md"
-    ).read_text(encoding="utf-8")
+    setup_doc = (Path(__file__).resolve().parents[2] / "website" / "docs" / "setup.md").read_text(
+        encoding="utf-8"
+    )
     assert set(PROVIDER_SETUP_URLS) <= set(PROVIDER_BINARIES)
     for provider_id, binary in PROVIDER_BINARIES.items():
         payload = ProviderCapability(

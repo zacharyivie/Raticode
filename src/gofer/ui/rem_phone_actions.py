@@ -42,6 +42,17 @@ EMAIL = re.compile(
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?)+"
 )
 
+OTHER_PHONE_ACTIONS = (
+    " For timers, alarms, calendar events, email, showing a map without navigation or "
+    "a number the user supplied directly, use the ordinary reply with up to three "
+    "phone_actions cards. The user taps to finish. Types: {type:timer,seconds,label?}, "
+    "{type:alarm,hour:0-23,minute,label?,days?:[mon..sun]}, "
+    "{type:calendar_event,title,start:ISO date-time with offset or date for all day,end?,"
+    "all_day?,location?,notes?}, {type:email_draft,to?:address,subject?,body?}, "
+    "{type:map,query}, {type:dial,number}, {type:sms_draft,to:number,body}. "
+    "Never guess an address or number or claim a card has already acted."
+)
+
 # Shown to the model only when the current request came from a paired phone.
 PHONE_ACTIONS = (
     "The current request came from the user's paired phone. When the user asks to set a "

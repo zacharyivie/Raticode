@@ -13,6 +13,7 @@ import re
 import threading
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
 from gofer.ui.brain_folders import LOWERED
@@ -228,6 +229,28 @@ def doc_vectors(library: BrainLibrary, brain_id: str) -> dict[str, Any]:
     return dict(result)
 
 
+def read_side_by_side(
+    library: BrainLibrary, queries: list[tuple[str, tuple[Any, ...]]]
+) -> list[list[Any]]:
+    """Each query's rows, the queries run at the same time on connections of their own.
+
+    A search ranks the passages three ways, each a full pass over every passage holding any
+    of its words: about 0.4 s each for a chat message on a 116,000-passage library, spent
+    inside SQLite, which lets other threads run. Inside ``read_snapshot`` or
+    ``write_transaction`` they run in turn on that one connection, so they see its rows.
+    """
+
+    def rows(query: tuple[str, tuple[Any, ...]]) -> list[Any]:
+        with library.connect() as db:
+            return db.execute(*query).fetchall()
+
+    if library.in_shared_connection():
+        return [rows(query) for query in queries]
+    with ThreadPoolExecutor(len(queries) - 1, "brain-search") as others:
+        waiting = [others.submit(rows, query) for query in queries[1:]]
+        return [rows(queries[0]), *(read.result() for read in waiting)]
+
+
 def search(library: BrainLibrary, params: dict[str, Any]) -> dict[str, Any]:
     import numpy as np
 
@@ -262,45 +285,37 @@ def search(library: BrainLibrary, params: dict[str, Any]) -> dict[str, Any]:
     if brains and (words or phrases) and mode != "semantic":
         clause = " OR ".join('"' + text.replace('"', '""') + '"' for text in words + phrases)
         in_brains = ",".join("?" for _ in brains)
-        with library.connect() as db:
-            # A passage is a hit only when its own text matches. Every row repeats its
-            # document's title, so the title gets a weight of 0 here and is matched
-            # once per document below instead.
-            for row in db.execute(
-                "SELECT doc,block,bm25(passages,0,0,0,0,1) AS score FROM passages"
-                f" WHERE passages MATCH ? AND brain IN ({in_brains})"
-                " ORDER BY score LIMIT 2000",
-                (f"content : ({clause})", *brains),
-            ):
-                hits[(row[0], row[1])] = {
-                    "docId": row[0],
-                    "blockId": row[1],
-                    "score": -row[2],
-                    "matchKind": "content",
-                }
-            # A title match raises its document once. A document found only by its
-            # title is listed once, at its first passage (rows keep passage order).
-            # bm25 can't run inside an aggregate, so a materialized step scores the rows.
-            titles = {
-                row[0]: (row[1], -row[3])
-                for row in db.execute(
+        by_text, by_title, by_document = read_side_by_side(
+            library,
+            [
+                # A passage is a hit only when its own text matches. Every row repeats its
+                # document's title, so the title gets a weight of 0 here and is matched
+                # once per document below instead.
+                (
+                    "SELECT doc,block,bm25(passages,0,0,0,0,1) AS score FROM passages"
+                    f" WHERE passages MATCH ? AND brain IN ({in_brains})"
+                    " ORDER BY score LIMIT 2000",
+                    (f"content : ({clause})", *brains),
+                ),
+                # A title match raises its document once. A document found only by its
+                # title is listed once, at its first passage (rows keep passage order).
+                # bm25 can't run inside an aggregate, so a materialized step scores the
+                # rows.
+                (
                     "WITH matched AS MATERIALIZED (SELECT doc,block,rowid AS at,"
                     "bm25(passages,0,0,0,1,0) AS score FROM passages"
                     f" WHERE passages MATCH ? AND brain IN ({in_brains}))"
                     " SELECT doc,block,MIN(at),score FROM matched GROUP BY doc"
                     " ORDER BY score LIMIT 2000",
                     (f"title : ({clause})", *brains),
-                )
-            }
-            # Documents rank by the sum of their best passages, each scored on its
-            # title and text together with the title weighted 5 to 1. A document
-            # with several strong passages beats one with a single lucky passage.
-            # On 91 requests from Rem's own task history this lifted top-1 from
-            # 0.154 to 0.242 and top-5 from 0.484 to 0.549 (scripts/brain-search-
-            # test-set.py). Which passages are listed still follows the rules above.
-            document_scores = {
-                row[0]: -row[1]
-                for row in db.execute(
+                ),
+                # Documents rank by the sum of their best passages, each scored on its
+                # title and text together with the title weighted 5 to 1. A document
+                # with several strong passages beats one with a single lucky passage.
+                # On 91 requests from Rem's own task history this lifted top-1 from
+                # 0.154 to 0.242 and top-5 from 0.484 to 0.549 (scripts/brain-search-
+                # test-set.py). Which passages are listed still follows the rules above.
+                (
                     "WITH matched AS MATERIALIZED (SELECT doc,"
                     f"bm25(passages,0,0,0,{TITLE_WEIGHT},1.0) AS score FROM passages"
                     f" WHERE passages MATCH ? AND brain IN ({in_brains})),"
@@ -309,8 +324,18 @@ def search(library: BrainLibrary, params: dict[str, Any]) -> dict[str, Any]:
                     " SELECT doc,SUM(score) AS total FROM ranked WHERE place <= ?"
                     " GROUP BY doc ORDER BY total LIMIT 2000",
                     (f"{{title content}} : ({clause})", *brains, BEST_PASSAGES),
-                )
+                ),
+            ],
+        )
+        for row in by_text:
+            hits[(row[0], row[1])] = {
+                "docId": row[0],
+                "blockId": row[1],
+                "score": -row[2],
+                "matchKind": "content",
             }
+        titles = {row[0]: (row[1], -row[3]) for row in by_title}
+        document_scores = {row[0]: -row[1] for row in by_document}
         for item in hits.values():
             item["score"] += titles.get(item["docId"], ("", 0.0))[1]
         matched = {item["docId"] for item in hits.values()}

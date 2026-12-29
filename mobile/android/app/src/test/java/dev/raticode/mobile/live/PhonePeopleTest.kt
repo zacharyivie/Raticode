@@ -86,6 +86,10 @@ class PhonePeopleTest {
 
     @Test fun pickedNumbersFollowTheSameRuleAsRemsNumbers() {
         assertEquals("+1 (555) 010-0001", PhonePeople.usableNumber("+1 (555) 010-0001"))
+        assertEquals("212 555-0101", PhonePeople.usableNumber("(212) 555-0101"))
+        assertEquals("2125550101", PhonePeople.usableNumber("(212)5550101"))
+        assertNull(PhonePeople.usableNumber("(212) 555-0101;123"))
+        assertNull(PhonePeople.usableNumber("(212) *123#"))
         // Contacts apps often store non-breaking spaces and hyphens.
         assertEquals("555 010-0001", PhonePeople.usableNumber("555 010‑0001"))
         for (bad in listOf("*#06#", "555-0100,1234", "555-0100;2", "1-800-FLOWERS", "555 0100 x12", "12", ""))

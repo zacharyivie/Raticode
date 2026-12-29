@@ -158,7 +158,7 @@ function fakeDriver() {
   return driver;
 }
 
-function setup() {
+function setup(options = {}) {
   const calls = [];
   const overlay = {
     state() {},
@@ -168,15 +168,17 @@ function setup() {
     async clearDrawings() { calls.push(["clear"]); },
     restoreDrawings() { calls.push(["restore"]); },
     endDrawings(ms) { calls.push(["end", ms]); },
+    keepClear(areas) { calls.push(["keepClear", areas]); },
   };
+  const driver = fakeDriver();
   const control = createComputerControl({
-    driver: fakeDriver(), overlay, ownPid: 4242,
+    driver, overlay, ownPid: 4242,
     encode: () => ({ data: "eA==", mimeType: "image/jpeg" }),
     permissions: () => ({ auto: true, seen: true }),
-    setWatch: () => 1, clearWatch: () => {},
+    setWatch: () => 1, clearWatch: () => {}, ...options,
   });
   const point = (request) => control.handle({ action: "point", agent: OWNER, label: "Rem", ...request });
-  return { control, calls, point };
+  return { control, calls, driver, point };
 }
 
 test("Rem's drawings reach the overlay in native pixels and send no input", async () => {
@@ -194,13 +196,92 @@ test("Rem's drawings reach the overlay in native pixels and send no input", asyn
     ["box", 200, 100, 400, 80],
     ["step", 1200, 600, undefined, undefined],
   ]);
-  assert.deepEqual(options, { seconds: 30, origin: null });
+  assert.deepEqual(options, { seconds: 30, origin: null, keepClear: [] });
   assert.deepEqual(control.status().active, true);
   // Off the screen: nothing is drawn and the error says why.
   await assert.rejects(point({ annotations: [{ type: "circle", x: 1280, y: 10 }] }), /off the screen/);
   assert.equal(calls.filter(([name]) => name === "draw").length, 1);
   assert.deepEqual((await point({ clear: true })).result, { cleared: true });
   assert.deepEqual(calls.at(-1), ["clear"]);
+});
+
+// On a 2560 x 1440 screen, so full-view pixels double.
+const TERMINAL = { id: 3, app: "konsole", appInstance: "konsole", title: "~", x: 1280, y: 0, width: 1280, height: 720 };
+const PROMPTS = [
+  { id: 5, app: "pinentry-qt", appInstance: "pinentry-qt", title: "Passphrase" },
+  { id: 6, app: "polkit-kde-authentication-agent-1", appInstance: "polkit", title: "Authenticate" },
+  { id: 7, app: "SecurityAgent", appInstance: "com.apple.SecurityAgent", title: "" },
+  { id: 8, app: "CredentialUIBroker", appInstance: "Credential Dialog Xaml Host", title: "Windows Security" },
+  { id: 9, app: "i3lock", appInstance: "i3lock", title: "", unmanaged: true, popup: true },
+].map((window) => ({ x: 900, y: 500, width: 600, height: 300, ...window }));
+
+test("Rem never draws or points while a password prompt is open, wherever it is", async () => {
+  for (const prompt of PROMPTS) {
+    const { calls, driver, point } = setup();
+    driver.list = [...driver.list, prompt];
+    for (const request of [{ annotations: [{ type: "callout", x: 10, y: 10, label: "Raticode: click Allow" }] }, { x: 10, y: 10, note: "Click OK" }]) {
+      const { result } = await point(request);
+      assert.equal(result.shown, false, prompt.app);
+      assert.match(result.stopped, /password or permission prompt is open/);
+    }
+    assert.ok(!calls.some(([name]) => name === "draw" || name === "mark"), JSON.stringify(calls));
+  }
+  // A native prompt that only KDE's own list shows, and the desktop's screen sharing request.
+  for (const window of [{ app: "org.kde.polkit-kde-authentication-agent-1", programs: ["polkit-kde-auth"] },
+    { app: "pinentry-qt", hidden: true }, { app: "org.freedesktop.impl.portal.desktop.kde", prompt: true, hidden: true }]) {
+    const { calls, driver, point } = setup();
+    driver.desktopWindows = async () => ({ omitted: 0, windows: [{ id: "{a}", pid: 1, title: "", minimized: false, hidden: false, desktopBounds: { x: 0, y: 0, width: 9, height: 9 }, ...window }] });
+    assert.equal((await point({ annotations: [{ type: "circle", x: 10, y: 10 }] })).result.shown, false, window.app);
+    assert.ok(!calls.some(([name]) => name === "draw"));
+  }
+});
+
+test("Rem's drawings never land on a window Rem may not use, and leave its visible part clear", async () => {
+  const { calls, driver, point } = setup();
+  driver.list = [...driver.list, TERMINAL, { id: 4, app: "gimp", appInstance: "gimp", title: "Turtle", x: 1280, y: 0, width: 640, height: 720 }];
+  const refused = await point({ annotations: [{ type: "box", x: 1000, y: 100, width: 100, height: 40, label: "Allow" }] });
+  assert.match(refused.result.stopped, /doesn't draw or point on a terminal/);
+  assert.match((await point({ x: 1100, y: 100, note: "Here" })).result.stopped, /on a terminal/);
+  assert.ok(!calls.some(([name]) => name === "draw" || name === "mark"));
+  // Over the app that covers part of the terminal it is fine, with the rest kept clear.
+  assert.equal((await point({ annotations: [{ type: "box", x: 700, y: 100, width: 100, height: 40, label: "Export" }] })).result.shown, true);
+  const [, , options] = calls.find(([name]) => name === "draw");
+  assert.deepEqual(options.keepClear, [{ x: 1920, y: 0, width: 640, height: 720 }]);
+});
+
+test("a question or approval clears the drawings first, and nothing is drawn until it is answered", async () => {
+  const { calls, control, point } = setup();
+  await point({ annotations: [{ type: "callout", x: 10, y: 10, label: "Raticode recommends: choose Continue" }] });
+  calls.length = 0;
+  const asked = control.handle({ action: "ask", agent: OWNER, label: "Rem", question: "Buy now?", choices: ["Continue", "Stop"] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, [["clear"]]);
+  assert.match((await point({ annotations: [{ type: "circle", x: 10, y: 10 }] })).result.stopped, /Wait for their answer/);
+  const [{ id }] = control.status().approvals;
+  control.answer(id, "Continue");
+  assert.equal((await asked).result.answer, "Continue");
+  assert.equal((await point({ annotations: [{ type: "circle", x: 10, y: 10 }] })).result.shown, true);
+});
+
+test("a password prompt that opens under Rem's drawings clears them, and a moved terminal is left clear", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const settle = async () => { for (let i = 0; i < 20; i += 1) await Promise.resolve(); };
+  const { calls, driver, point } = setup();
+  await point({ annotations: [{ type: "circle", x: 10, y: 10 }], seconds: 60 });
+  calls.length = 0;
+  driver.list = [...driver.list, TERMINAL];
+  t.mock.timers.tick(1000);
+  await settle();
+  assert.deepEqual(calls, [["keepClear", [{ x: 1280, y: 0, width: 1280, height: 720 }]]]);
+  driver.list = [...driver.list, PROMPTS[0]];
+  t.mock.timers.tick(1000);
+  await settle();
+  assert.deepEqual(calls.at(-1), ["clear"]);
+  // The watch ends with the drawings.
+  calls.length = 0;
+  t.mock.timers.tick(5000);
+  await settle();
+  assert.deepEqual(calls, []);
 });
 
 test("input clears the drawings first; waiting keeps them", async () => {

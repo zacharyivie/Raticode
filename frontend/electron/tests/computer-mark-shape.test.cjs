@@ -184,7 +184,7 @@ test("arrows point back at full-view pixels and leave room for labels at all fou
   const bounds = { x: 0, y: 0, width: 1920, height: 1080 };
   electron.screen.getPrimaryDisplay = () => ({ bounds, workArea: bounds, scaleFactor: 2 });
   const overlay = createOverlay({ ...electron, onAction() {}, shape: true });
-  const driver = { screen: async () => ({ width: 3840, height: 2160 }) };
+  const driver = { screen: async () => ({ width: 3840, height: 2160 }), windows: async () => [] };
   const control = createComputerControl({ driver, overlay, setWatch() {} });
   t.after(() => { control.stop(); overlay.close(); });
   // 1280 x 720 full view -> 3840 x 2160 physical pixels -> 1920 x 1080 window DIPs.

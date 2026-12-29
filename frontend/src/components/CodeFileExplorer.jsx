@@ -1,5 +1,6 @@
 import { pathKey as normalizeWorkspacePath, samePath, pathWithin, displayPath, joinWorkspacePath, parentWorkspacePath, workspaceBasename } from "../lib/workspacePaths.js";
 import { useSourceControl } from "../lib/useSourceControl.js";
+import { directoryEntriesWithGitChanges, gitChangeIndex, gitStatusForPath } from "../lib/gitChangeIndex.js";
 import { useCopied } from "../lib/useCopied.js";
 import SourceControlPanel from "./SourceControlPanel.jsx";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -288,9 +289,10 @@ export default function CodeFileExplorer({
     };
   }, [contextMenu]);
 
+  const changes = useMemo(() => gitChangeIndex(rootPath, sourceControl.entries), [rootPath, sourceControl.entries]);
   const rows = useMemo(
-    () => visibleTreeRows(rootPath, directories, expanded, query, sourceControl.entries),
-    [directories, expanded, query, rootPath, sourceControl.entries],
+    () => visibleTreeRows(rootPath, directories, expanded, query, changes),
+    [changes, directories, expanded, query, rootPath],
   );
   const selectedEntry = useMemo(
     () => entryForPath(rootPath, directories, selectedPath)
@@ -911,10 +913,9 @@ export default function CodeFileExplorer({
             <FolderOpen className="shrink-0 text-muted" size={13} />
             <span className="min-w-0 flex-1 truncate">{workflow?.projectName || workspaceBasename(rootPath) || "Project"}</span>
             <SourceControlDecoration
+              changes={changes}
               directory
               path={rootPath}
-              projectRoot={rootPath}
-              statuses={sourceControl.entries}
             />
           </button>
           {!hideProjectSelector && recentMenuOpen ? (
@@ -967,7 +968,7 @@ export default function CodeFileExplorer({
             <div className="flex h-14 items-center justify-center gap-2 text-xs text-muted"><Loader2 className="animate-spin" size={13} />Loading files</div>
           ) : null}
           {!rootLoading && directories[rootPath]
-            && directoryEntriesWithGitChanges(rootPath, rootPath, directories[rootPath], sourceControl.entries).length === 0 ? (
+            && directoryEntriesWithGitChanges(changes, rootPath, directories[rootPath]).length === 0 ? (
             <p className="px-6 py-3 text-xs text-muted">This project folder is empty.</p>
           ) : null}
           <div className="ml-2 border-l border-line pl-1">
@@ -1027,10 +1028,9 @@ export default function CodeFileExplorer({
                   <ExplorerIcon entry={entry} expanded={isExpanded} />
                   <span className="min-w-0 flex-1 truncate">{entry.name}</span>
                   <SourceControlDecoration
+                    changes={changes}
                     directory={entry.isDirectory}
                     path={entry.path}
-                    projectRoot={rootPath}
-                    statuses={sourceControl.entries}
                   />
                 </button>
               );
@@ -1179,8 +1179,8 @@ function ExplorerIcon({ entry, expanded }) {
   return <FileText className="shrink-0 text-muted" size={13} />;
 }
 
-function SourceControlDecoration({ directory = false, path, projectRoot, statuses }) {
-  const status = sourceControlStatusForPath(projectRoot, path, statuses, directory);
+function SourceControlDecoration({ changes, directory = false, path }) {
+  const status = gitStatusForPath(changes, path, directory);
   if (!status) return null;
   if (directory) {
     return (
@@ -1281,16 +1281,11 @@ function MenuButton({ danger = false, disabled = false, icon: Icon, label, onCli
 
 // Keep the typed text until it is saved so commas and spaces are not rewritten while typing.
 
-function visibleTreeRows(rootPath, directories, expanded, query = "", statuses = []) {
+function visibleTreeRows(rootPath, directories, expanded, query, changes) {
   const rows = [];
   const normalizedQuery = query.trim().toLowerCase();
   function visit(directory, depth) {
-    const entries = directoryEntriesWithGitChanges(
-      rootPath,
-      directory,
-      directories[directory] ?? [],
-      statuses,
-    );
+    const entries = directoryEntriesWithGitChanges(changes, directory, directories[directory]);
     for (const entry of entries) {
       if (!normalizedQuery || entry.isDirectory || entry.name.toLowerCase().includes(normalizedQuery)) {
         rows.push({ depth, entry });
@@ -1301,44 +1296,6 @@ function visibleTreeRows(rootPath, directories, expanded, query = "", statuses =
   if (rootPath) visit(rootPath, 0);
   return rows;
 }
-
-export function directoryEntriesWithGitChanges(rootPath, directory, entries = [], statuses = []) {
-  const next = [...entries];
-  const nameKey = name => normalizeWorkspacePath(joinWorkspacePath(directory, name));
-  const names = new Set(next.map((entry) => nameKey(entry.name)));
-
-  for (const change of statuses) {
-    if (change.status === "D") continue;
-    const changedPath = joinWorkspacePath(rootPath, change.path);
-    if (!pathWithin(changedPath, directory)) continue;
-    const remainder = workspaceRelativePath(directory, changedPath);
-    if (!remainder || remainder.startsWith("../")) continue;
-    const [name, ...rest] = remainder.split("/");
-    if (!name || names.has(nameKey(name))) continue;
-    const isDirectory = rest.length > 0;
-    next.push({
-      hidden: name.startsWith("."),
-      isDirectory,
-      isFile: !isDirectory,
-      name,
-      path: joinWorkspacePath(directory, name),
-    });
-    names.add(nameKey(name));
-  }
-  return next.sort((left, right) => {
-    if (left.isDirectory !== right.isDirectory) return left.isDirectory ? -1 : 1;
-    return left.name.localeCompare(right.name);
-  });
-}
-
-export function sourceControlStatusForPath(rootPath, targetPath, statuses = [], directory = false) {
-  if (directory) {
-    return statuses.some(change => change.status !== "D"
-      && pathWithin(joinWorkspacePath(rootPath, change.path), targetPath)) ? "changed" : "";
-  }
-  return statuses.find(change => samePath(joinWorkspacePath(rootPath, change.path), targetPath))?.status ?? "";
-}
-
 
 export function nextCopyName(name = "copy", existingNames = new Set()) {
   const dotIndex = name.lastIndexOf(".");
@@ -1391,15 +1348,6 @@ function entryForPath(rootPath, directories, targetPath) {
   return null;
 }
 
-
-
-function workspaceRelativePath(rootPath = "", targetPath = "") {
-  const root = displayPath(rootPath);
-  const target = displayPath(targetPath);
-  if (samePath(target, root)) return "";
-  if (!pathWithin(target, root)) return target;
-  return target.slice(root.endsWith("/") ? root.length : root.length + 1);
-}
 
 
 function discardDirectoryBranch(setDirectories, branchPath) {

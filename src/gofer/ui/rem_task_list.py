@@ -23,6 +23,10 @@ chat prompt keeps its own ``TaskViews`` of whole views (``prompt_view``) the sam
 List views leave out each task's prompt; ``GET /api/rem/tasks/{id}`` and the phone's
 ``rem.task`` read one task with it.
 
+A client that already holds a list asks for its changes (``GET /api/rem/tasks?changes=1``):
+``changes`` sends only the tasks that differ from the version it names, with every task's ID
+in order, so one run's progress doesn't send and parse the whole list again.
+
 Archived tasks (``rem_task_archive``) stay out of the list and its version: it sends only
 how many each Rem has, and ``archived_page`` reads them a page at a time. A task in Done
 moving to Archived by age splits the list again (``ages_at``) without building any view.
@@ -46,6 +50,9 @@ from gofer.utils.instants import stored_instant
 # How long a list stays good while a label or cost in it reads the clock or outside
 # files: waits for a time or the self-work window, and a finished workflow draft's costs.
 CLOCK_LABELS_FOR = timedelta(seconds=60)
+# How many versions ``changes`` can count from. A window polls every few seconds, so one that
+# missed more than this reads the whole list.
+VERSIONS_KEPT = 16
 
 
 def next_due(tasks: list[dict[str, Any]], clock: datetime) -> datetime | None:
@@ -136,10 +143,10 @@ def _reads_other_tasks(view: dict[str, Any]) -> bool:
     )
 
 
-def version(result: dict[str, Any]) -> str:
-    """The content version clients send back; the same digest as ``rem_poll_result``."""
+def digest(value: Any) -> str:
+    """A short content digest of ``value``, the same for equal JSON."""
     return hashlib.sha256(
-        json.dumps(result, sort_keys=True, ensure_ascii=False).encode()
+        json.dumps(value, sort_keys=True, ensure_ascii=False).encode()
     ).hexdigest()[:32]
 
 
@@ -169,6 +176,8 @@ class Built:
     ages_at: datetime | None = None
     # How many archived tasks each Rem has, by Rem id.
     archived_counts: dict[str, int] = field(default_factory=dict)
+    # Each listed task's content digest, by task ID, once ``view`` needed them.
+    digests: dict[str, str] | None = None
 
 
 def list_view(store: Any, db: sqlite3.Connection, task: dict[str, Any]) -> dict[str, Any]:
@@ -272,6 +281,10 @@ class TaskList:
         self.builds = 0
         self._built: Built | None = None
         self.views = TaskViews(store, list_view, clock)
+        # Each view as last digested, so only the views built again are digested again.
+        self._digested: dict[str, tuple[dict[str, Any], str]] = {}
+        # The task digests of the newest versions sent, oldest first (``changes``).
+        self._versions: dict[str, dict[str, str]] = {}
         # One build at a time; a poll arriving during a build then reads that build.
         self._lock = threading.Lock()
 
@@ -306,6 +319,10 @@ class TaskList:
             ages_at=ages_at,
             archived_counts=rem_task_archive.counts(archived),
         )
+        if built is not None and built.keys == self._built.keys:
+            # The same tickets as the last build named: ``view`` reads them again only once
+            # the board's ticket revision moves.
+            self._built.tickets, self._built.tickets_at = built.tickets, built.tickets_at
         return self._built
 
     def archived_page(
@@ -326,29 +343,78 @@ class TaskList:
     def view(self) -> tuple[dict[str, Any], str]:
         """The side pane's list: tasks, their tickets and the objectives, with its version."""
         with self._lock:
-            built = self._tasks()
-            stale = not built.version
-            tickets_at = self.kanban.ticket_revision()
-            if tickets_at != built.tickets_at:
-                built.tickets = self.kanban.resolve(built.keys)
-                built.tickets_at = tickets_at
-                stale = True
-            objectives = self.objectives()
-            if (
-                objectives.get("revision") != built.objectives_at
-                or objectives.get("asking") != built.asking
-            ):
-                built.objectives = objectives
-                built.objectives_at = int(objectives.get("revision") or 0)
-                built.asking = objectives.get("asking")
-                stale = True
-            result = {
-                "tasks": built.tasks,
-                "tickets": built.tickets,
-                "objectives": built.objectives,
-                # How many tasks each Rem has in Archived tasks, by Rem id.
-                "archived": {"counts": built.archived_counts},
-            }
-            if stale:
-                built.version = version(result)
+            result, built = self._view()
             return result, built.version
+
+    def changes(self, known: str) -> dict[str, Any] | None:
+        """What turns the list a client holds at version ``known`` into the list now.
+
+        ``changed`` has the tasks that differ, ``order`` every listed task's ID in order (one
+        that is missing left the list) and ``base`` is ``known``. The rest is as in ``view``.
+        None when that version isn't kept any more; the client then reads the whole list.
+        """
+        with self._lock:
+            result, built = self._view()
+            held = self._versions.get(known)
+            if held is None:
+                return None
+            digests = built.digests or {}
+            rest = {key: value for key, value in result.items() if key != "tasks"}
+            return {
+                **rest,
+                "base": known,
+                "changed": [
+                    task for task in built.tasks if held.get(task["id"]) != digests[task["id"]]
+                ],
+                "order": [task["id"] for task in built.tasks],
+                "version": built.version,
+            }
+
+    def _digests(self, tasks: list[dict[str, Any]]) -> dict[str, str]:
+        """Each task's digest. ``TaskViews`` keeps an unchanged task's view as the same object."""
+        kept: dict[str, tuple[dict[str, Any], str]] = {}
+        for task in tasks:
+            old = self._digested.get(task["id"])
+            kept[task["id"]] = old if old and old[0] is task else (task, digest(task))
+        self._digested = kept
+        return {identity: found for identity, (_, found) in kept.items()}
+
+    def _view(self) -> tuple[dict[str, Any], Built]:
+        built = self._tasks()
+        stale = not built.version
+        tickets_at = self.kanban.ticket_revision()
+        if tickets_at != built.tickets_at:
+            built.tickets = self.kanban.resolve(built.keys)
+            built.tickets_at = tickets_at
+            stale = True
+        objectives = self.objectives()
+        if (
+            objectives.get("revision") != built.objectives_at
+            or objectives.get("asking") != built.asking
+        ):
+            built.objectives = objectives
+            built.objectives_at = int(objectives.get("revision") or 0)
+            built.asking = objectives.get("asking")
+            stale = True
+        result = {
+            "tasks": built.tasks,
+            "tickets": built.tickets,
+            "objectives": built.objectives,
+            # How many tasks each Rem has in Archived tasks, by Rem id.
+            "archived": {"counts": built.archived_counts},
+        }
+        if stale:
+            if built.digests is None:
+                built.digests = self._digests(built.tasks)
+            built.version = digest(
+                {
+                    **result,
+                    "tasks": [[task["id"], built.digests[task["id"]]] for task in built.tasks],
+                }
+            )
+            # The version may be one sent before; it is the newest again.
+            self._versions.pop(built.version, None)
+            self._versions[built.version] = built.digests
+            while len(self._versions) > VERSIONS_KEPT:
+                del self._versions[next(iter(self._versions))]
+        return result, built

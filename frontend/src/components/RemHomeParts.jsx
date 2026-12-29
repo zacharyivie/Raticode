@@ -25,7 +25,7 @@ export function TaskGlyph({ activity, type, size = 15 }) {
 const OUTCOME_ICONS = { success: CheckCircle2, attention: AlertCircle, danger: XCircle };
 export function OutcomeGlyph({ status, size = 16 }) {
   if (status.spinning) return <SteadySpinner size={size} className="rem-spin" aria-hidden="true" />;
-  if (status.state === "queued") return <Clock3 size={size} aria-hidden="true" />;
+  if (status.state === "queued" || status.state === "waiting") return <Clock3 size={size} aria-hidden="true" />;
   if (status.state === "paused") return <PauseCircle size={size} aria-hidden="true" />;
   const Icon = OUTCOME_ICONS[status.tone];
   return Icon ? <Icon size={size} aria-hidden="true" /> : <TaskTypeIcon type={status.type} size={size} />;

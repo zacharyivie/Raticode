@@ -9,10 +9,18 @@ enum class PreviewMode { IMAGE, VIDEO, PAGE, TEXT, OTHER }
 /** The start of a text file and whether there is more after it. */
 data class TextPreview(val text: String, val truncated: Boolean)
 
+/** Where a PDF is read from: bytes this phone holds, or an [Open] file whose parts arrive as they are read. */
+sealed interface PdfSource {
+    class Bytes(val bytes: ByteArray) : PdfSource
+    class Open(val descriptor: android.os.ParcelFileDescriptor) : PdfSource
+}
+
 object FileKinds {
     const val TEXT_PREVIEW_BYTES = 256 * 1024
     /** How much of an HTML file a page preview reads; reports often carry their pictures inline. Matches the desktop. */
     const val HTML_PREVIEW_BYTES = 5 * 1024 * 1024
+    /** The longest text file shown whole: the viewer keeps all of its lines in memory. */
+    const val WHOLE_TEXT = 24 * 1024 * 1024
     private val GROUPS = listOf(
         FileKind.IMAGE to setOf("png", "jpg", "jpeg", "gif", "webp", "bmp", "avif", "ico", "svg", "heic", "heif", "tif", "tiff"),
         FileKind.VIDEO to setOf("mp4", "m4v", "mov", "webm", "ogv", "mkv", "avi", "3gp"),

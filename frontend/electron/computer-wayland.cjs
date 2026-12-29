@@ -95,14 +95,17 @@ const onEdge = (rect, point) => near(rect, point.x, point.y, 0) && !near({
 const pixelOrigin = rect => ({ x: Math.ceil(rect.x), y: Math.ceil(rect.y) });
 
 // The target's own menus and panels, such as Firefox's downloads panel: popups
-// of the same process whose parent chain reaches the target. The user sees
-// them as part of the app, so they are neither masked nor treated as covers.
+// of the same process whose parent chain reaches the target. An X11 app's menus,
+// such as Steam's, have no parent in KWin, so for those the process alone decides:
+// the target has focus, and a menu closes when its window loses it. The user sees
+// all of them as part of the app, so they are neither masked nor treated as covers.
 // Any other window above the target, including the app's other windows and
 // dialogs, stays a cover.
 function ownPopups(windows, target) {
   const byId = new Map(windows.map(w => [w.id, w]));
   const own = new Set();
   for (const w of windows) {
+    if (w.unmanaged === true && !w.parent && w.pid === target.pid) own.add(w.id);
     let item = w;
     for (let depth = 0; item?.popup === true && item.pid === target.pid && depth < windows.length; depth++) {
       if (item.parent === target.id) {

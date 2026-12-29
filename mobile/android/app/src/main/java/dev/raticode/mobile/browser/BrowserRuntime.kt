@@ -4,7 +4,6 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Application
 import android.app.DownloadManager
-import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.MutableContextWrapper
@@ -69,6 +68,7 @@ internal class BrowserRuntime private constructor(private val app: Application) 
         const val MAX_LIVE = 3
         /** When to ask a full-screen page for its video's size, after it went full screen. */
         private val SIZE_CHECKS_MS = longArrayOf(300L, 1500L)
+        private const val ANSWER_FIRST = "Answer the open question first, then try again."
         private const val PRIVATE_PROFILE_PREFIX = "raticode-private-"
         /** How often pages are asked whether they play sound while Raticode is away and a page plays. */
         const val SOUND_CHECK_MS = 4000L
@@ -138,6 +138,8 @@ internal class BrowserRuntime private constructor(private val app: Application) 
     private val views = LinkedHashMap<String, WebView>()
     /** The address each tab's main frame is loading, so a certificate error on a tapped link still shows. */
     private val navigating = HashMap<String, String>()
+    /** The tab a link or window.open came from, for a tab a page opened, until that tab loads its first page. */
+    private val openers = HashMap<String, String>()
     private val sleeping = HashMap<String, Bundle>()
     private var shown = false
     private var privateProfileName: String? = null
@@ -205,7 +207,7 @@ internal class BrowserRuntime private constructor(private val app: Application) 
         val index = saved.tabs.indexOfFirst { it.id == id }.takeIf { it >= 0 } ?: return
         val tab = saved.tabs[index]
         destroy(id)
-        sleeping.remove(id); pages.remove(id); navigating.remove(id); reviveAt.remove(id); recovery.forget(id)
+        sleeping.remove(id); pages.remove(id); navigating.remove(id); openers.remove(id); reviveAt.remove(id); recovery.forget(id)
         if (ask?.tab == id) answerNo()
         val rest = saved.tabs - tab
         val closed = if (!tab.private && BrowserAddress.isWeb(tab.url)) (listOf(tab) + saved.closed).take(25) else saved.closed
@@ -380,16 +382,45 @@ internal class BrowserRuntime private constructor(private val app: Application) 
         ask = null
     }
 
-    /** Opens an app link the user agreed to, built by [BrowserAppLinks.appIntent], or its https fallback page when no app takes it. */
+    /**
+     * A page's link to another app. After a tap, a phone number, message, mail or map address opens at once and anything
+     * else asks; without one nothing opens (see [BrowserAppLinks.plainAddress]). A private tab always asks, because the
+     * other app keeps what it is given.
+     */
+    private fun appLink(tab: String, url: String, tapped: Boolean, frame: Boolean) {
+        if (tab != active || !inFront) return
+        if (!tapped) { if (!frame) notice = BrowserAppLinks.STOPPED; return }
+        val id = leaveEmptyPopUp(tab)
+        val plain = if (isPrivate(id)) null else BrowserAppLinks.plainAddress(url)
+        if (plain == null) offer(Ask.OpenApp(id, url))
+        else if (ask != null) notice = ANSWER_FIRST
+        else opened(id, BrowserAppLinks.open(app, url, plain))
+    }
+
+    /** A link that opens in a new tab leaves that tab empty when an app takes it: go back to the page it came from. */
+    private fun leaveEmptyPopUp(tab: String): String {
+        val opener = openers.remove(tab) ?: return tab
+        if (pages[tab]?.url != BrowserRules.HOME || saved.tabs.none { it.id == opener }) return tab
+        select(opener)
+        // Its page is still handling the link, so the tab goes once that is done.
+        main.post { close(tab) }
+        return opener
+    }
+
+    private fun opened(tab: String, result: BrowserAppLinks.Opened): Boolean {
+        when (result) {
+            BrowserAppLinks.Opened.App -> {}
+            is BrowserAppLinks.Opened.Page -> load(tab, result.url)
+            is BrowserAppLinks.Opened.Nothing -> notice = result.notice
+        }
+        return result !is BrowserAppLinks.Opened.Nothing
+    }
+
+    /** Opens an app link the user agreed to, or its https fallback page when no app takes it. */
     fun openApp(context: Context, url: String): Boolean {
+        val tab = ask?.tab ?: active ?: return false
         ask = null
-        val intent = BrowserAppLinks.appIntent(url, fromActivity = context is Activity)
-            ?: run { notice = "This link to another app isn't valid."; return false }
-        return try { context.startActivity(intent); true } catch (_: ActivityNotFoundException) {
-            val fallback = BrowserAppLinks.fallbackAddress(intent.getStringExtra(BrowserAppLinks.FALLBACK_EXTRA))
-            if (fallback != null) { active?.let { load(it, fallback) }; true }
-            else { notice = "No app on this phone opens this link."; false }
-        } catch (_: SecurityException) { notice = "No app on this phone opens this link."; false }
+        return opened(tab, BrowserAppLinks.open(context, url))
     }
 
     /** Starts a download the user agreed to, through Android's download manager into Downloads. */
@@ -665,9 +696,6 @@ internal class BrowserRuntime private constructor(private val app: Application) 
         }
     }
 
-    /** Told where the page in the active tab has scrolled to, in dp. */
-    var scrollListener: ((Int) -> Unit)? = null
-
     /** A closed or crashed page never answers a sound check: end that round, and the tab no longer plays. */
     private fun pageGone(id: String) {
         BrowserMedia.forget(mediaKey(id))
@@ -676,8 +704,6 @@ internal class BrowserRuntime private constructor(private val app: Application) 
     }
 
     private fun configure(view: WebView, id: String) {
-        val density = view.resources.displayMetrics.density
-        view.setOnScrollChangeListener { _, _, y, _, _ -> if (id == active) scrollListener?.invoke((y / density).toInt()) }
         view.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -746,7 +772,7 @@ internal class BrowserRuntime private constructor(private val app: Application) 
     /** Shows [next] unless another question is open; a question is never replaced while the user may be tapping it. */
     private fun offer(next: Ask): Boolean {
         val shown = BrowserRules.nextQuestion(ask, next)
-        if (shown == null) { notice = "Answer the open question first, then try again."; return false }
+        if (shown == null) { notice = ANSWER_FIRST; return false }
         ask = shown
         return true
     }
@@ -914,16 +940,19 @@ internal class BrowserRuntime private constructor(private val app: Application) 
 
     private inner class PageClient(private val id: String) : WebViewClient() {
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+            val target = BrowserRules.classify(request.url.toString())
+            if (target is BrowserRules.Target.App) { appLink(id, target.url, request.hasGesture(), frame = !request.isForMainFrame); return true }
             if (!request.isForMainFrame) return false
-            return when (val target = BrowserRules.classify(request.url.toString())) {
+            if (id == active && inFront && ask == null) {
+                val url = request.url.toString()
+                val from = pages[openers[id] ?: id]?.url
+                if (BrowserRules.mapForApp(url, from, request.hasGesture(), isPrivate(id)) && BrowserAppLinks.openMap(app, url)) { leaveEmptyPopUp(id); return true }
+            }
+            openers.remove(id)
+            return when (target) {
                 is BrowserRules.Target.Load -> { navigating[id] = target.url; false }
                 is BrowserRules.Target.Insecure -> { showInsecure(id, target.url); true }
-                is BrowserRules.Target.App -> {
-                    // A page can only offer another app after a tap, and the user still has to agree.
-                    if (request.hasGesture() && id == active) offer(Ask.OpenApp(id, target.url))
-                    else if (id == active) notice = "Raticode's browser stopped this page from opening another app."
-                    true
-                }
+                is BrowserRules.Target.App -> true
                 is BrowserRules.Target.Blocked -> { if (id == active) notice = target.reason; true }
             }
         }
@@ -1006,6 +1035,7 @@ internal class BrowserRuntime private constructor(private val app: Application) 
         override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message): Boolean {
             if (!isUserGesture) { if (id == active) notice = "Raticode's browser blocked a pop-up this page opened by itself."; return false }
             val tab = newTab(private = isPrivate(id)) ?: return false
+            openers[tab] = id
             val child = create(tab)
             (resultMsg.obj as? WebView.WebViewTransport)?.webView = child
             resultMsg.sendToTarget()

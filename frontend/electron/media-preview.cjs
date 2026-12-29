@@ -19,6 +19,9 @@ const UNDRAWABLE_MEDIA = new Set([".heic", ".heif", ".tif", ".tiff", ".3gp"]);
 // An SVG is drawn in an <img>, which never runs its scripts. This header keeps it inert
 // however else the URL is loaded: no scripts, no requests, a sandboxed document.
 const SVG_POLICY = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+// A page drawn as a thumbnail (file-thumbnails.cjs) shows only what is inside the file.
+const PAGE_POLICY = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'; sandbox";
+const POLICIES = { "image/svg+xml": SVG_POLICY, "text/html": PAGE_POLICY };
 
 function isUndrawableMedia(targetPath) {
   return UNDRAWABLE_MEDIA.has(path.extname(String(targetPath || "")).toLowerCase());
@@ -41,14 +44,23 @@ function byteRange(value, size) {
   return { start, end };
 }
 
+// Windows gives Python and Node different widths of the same volume number, so only the part
+// both have is compared there.
+function sameFile(stat, { dev, ino }, platform = process.platform) {
+  const bits = platform === "win32" ? 32 : 64;
+  return BigInt.asUintN(bits, stat.dev) === BigInt.asUintN(bits, BigInt(dev)) && BigInt.asUintN(64, stat.ino) === BigInt.asUintN(64, BigInt(ino));
+}
+
 function createMediaPreviews() {
   const previews = new Map();
   return {
-    open(targetPath, ownerId) {
-      const mimeType = MEDIA_TYPES[path.extname(targetPath).toLowerCase()];
+    // [mimeType] serves a type the window has no media preview for, and [identity] is the
+    // device and inode the caller already checked, so no other file is served in its place.
+    open(targetPath, ownerId, { mimeType = MEDIA_TYPES[path.extname(targetPath).toLowerCase()], identity = null } = {}) {
       if (!mimeType) throw new Error("This file type does not have a media preview.");
-      const stat = fs.lstatSync(targetPath);
+      const stat = fs.lstatSync(targetPath, { bigint: true });
       if (!stat.isFile()) throw new Error("Media previews require an ordinary file.");
+      if (identity && !sameFile(stat, identity)) throw new Error("Media file changed.");
       const id = crypto.randomUUID();
       previews.set(id, { targetPath, mimeType, ownerId, dev: stat.dev, ino: stat.ino });
       return { id, url: `raticode-media://preview/${id}`, mimeType };
@@ -67,12 +79,14 @@ function createMediaPreviews() {
       let handle;
       try {
         handle = await fs.promises.open(preview.targetPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
-        const stat = await handle.stat();
+        const stat = await handle.stat({ bigint: true });
         if (!stat.isFile() || stat.dev !== preview.dev || stat.ino !== preview.ino) throw new Error("Media file changed.");
+        const size = Number(stat.size);
+        if (!Number.isSafeInteger(size)) throw new Error("Media file is too large.");
         const headers = { "Content-Type": preview.mimeType, "Accept-Ranges": "bytes", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
-        if (preview.mimeType === "image/svg+xml") headers["Content-Security-Policy"] = SVG_POLICY;
+        if (POLICIES[preview.mimeType]) headers["Content-Security-Policy"] = POLICIES[preview.mimeType];
         let range;
-        try { range = byteRange(request.headers.get("range"), stat.size); }
+        try { range = byteRange(request.headers.get("range"), size); }
         catch {
           await handle.close(); handle = null;
           return new Response(null, { status: 416, headers: { ...headers, "Content-Range": `bytes */${stat.size}` } });

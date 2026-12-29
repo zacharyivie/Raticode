@@ -4,7 +4,9 @@ import android.app.Application
 import dev.raticode.mobile.data.OpenedFiles
 import android.os.Build
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
 import androidx.compose.runtime.*
+import kotlinx.coroutines.ensureActive
 import dev.raticode.mobile.protocol.*
 import dev.raticode.mobile.protocol.v2.MobileCapabilities
 import org.json.JSONArray
@@ -21,13 +23,31 @@ class LiveClient(app: Application,
     private val connectFactory: (DeviceStore, JSONObject, DeviceInvitation?, DeviceEndpoint, (java.net.Socket) -> Unit, (String) -> Unit) -> DeviceConnection =
         { store, state, invitation, target, bind, status -> DeviceConnection(store, state, invitation, bind, status, target = target) }
 ) : AndroidViewModel(app) {
+    internal val phoneTools = PhoneTools(app, viewModelScope)
     private val store = DeviceStore(app)
-    private val transfers = FileTransfers(store)
+    /** How much of this phone Raticode's files may fill, and what fills it. */
+    val storage = PhoneStorage(app, store.streamCache, store::storedBytes)
+    private val transfers = FileTransfers(store) { storage.limit }
     private val imports = dev.raticode.mobile.data.DocumentImport(app.contentResolver)
     private val exportOccupied = java.util.concurrent.atomic.AtomicBoolean()
-    var files by mutableStateOf<List<LiveFile>>(emptyList()); private set
-    data class LiveFile(val id: String, val thread: String, val name: String, val state: String, val direction: String, val bytes: Long, val size: Long)
+    /** The files the journal knows: this phone's uploads, and downloads through file events. */
+    private var storedFiles by mutableStateOf<List<LiveFile>>(emptyList())
+    /** Every file this phone can show. One read through a file stream stands in for its stored entry. */
+    val files by derivedStateOf { if (streamed.files.isEmpty()) storedFiles else storedFiles.filter { it.id !in streamed.files } + streamed.files.values }
+    /** [streamed] files are read from the desktop as needed ([StreamedFiles]); the phone holds no whole copy. */
+    data class LiveFile(val id: String, val thread: String, val name: String, val state: String, val direction: String, val bytes: Long, val size: Long,
+                        val streamed: Boolean = false)
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    /** Where file streams connect: set with each session, so they use the route that just worked. */
+    @Volatile private var streamRoute: StreamRoute? = null
+    private val streamed = StreamedFiles(FileStreams { streamRoute }, store.streamCache, main)
+    /** Whether files of any size open straight from the desktop, with thumbnails that need no download. */
+    val fileStreams get() = streamed.on
+    /** Whether [id] is read from the desktop as needed instead of from a copy on this phone. */
+    fun streams(id: String) = streamed.holds(id)
+    /** How much of each file being saved or opened elsewhere has arrived. */
+    val copying get() = streamed.copying
+    private val offersChecked = HashSet<String>()
     private val commands = LinkedBlockingQueue<() -> Unit>(256)
     private val pendingDrafts = java.util.concurrent.ConcurrentHashMap<String, String>()
     var sending by mutableStateOf(false); private set
@@ -207,8 +227,10 @@ class LiveClient(app: Application,
     private var mediaChecked = false
     private val imageQueue = java.util.concurrent.ConcurrentLinkedQueue<String>()
     private val imageRequested = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
-    /** Previews of pictures and videos Rem sent, by file ID. Made on this phone from the verified download; memory only. */
-    var mediaPreviews by mutableStateOf<Map<String, MediaPreview>>(emptyMap()); private set
+    /** Previews of pictures and videos stored on this phone, by file ID; memory only. */
+    private var storedPreviews by mutableStateOf<Map<String, MediaPreview>>(emptyMap())
+    /** Previews by file ID: the ones made on this phone, and the desktop's thumbnails of streamed files. */
+    val mediaPreviews by derivedStateOf { storedPreviews + streamed.previews }
     private val mediaRequested = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
     private val mediaDownloads = java.util.Collections.synchronizedSet(HashSet<String>())
     private val mediaWorker = java.util.concurrent.Executors.newSingleThreadExecutor { Thread(it, "device-media-preview").apply { isDaemon = true } }
@@ -218,7 +240,8 @@ class LiveClient(app: Application,
     data class LinkFetch(val key: String, val name: String, val fileId: String? = null, val error: String? = null)
     var linkFetch by mutableStateOf<LinkFetch?>(null); private set
     /** Downloads holding linked files, by link key ([ChatLinks.KEY] and the link as written), once the desktop offered them. */
-    var linkCopies by mutableStateOf<Map<String, String>>(emptyMap()); private set
+    private var storedLinks by mutableStateOf<Map<String, String>>(emptyMap())
+    val linkCopies by derivedStateOf { storedLinks + streamed.links }
     /** Link keys the desktop refused to send when fetched without a tap; their tiles open the usual sheet, which says why. */
     var linkRefusals by mutableStateOf<Set<String>>(emptySet()); private set
     /** Whether this desktop sends the file behind a tapped file link. */
@@ -226,11 +249,14 @@ class LiveClient(app: Application,
     /** Whether this desktop offers any Rem chat attachment on request (`rem.attachment`). */
     var attachmentFiles by mutableStateOf(false); private set
     /** Downloads holding Rem chat attachments fetched from the desktop, by attachment ID. */
-    var attachmentCopies by mutableStateOf<Map<String, String>>(emptyMap()); private set
+    private var storedAttachments by mutableStateOf<Map<String, String>>(emptyMap())
+    val attachmentCopies by derivedStateOf { storedAttachments + streamed.attachments }
     /** Attachment fetches asked for or refused this session, by attachment ID. */
     var attachmentFetches by mutableStateOf<Map<String, RemAttachments.Fetch>>(emptyMap()); private set
     // Pictures and videos fetched once without a tap this session, so an evicted copy isn't fetched again and again.
     private val attachmentAuto = java.util.Collections.synchronizedSet(HashSet<String>())
+    /** Attachments asked for without a tap while the computer couldn't be reached; asked for again once it can. */
+    private val attachmentsOffline = HashSet<String>()
     // Fetches asked for before this connection's overview said the desktop takes them; sent once it does.
     private val attachmentWaiting = java.util.concurrent.ConcurrentHashMap<String, Pair<String, RemFile>>()
     /**
@@ -338,6 +364,9 @@ class LiveClient(app: Application,
     /** The desktop pushes RT Computer Use's state and takes live voice from this phone (overview `computer_live`). */
     var desktopComputerLive by mutableStateOf(false); private set
     internal val computerRequests = ComputerRemote.Requests()
+    /** The banner's line shows RT Computer Use's error only while it's new; then the line goes back to what Rem is doing. */
+    var computerErrorNew by mutableStateOf(false); private set
+    private val computerErrorSeen = Runnable { computerErrorNew = false }
     /** Live records waiting for the sync thread: they skip the journal and go out on its next pass. */
     private val liveOut = LinkedBlockingQueue<JSONObject>(64)
     /** The `live.watch` last sent and the connection it went on; a new connection sends it again. */
@@ -352,7 +381,28 @@ class LiveClient(app: Application,
     @Volatile private var micStream: ComputerLive.MicStream? = null
     private var micSourceWatch: ComputerLive.VoiceSourceWatch? = null
     private var latestComputer: ComputerRemote.View? = null
-    private val liveCallbacks = HashMap<String, (Boolean) -> Unit>()
+    private val liveCallbacks = HashMap<String, (Boolean, String) -> Unit>()
+    /** This phone listens for the computer's wake word whenever live voice isn't using its microphone. Main thread. */
+    var computerWakeOn by mutableStateOf(false); private set
+    /** The computer's wake word as it last said it; empty when it's off there or never told. */
+    var computerWakeWord by mutableStateOf(WakePrefs.word(app)); private set
+    /** Read RT Computer Use's updates aloud while this phone listens or talks. */
+    var computerReadUpdates by mutableStateOf(WakePrefs.readUpdates(app)); private set
+    var computerHeadsetMic by mutableStateOf(WakePrefs.headsetMic(app)); private set
+    /** A phone call or another app has the microphone. */
+    var computerMicSilenced by mutableStateOf(false); private set
+    /** What hears the wake word; tests replace it. */
+    internal var wakeSpotterFor: (String) -> WakeSpotter = { SherpaWakeSpotter(app, it) }
+    internal var stopSpotterFor: () -> WakeSpotter = { SherpaWakeSpotter(app, mapOf(WakeSpotter.STOP to "stop")) }
+    @Volatile private var wakeEar: WakeEar? = null
+    /** Live voice is muted: the wake word and "unmute" are heard here instead of sending the sound. */
+    @Volatile private var micMuted = false
+    private var muteAfter = 0L
+    /** Failed starts of the microphone since it last gave sound. */
+    @Volatile private var micRetries = 0
+    private val computerUpdates = UpdateReader()
+    private val computerAudio by lazy { ComputerAudio(app) }
+    private var stopWatchingHeadsets: (() -> Unit)? = null
     private var nextMicCheck = 0L
     /** Whether the desktop lists its computers; null until its overview answers. */
     var desktopComputers by mutableStateOf<Boolean?>(null); private set
@@ -447,6 +497,7 @@ class LiveClient(app: Application,
             catch (failure: Exception) { publishStatus(loadFailureGuidance(failure), "error"); locked = true }
             main.post { loaded = true }
             OpenedFiles.cleanup(getApplication<Application>().cacheDir)
+            streamed.prune()
             dev.raticode.mobile.data.CameraCaptures.cleanup(getApplication<Application>().cacheDir)
             dev.raticode.mobile.data.HandoffFiles.cleanup(getApplication<Application>().cacheDir)
             if (!locked) try { recoverImports(); transfers.cleanup(saved) }
@@ -525,7 +576,7 @@ class LiveClient(app: Application,
         return true
     }
     private fun recoverImports() {
-        val next = JSONObject(saved.toString())
+        val next = JournalJson.copy(saved)
         if (transfers.recoverImports(next)) { store.save(next); saved = next }
     }
     private var draftSaveError: String? = null
@@ -533,7 +584,7 @@ class LiveClient(app: Application,
         if (pendingDrafts.isEmpty()) return true
         if (locked) return false
         val changes = pendingDrafts.toMap()
-        val next = JSONObject(saved.toString())
+        val next = JournalJson.copy(saved)
         val drafts = next.optJSONObject("drafts") ?: JSONObject()
         changes.forEach { (thread, text) -> drafts.put(thread, text) }
         next.put("drafts", drafts)
@@ -564,7 +615,7 @@ class LiveClient(app: Application,
             check(!saved.has("peer"))
             if (saved.optJSONObject("pending_peer")?.optString("responder_spki_sha256") != invite.pin) {
                 // Addresses entered for another desktop do not carry over; the Tailscale switch does.
-                val next = JSONObject(saved.toString()).apply { remove("lan_override"); optJSONObject("tailscale")?.remove("endpoint") }
+                val next = JournalJson.copy(saved).apply { remove("lan_override"); optJSONObject("tailscale")?.remove("endpoint") }
                 store.save(next); saved = next
             }
             connectNow(invite)
@@ -604,7 +655,20 @@ class LiveClient(app: Application,
     fun background() {
         enqueue { onScreen = false; saveTimes.summary(android.os.SystemClock.elapsedRealtime())?.let { notePhone("info", it) } }
         runCatching { viewWriter.execute(::flushViews) }
-        if (!backgroundEnabled && !voiceActive && !shareActive && replyUntil == 0L) disconnect()
+        if (!backgroundEnabled && !voiceActive && !shareActive && !micActive && replyUntil == 0L) {
+            if (phoneTools.picking) disconnectAfterPicker() else disconnect()
+        }
+    }
+    // The picker can temporarily cover either voice mode or the app. Its review expires in 55 seconds.
+    private fun disconnectAfterPicker() {
+        main.postDelayed({ enqueue(::leaveIfUnused) }, 60_000)
+    }
+    /** Sync thread: disconnects unless the app is on screen or something in the background still needs the link. */
+    private fun leaveIfUnused() {
+        if (onScreen || backgroundEnabled || voiceActive || shareActive || micActive || replyUntil != 0L) return
+        if (phoneTools.picking) return disconnectAfterPicker()
+        reconnect = false; connection?.close(); connection = null; main.post { connected = false }
+        publishStatus("Disconnected. Pairing is retained.")
     }
     @Volatile private var voiceActive = false
     /**
@@ -616,9 +680,7 @@ class LiveClient(app: Application,
     fun voiceStop() {
         voiceActive = false
         enqueue {
-            if (onScreen || backgroundEnabled || voiceActive || shareActive || replyUntil != 0L) return@enqueue
-            reconnect = false; connection?.close(); connection = null; main.post { connected = false }
-            publishStatus("Disconnected. Pairing is retained.")
+            leaveIfUnused()
         }
     }
     @Volatile private var shareActive = false
@@ -631,15 +693,13 @@ class LiveClient(app: Application,
     fun shareStop() {
         shareActive = false
         enqueue {
-            if (onScreen || backgroundEnabled || voiceActive || shareActive || replyUntil != 0L) return@enqueue
-            reconnect = false; connection?.close(); connection = null; main.post { connected = false }
-            publishStatus("Disconnected. Pairing is retained.")
+            leaveIfUnused()
         }
     }
     /** The chat currently on screen, or null on any other page. */
     fun viewThread(thread: String?) { enqueue { viewingThread = thread; markViewed() } }
     private fun markViewed() {
-        val next = JSONObject(saved.toString())
+        val next = JournalJson.copy(saved)
         val viewed = viewingThread?.takeIf { userSees }
         val before = readMark(next, viewed)
         if (ThreadActivity.markRead(next, viewed)) { store.save(next); saved = next; publish(); sendViewedRead(viewed, before) }
@@ -665,7 +725,7 @@ class LiveClient(app: Application,
         }
         enqueue {
             check(saved.has("peer") || saved.has("pending_peer"))
-            val next = JSONObject(saved.toString()).put("lan_override", endpoint)
+            val next = JournalJson.copy(saved).put("lan_override", endpoint)
             store.save(next); saved = next; publish()
             // Reconnect to the address the user just entered, even if another one works.
             connection?.close(); connection = null; main.post { connected = false }
@@ -676,7 +736,7 @@ class LiveClient(app: Application,
     fun setTailscale(enabled: Boolean) { enqueue {
         if (locked) return@enqueue
         val settings = JSONObject((saved.optJSONObject("tailscale") ?: JSONObject()).toString()).put("enabled", enabled)
-        val next = JSONObject(saved.toString()).put("tailscale", settings)
+        val next = JournalJson.copy(saved).put("tailscale", settings)
         // Same save: a queued request for the Tailscale address must not outlive the switch.
         val dropped = !enabled && DeviceRoutes.dropTailnetRequests(next)
         store.save(next); saved = next; publish()
@@ -700,7 +760,7 @@ class LiveClient(app: Application,
             if (locked) return@enqueue
             val settings = JSONObject((saved.optJSONObject("tailscale") ?: JSONObject()).toString())
                 .put("enabled", true).put("endpoint", endpoint.json())
-            val next = JSONObject(saved.toString()).put("tailscale", settings)
+            val next = JournalJson.copy(saved).put("tailscale", settings)
             store.save(next); saved = next; publish()
             // Use the new address now unless a direct Wi-Fi session is already working.
             if (connection?.route != DevicePath.WIFI.label) { connection?.close(); connection = null; main.post { connected = false } }
@@ -710,7 +770,7 @@ class LiveClient(app: Application,
     fun clearTailscaleAddress() { enqueue {
         if (locked) return@enqueue
         val settings = saved.optJSONObject("tailscale") ?: return@enqueue
-        val next = JSONObject(saved.toString()).put("tailscale", JSONObject(settings.toString()).apply { remove("endpoint") })
+        val next = JournalJson.copy(saved).put("tailscale", JSONObject(settings.toString()).apply { remove("endpoint") })
         store.save(next); saved = next; publish()
     } }
     private fun lanEndpoint(): JSONObject? = saved.optJSONObject("lan_override") ?:
@@ -734,28 +794,29 @@ class LiveClient(app: Application,
         enqueue { reconnect = false; connection?.close(); connection = null; main.post { connected = false; cantConnect = false }; publishStatus("Disconnected. Pairing is retained.") }
     }
     fun reset() { phoneCopyRequests.clear(); phoneCopies = emptySet(); imports.cancel(); importOccupied.set(false); reconnect = false; activeCandidate?.close(); connection?.close(); enqueue {
-        reconnect = false; connection?.close(); connection = null; pendingDrafts.clear(); transfers.release()
+        reconnect = false; connection?.close(); connection = null; pendingDrafts.clear(); transfers.release(); streamRoute = null
         // The kept screens are the old desktop's; store.reset deletes their file.
         savedBodies.clear(); viewsDirty.set(false); desktopAllowed = false
         remSends.clear()
-        main.post { desktopViews = emptyMap(); savedViewAt = emptyMap(); desktopControl = false; computerRequests.clear(); remUnsent = emptyMap() }
+        main.post { clearConversationPages(); desktopViews = emptyMap(); savedViewAt = emptyMap(); desktopControl = false; computerRequests.clear(); remUnsent = emptyMap() }
+        main.post { if (micActive) stopComputerListening(); computerWakeWord = ""; WakePrefs.clear(getApplication()); computerReadUpdates = false; computerHeadsetMic = true }
         store.reset(); saved = store.load(); store.save(saved); locked = false
         OpenedFiles.cleanup(getApplication<Application>().cacheDir, keepMillis = 0); OpenedFiles.handedOut.clear()
         dev.raticode.mobile.data.CameraCaptures.cleanup(getApplication<Application>().cacheDir, keepMillis = 0)
         featureWaiting.clear(); linkFiles.clear(); linkAuto.clear(); linkDownloads.clear(); awaitingLink = null; awaitingExplorer = null; explorerWaiting = null; mediaRequested.clear(); mediaDownloads.clear(); attachmentAuto.clear(); attachmentWaiting.clear()
         main.post { attachmentFetches = emptyMap() }
-        alertReplies.clear(); RemNotifications.clear(getApplication())
+        alertReplies.clear(); RemNotifications.clearAll(getApplication())
         // Run a workflow's remembered inputs and direct-share shortcuts name the old desktop's workflows.
         dev.raticode.mobile.share.WorkflowShareStore.clear(getApplication()); main.post { dev.raticode.mobile.share.WorkflowShareInbox.clear() }
         progressRuns = emptyList(); progressFresh = 0; TaskNotification.clear(getApplication())
-        publish(); main.post { connected = false; cantConnect = false; linkFetch = null; linkCopies = emptyMap(); linkRefusals = emptySet(); mediaPreviews = emptyMap() }; publishStatus("Local pairing deleted. Also revoke this phone on desktop.")
+        publish(); main.post { connected = false; cantConnect = false; linkFetch = null; storedLinks = emptyMap(); linkRefusals = emptySet(); storedPreviews = emptyMap(); offersChecked.clear(); streamed.forget() }; publishStatus("Local pairing deleted. Also revoke this phone on desktop.")
     } }
     private fun connectNow(invite: DeviceInvitation?) {
         check(!stopped && !locked)
         check(Build.VERSION.SDK_INT >= 29) { "Android 10 required for TLS 1.3" }
         // The outbox is resent below; never resend a Tailscale address request with the switch off.
         if (!DeviceRoutes.tailscaleEnabled(saved)) {
-            val next = JSONObject(saved.toString())
+            val next = JournalJson.copy(saved)
             if (DeviceRoutes.dropTailnetRequests(next)) { store.save(next); saved = next }
         }
         // This desktop may be older than the last one; ask what it supports before polling workflows again.
@@ -763,7 +824,7 @@ class LiveClient(app: Application,
         explorerKnown = false; logRequest = null; kanbanKnown = false; nextSelfWork = 0
         // A new connection may reach an updated desktop: ask for approvals with options and next steps again.
         approvalAsk = 2
-        JSONObject(saved.toString()).let { next ->
+        JournalJson.copy(saved).let { next ->
             // An open still waiting for its answer is asked again once the desktop says it takes it.
             val explorerDropped = FileExplorer.dropQueued(next)
             if (explorerDropped) explorerFetch?.takeIf { it.fileId == null && it.error == null && it.key == awaitingExplorer }?.let { explorerWaiting = it }
@@ -786,6 +847,9 @@ class LiveClient(app: Application,
                 activeCandidate = current
                 publish()
                 current.establish()
+                val peer = saved.getJSONObject("peer")
+                streamRoute = StreamRoute(target, bind, store.identity(saved), peer.getString("responder_spki_sha256").chunked(2).map { it.toInt(16).toByte() }.toByteArray(),
+                    saved.getString("device_id"), peer.getString("responder_id"))
                 return current
             } catch (failure: Exception) {
                 current?.close(); activeCandidate = null
@@ -831,6 +895,8 @@ class LiveClient(app: Application,
         main.post {
             val rems = desktopViews[Rems.READ] as? RemsSettings
             if (rems?.supportsPictureParts == true) desktopViews = desktopViews + (Rems.READ to rems.copy(supportsPictureParts = false))
+            streamed.connected()
+            attachmentAuto.removeAll(attachmentsOffline); attachmentsOffline.clear()
             connected = true; cantConnect = false; route = candidate.route; workflows = null; workflowRuns = null; workflowTriggers = null; workflowTriggerApproval = null; workflowFailures = null; workflowTests = null; runFailure = null; sourceControl = null; sourceControlHistory = null; fileExplorer = null
             developerLogSupported = null; desktopBrowser = null; desktopPosts = null; desktopComputerUse = null; desktopComputerLive = false; kanban = null; kanbanParticipants = null; kanbanComments = null }
         notePhone("info", "Connected to desktop over ${candidate.route}")
@@ -885,8 +951,30 @@ class LiveClient(app: Application,
         store.save(next); saved = next; publish()
         publishStatus("Completed history cleared on this phone. Pending requests and replay protection are retained.")
     } }
-    fun removeFile(id: String) { enqueue {
-        val next = JSONObject(saved.toString())
+    /** Reads what Raticode keeps on this phone, after [change] when there is one, away from the main thread. */
+    private fun withStorage(onReady: (PhoneStorage.Use) -> Unit, change: () -> Unit = {}) = streamed.aside {
+        change()
+        val use = storage.use()
+        main.post { onReady(use) }
+    }
+    fun readStorage(onReady: (PhoneStorage.Use) -> Unit) = withStorage(onReady)
+    fun limitStorage(bytes: Long, onReady: (PhoneStorage.Use) -> Unit) = withStorage(onReady) { storage.limit(bytes) }
+    fun removePreviews(onReady: (PhoneStorage.Use) -> Unit) = withStorage(onReady, storage::removePreviews)
+    fun removeOpened(onReady: (PhoneStorage.Use) -> Unit) = withStorage(onReady, storage::removeOpened)
+    /** Removes what is kept of the streamed files [keys], and the whole [files] no queued request needs. */
+    fun removeStored(keys: List<String>, files: List<String>, onReady: (PhoneStorage.Use) -> Unit) {
+        if (files.isEmpty()) return withStorage(onReady) { storage.remove(keys) }
+        enqueue {
+            val next = JournalJson.copy(saved)
+            val (needed, free) = files.partition { LiveJournal.referencesFile(next, it) }
+            free.forEach { transfers.remove(next, it) }
+            store.save(next); saved = next; publish(); transfers.cleanup(saved)
+            if (needed.isNotEmpty()) publishStatus("Kept ${needed.size} files that a message still waiting to be sent needs.")
+            withStorage(onReady) { storage.remove(keys) }
+        }
+    }
+    fun removeFile(id: String) { if (streamed.holds(id)) streamed.removeCopy(id) else enqueue {
+        val next = JournalJson.copy(saved)
         transfers.remove(next, id)
         store.save(next); saved = next; publish(); transfers.cleanup(saved)
         publishStatus("File removed from this phone. Exported copies and desktop files are unchanged.")
@@ -926,10 +1014,10 @@ class LiveClient(app: Application,
                     }
                     recoverImports()
                     val id = java.util.UUID.randomUUID().toString()
-                    val reservation = JSONObject(saved.toString())
+                    val reservation = JournalJson.copy(saved)
                     transfers.reserveImport(reservation, id)
                     store.save(reservation); saved = reservation; importedId = id
-                    val next = JSONObject(saved.toString())
+                    val next = JournalJson.copy(saved)
                     transfers.expire(next)
                     val offer = transfers.offer(next, thread, prepared.name, prepared.bytes, id)
                     transfers.finishImport(next, id)
@@ -957,14 +1045,14 @@ class LiveClient(app: Application,
     fun cancelFile(id: String) { enqueue {
         val file = saved.optJSONObject("files")?.optJSONObject(id) ?: return@enqueue
         if (file.getString("direction") == "upload" && file.getString("state") !in setOf("offered", "receiving")) return@enqueue
-        val next = JSONObject(saved.toString())
+        val next = JournalJson.copy(saved)
         UploadQueue.cancel(next, id)
         val (queued, event) = LiveJournal.prepare(next, "file.cancel", file.getString("thread"), JSONObject().put("file_id", id))
         val advanced = advance(queued)
         store.save(advanced.state); saved = advanced.state; publish(); transfers.cleanup(saved)
         connection?.send(event); advanced.finish()
     } }
-    fun exportFile(id: String, uri: android.net.Uri) { enqueue {
+    fun exportFile(id: String, uri: android.net.Uri) { if (streamed.holds(id)) exportStream(id, uri) else enqueue {
         if (!exportOccupied.compareAndSet(false, true)) { publishStatus("An export provider is still busy"); return@enqueue }
         val bytes = try { transfers.read(saved, id) } catch (error: Exception) { exportOccupied.set(false); throw error }
         Thread({
@@ -975,12 +1063,32 @@ class LiveClient(app: Application,
             finally { bytes.fill(0); exportOccupied.set(false) }
         }, "device-file-export").apply { isDaemon = true; start() }
     } }
+    private fun exportStream(id: String, uri: android.net.Uri) {
+        if (!exportOccupied.compareAndSet(false, true)) return publishStatus("An export provider is still busy")
+        Thread({
+            try {
+                streamed.copy(id) { _, fill -> getApplication<Application>().contentResolver.openOutputStream(uri, "wt")!!.use(fill) }
+                publishStatus("File exported to your chosen destination")
+            } catch (failure: Exception) { publishStatus((failure as? StreamRefused)?.detail ?: "File export failed") }
+            finally { exportOccupied.set(false) }
+        }, "device-file-export").apply { isDaemon = true; start() }
+    }
+    private fun openStream(id: String, onReady: (Result<java.io.File>) -> Unit) {
+        if (!exportOccupied.compareAndSet(false, true)) return publishStatus("Another file is still being saved or opened")
+        Thread({
+            val result = try { runCatching { streamed.copy(id) { name, fill -> OpenedFiles.write(getApplication<Application>().cacheDir, name, fill = fill) } } }
+                finally { exportOccupied.set(false) }
+            if (result.exceptionOrNull() !is CopyStopped) main.post { onReady(result) }
+        }, "device-file-open").apply { isDaemon = true; start() }
+    }
+    /** Stops getting a whole file for another app. */
+    fun stopCopy(id: String) = streamed.stopCopy(id)
     /**
      * Writes an authenticated copy of a downloaded file for another app to open. The copy
      * stays in this app's cache, is shared only through the viewer's read grant and is
      * deleted after [OpenedFiles.KEEP_MILLIS] or on reset.
      */
-    fun openFile(id: String, onReady: (Result<java.io.File>) -> Unit) { enqueue {
+    fun openFile(id: String, onReady: (Result<java.io.File>) -> Unit) { if (streamed.holds(id)) openStream(id, onReady) else enqueue {
         if (!exportOccupied.compareAndSet(false, true)) { publishStatus("Another file is still being saved or opened"); return@enqueue }
         val prepared = runCatching {
             val name = saved.getJSONObject("files").getJSONObject(id).getString("name")
@@ -994,9 +1102,8 @@ class LiveClient(app: Application,
         }, "device-file-open").apply { isDaemon = true; start() }
     } }
     private fun pumpUpload() {
-        val before = saved.toString()
-        val advanced = advance(JSONObject(before))
-        if (advanced.events.isEmpty() && advanced.after.isEmpty() && advanced.state.toString() == before) return
+        val advanced = advance(JournalJson.copy(saved))
+        if (advanced.events.isEmpty() && advanced.after.isEmpty() && JournalJson.text(advanced.state) == JournalJson.text(saved)) return
         store.save(advanced.state); saved = advanced.state; publish(); transfers.cleanup(saved)
         advanced.finish()
     }
@@ -1059,7 +1166,7 @@ class LiveClient(app: Application,
      */
     fun editRemHeld(onReturned: (RemHeld) -> Unit) { enqueue {
         val held = saved.optJSONObject(HeldSends.KEY) ?: return@enqueue
-        val next = JSONObject(saved.toString()).apply { remove(HeldSends.KEY) }
+        val next = JournalJson.copy(saved).apply { remove(HeldSends.KEY) }
         store.save(next); saved = next; publish()
         val shown = RemHeld(held.getString("text"), HeldSends.ids(held), held.optJSONObject("reply")?.let(::referenceOf),
             RemRich.Edit.of(held.optJSONObject("edit")))
@@ -1127,7 +1234,7 @@ class LiveClient(app: Application,
         val chosen = threads.distinct().filter { known[it]?.let { t -> t.optBoolean("can_manage") && !t.optBoolean("delete_pending") } == true }
         // Reading, unreading and archiving show here at once; archiving marks a thread read.
         if (action in setOf("read", "unread", "archive")) {
-            val next = JSONObject(saved.toString())
+            val next = JournalJson.copy(saved)
             if (ThreadActivity.setRead(next, chosen, read = action != "unread")) { store.save(next); saved = next; publish() }
         }
         if (action in setOf("read", "unread") && !features.threadRead) return
@@ -1254,7 +1361,8 @@ class LiveClient(app: Application,
         // RT Computer Use's remote: an approval waits only two minutes on the computer, so ask on any screen while the app shows.
         // A desktop with the live channel pushes the card's state instead; it is asked once per connection with live.watch.
         if (features.computerLive && desktopAllowed) {
-            val want = userSees to (userSees && previewShown)
+            // While this phone listens or talks with the screen off, it still follows live voice and reads updates aloud.
+            val want = (userSees || micActive) to (userSees && previewShown)
             val current = connection
             val sent = watchSent
             if (current != null && (sent?.first !== current || sent.second != want)) {
@@ -1382,7 +1490,7 @@ class LiveClient(app: Application,
     fun clearRunFailure() { runFailure = null }
     internal fun discardRemPicture(request: String) {
         enqueue {
-            val next = JSONObject(saved.toString())
+            val next = JournalJson.copy(saved)
             if (RemPictureDraft.remove(next, request)) { store.save(next); saved = next; publish() }
         }
     }
@@ -1489,20 +1597,22 @@ class LiveClient(app: Application,
 
     fun desktopAction(op: String, params: JSONObject) = desktopAction(op, params, null)
 
-    /** Main thread. A tap on the card as a `live.control`, sent at once; [onResult] gets whether the computer did it. */
-    private fun sendLiveControl(params: JSONObject, onResult: (Boolean) -> Unit = {}): Boolean {
+    /** Main thread. A tap on the card as a `live.control`, sent at once; [onResult] gets whether the computer did it, and why not. */
+    private fun sendLiveControl(params: JSONObject, onResult: (Boolean, String) -> Unit = { _, _ -> }): Boolean {
         val id = java.util.UUID.randomUUID().toString()
-        if (!computerRequests.start(id, params)) { onResult(false); return false }
+        if (!computerRequests.start(id, params)) { onResult(false, COMPUTER_BUSY); return false }
         val record = try { ComputerLive.control(id, params, latestComputer?.session.orEmpty()) }
-            catch (_: Exception) { computerRequests.finish(id, false); onResult(false); return false }
-        liveCallbacks[id] = onResult
+            catch (_: Exception) { computerRequests.finish(id, false); onResult(false, ""); return false }
+        val stopping = params.optString("control") == "stop"
+        if (stopping) computerUpdates.stopping(true)
+        liveCallbacks[id] = { ok, detail -> if (stopping && !ok) computerUpdates.stopping(false); onResult(ok, detail) }
         desktopErrors = desktopErrors - ComputerRemote.STATUS
         // No answer in time (the link dropped): the card takes taps again, and nothing is replayed later.
         main.postDelayed({
             liveCallbacks.remove(id)?.let { callback ->
                 computerRequests.finish(id, false)
-                desktopErrors = desktopErrors + (ComputerRemote.STATUS to "Your computer didn't answer. Check the connection and try again.")
-                callback(false)
+                showComputerError(COMPUTER_SILENT)
+                callback(false, COMPUTER_SILENT)
             }
         }, ComputerLive.RESULT_WAIT_MS)
         offerLive(record)
@@ -1519,11 +1629,45 @@ class LiveClient(app: Application,
     private fun sendLive() {
         while (true) {
             val record = liveOut.poll() ?: return
+            if (micStream?.startsVoice(record) == true)
+                offerPhoneTools(record.getString("stream"), "microphone", null)
             connection?.send(record)
         }
     }
 
+    /** Sync thread: ahead of the message or audio, on this connection only. Never part of the outbox. */
+    private fun offerPhoneTools(turn: String, source: String, words: String?) {
+        val link = connection ?: return
+        if (!features.phoneTools || !desktopAllowed) return
+        main.post {
+            phoneTools.offer(turn, words, active = {
+                link === connection && desktopAllowed && !lockedByDesktop && !stopped &&
+                    (words != null || micStream?.stream == turn) && (userSees || voiceActive || phoneTools.picking)
+            }, send = { result ->
+                enqueue { if (link === connection && desktopAllowed) link.send(result) }
+            })
+        }
+        link.send(PhoneTool.ready(turn, source))
+    }
+
     private fun receiveLive(record: JSONObject) {
+        if (record.optString("type").startsWith("live.phone.")) {
+            val link = connection ?: return
+            if (!desktopAllowed || !features.phoneTools) return
+            val tool = PhoneTool.parse(record)
+            if (tool == null) {
+                PhoneTool.rejection(record)?.let { link.send(it) }
+                return
+            }
+            main.post {
+                if (link === connection && desktopAllowed && features.phoneTools) {
+                    phoneTools.receive(tool) { result ->
+                        enqueue { if (link === connection && desktopAllowed) link.send(result) }
+                    }
+                }
+            }
+            return
+        }
         val incoming = try { ComputerLive.parse(record) }
             catch (_: Exception) { notePhone("debug", "Dropped a ${record.optString("type").take(40)} from the desktop that this phone couldn't read"); return }
         when (incoming) {
@@ -1538,26 +1682,43 @@ class LiveClient(app: Application,
         }
     }
 
+    /** Main thread. The details keep [detail] until the next tap or session; the banner's line shows it for [ComputerRemote.ERROR_LINE_MS]. */
+    private fun showComputerError(detail: String) {
+        desktopErrors = desktopErrors + (ComputerRemote.STATUS to detail)
+        computerErrorNew = true
+        main.removeCallbacks(computerErrorSeen)
+        main.postDelayed(computerErrorSeen, ComputerRemote.ERROR_LINE_MS)
+    }
+
     private fun applyComputerState(view: ComputerRemote.View) {
+        // An error already shown belongs to the session it came from, not to the next one.
+        if (!computerErrorNew && latestComputer?.session != view.session) desktopErrors = desktopErrors - ComputerRemote.STATUS
         latestComputer = view
         desktopViews = desktopViews + (ComputerRemote.STATUS to view)
-        when (computerMic) {
-            ComputerMicMode.VOICE -> if (micSourceWatch?.ended(view, android.os.SystemClock.elapsedRealtime()) == true) stopComputerMic(tellComputer = false)
-            ComputerMicMode.WAKE -> when {
-                view.wakeWord.isEmpty() -> stopComputerMic(tellComputer = false)
-                // The wake word started live voice from this phone's sound: send everything until it ends.
-                else -> micStream?.switchTo(if (view.phoneListening) "voice" else "wake")?.forEach(::offerLive)
-            }
-            else -> Unit
-        }
+        noteWakeWord(view)
+        val update = if (micActive) computerUpdates.next(view)?.also { computerAudio.tell(it, computerReadUpdates) } else null
+        val lost = update?.failed == true && !view.active
+        if (lost) showComputerError(update.words)
+        if (computerMic == ComputerMicMode.VOICE) followComputerVoice(lost)
+    }
+
+    /** The computer's wake word changed, was turned off or came back. Another state, such as its window being closed, says nothing about it. */
+    private fun noteWakeWord(view: ComputerRemote.View) {
+        if (view.wakeWord == computerWakeWord || (view.wakeWord.isEmpty() && !view.canStart)) return
+        computerWakeWord = view.wakeWord
+        WakePrefs.setWord(getApplication(), view.wakeWord)
+        if (!computerWakeOn) { if (onScreen) resumeComputerWake(); return }
+        // The microphone stays open: with the screen off, Android wouldn't let it start again.
+        val problem = if (view.wakeWord.isEmpty()) "The wake word was turned off on your computer, so this phone stopped listening." else wakeWordProblem(view.wakeWord)
+        if (problem == null) { wakeEar?.want(view.wakeWord); ComputerMicService.relabel(getApplication(), view.wakeWord) }
+        else { tellComputerProblem(problem); endMic() }
     }
 
     private fun liveResult(result: ComputerLive.Incoming.Result) {
         val callback = liveCallbacks.remove(result.id)
         computerRequests.finish(result.id, result.ok)
-        if (!result.ok && result.code != "ended") desktopErrors = desktopErrors + (ComputerRemote.STATUS to
-            result.detail.ifBlank { "Your computer couldn't do that. Try again." })
-        callback?.invoke(result.ok)
+        if (!result.ok && result.code != "ended") showComputerError(result.detail.ifBlank { "Your computer couldn't do that. Try again." })
+        callback?.invoke(result.ok, result.detail)
     }
 
     /** The card shows (true) or hides the computer's screen; the computer sends stills only while it shows. */
@@ -1568,79 +1729,261 @@ class LiveClient(app: Application,
     }
 
     /** Main thread, from a tap in the app with the microphone allowed: talk to Rem on the computer through this phone. */
-    fun startComputerVoice() = startComputerMic(ComputerRemote.voiceStart(), ComputerMicMode.VOICE)
-
-    /** Main thread, from a tap: the computer listens for its wake word in this phone's sound. */
-    fun startComputerWake() = startComputerMic(ComputerRemote.wakeStart(), ComputerMicMode.WAKE)
-
-    private fun startComputerMic(control: JSONObject, mode: ComputerMicMode) {
-        if (computerMic != ComputerMicMode.OFF || !features.computerLive || connection == null) return
-        val app = getApplication<Application>()
-        if (!ComputerMicService.permitted(app) || !ComputerMicService.start(app)) {
-            desktopErrors = desktopErrors + (ComputerRemote.STATUS to "Allow Raticode to use the microphone to talk to Rem from here.")
-            return
-        }
-        computerMic = ComputerMicMode.STARTING; micActive = true
-        // Record from the tap: what's said before the computer answers waits in memory (MicStream held) and is sent
-        // only once it took this phone as its microphone, so the first words aren't lost.
-        val stream = ComputerLive.MicStream(if (mode == ComputerMicMode.VOICE) "voice" else "wake", held = true)
-        micStream = stream
-        micRecorder = ComputerMicRecorder(onChunk = { pcm -> if (micStream === stream) stream.chunk(pcm).forEach(::offerLive) },
-            onFailed = { main.post {
-                if (micStream !== stream) return@post
-                stopComputerMic(tellComputer = true)
-                desktopErrors = desktopErrors + (ComputerRemote.STATUS to "This phone's microphone stopped. Try again.")
-            } }).also { it.start() }
-        val sent = sendLiveControl(control) { ok ->
-            if (micStream !== stream) {
-                // The microphone stopped before the computer answered: end what the tap started there.
-                if (ok && micStream == null) sendLiveControl(if (mode == ComputerMicMode.VOICE) ComputerRemote.voiceStop() else ComputerRemote.wakeStop())
-                return@sendLiveControl
-            }
-            if (!ok || computerMic != ComputerMicMode.STARTING) {
-                if (computerMic == ComputerMicMode.STARTING) endMic()
-                return@sendLiveControl
-            }
-            micSourceWatch = if (mode == ComputerMicMode.VOICE) ComputerLive.VoiceSourceWatch(android.os.SystemClock.elapsedRealtime()) else null
-            stream.release()
-            computerMic = mode
-        }
-        if (!sent && computerMic == ComputerMicMode.STARTING) endMic()
+    fun startComputerVoice() {
+        if (computerMic != ComputerMicMode.OFF || !features.computerLive || connection == null || !openMic("")) return
+        // Record from the tap: what's said before the computer answers waits in memory (MicStream held).
+        askForVoice(ComputerLive.MicStream(held = true), ComputerRemote.voiceStart())
     }
 
-    /** Main thread. Turns this phone's microphone off; [tellComputer] also ends live voice or wake listening there. */
-    fun stopComputerMic(tellComputer: Boolean) {
-        val mode = computerMic
-        if (mode == ComputerMicMode.OFF) return
-        if (tellComputer && connection != null) when (mode) {
-            ComputerMicMode.VOICE -> sendLiveControl(ComputerRemote.voiceStop())
-            ComputerMicMode.WAKE -> sendLiveControl(ComputerRemote.wakeStop())
-            else -> Unit
+    /**
+     * Main thread, from the app on screen: listen for the computer's wake word on this phone until [stopComputerListening],
+     * with the screen off and the app closed too, whether or not the computer is reachable now.
+     */
+    fun startComputerWake() {
+        val app = getApplication<Application>()
+        val word = computerWakeWord
+        if (word.isEmpty()) return showComputerError("Turn on the wake word on your computer first, in Settings > Developer > Feature Preview > RT Computer Use.")
+        wakeWordProblem(word)?.let { return showComputerError(it) }
+        if (computerMic == ComputerMicMode.OFF) {
+            if (!openMic(word)) return
+            computerMic = ComputerMicMode.WAKE
+        } else ComputerMicService.start(app, word)
+        computerWakeOn = true
+        WakePrefs.setOn(app, true)
+        wakeEar?.want(word)
+    }
+
+    private fun wakeWordProblem(word: String) = if (WakePieces.of(getApplication()).spell(word) != null) null
+        else "This phone can't listen for “$word”. On your computer, choose a wake word of at least ${WakePieces.MIN_LETTERS} letters from A to Z."
+
+    /** Main thread, as the app comes to the screen: listens again after a restart, if the user left it on. */
+    fun resumeComputerWake() {
+        val app = getApplication<Application>()
+        if (WakePrefs.on(app) && !computerWakeOn && paired && computerWakeWord.isNotEmpty() && ComputerMicService.permitted(app)) startComputerWake()
+    }
+
+    fun chooseReadUpdates(on: Boolean) {
+        computerReadUpdates = on; WakePrefs.setReadUpdates(getApplication(), on)
+        if (!on && micActive) computerAudio.quiet()
+    }
+
+    fun chooseHeadsetMic(on: Boolean) {
+        computerHeadsetMic = on; WakePrefs.setHeadsetMic(getApplication(), on)
+        if (micActive) startRecorder()
+    }
+
+    /** Opens the microphone with its notification. [word]: the wake word to listen for, or empty for live voice alone. */
+    private fun openMic(word: String): Boolean {
+        val app = getApplication<Application>()
+        if (!ComputerMicService.permitted(app) || !ComputerMicService.start(app, word)) {
+            showComputerError("Allow Raticode to use the microphone to talk to Rem from here.")
+            return false
         }
+        micActive = true; micMuted = false; computerMicSilenced = false; micRetries = 0
+        wakeEar = WakeEar { wakeSpotterFor(it) }
+        computerUpdates.clear(); latestComputer?.let(computerUpdates::next)
+        startRecorder()
+        stopWatchingHeadsets = computerAudio.watchHeadsets { if (micActive) startRecorder() }
+        return true
+    }
+
+    /** Records from the headset or the phone, whichever is there now; called again when that changes. */
+    private fun startRecorder() {
+        micRecorder?.stop()
+        val headset = computerAudio.useHeadsetMic(computerHeadsetMic)
+        lateinit var recorder: ComputerMicRecorder
+        recorder = ComputerMicRecorder(headset, onChunk = { if (micRecorder === recorder) micChunk(it) },
+            onSilenced = { silenced -> main.post { if (micRecorder === recorder) computerMicSilenced = silenced } },
+            onFailed = { main.post {
+                // A headset that just left or a restarted audio system: the microphone is usually back a moment later.
+                if (micRecorder === recorder) if (micRetries++ < MIC_RETRIES) main.postDelayed({ if (micRecorder === recorder) startRecorder() }, MIC_RETRY_MS)
+                    else micFailed("This phone's microphone stopped. Open Raticode to listen again.")
+            } })
+        micRecorder = recorder
+        recorder.start()
+    }
+
+    /** The recorder's thread: sound goes to live voice, or to the wake word's model on this phone while it's off or muted. */
+    private fun micChunk(raw: ByteArray) {
+        micRetries = 0
+        // What the phone's own speaker is saying must not come back as the user's words.
+        val pcm = if (computerAudio.echoes()) HUSH else raw
+        val stream = micStream
+        if (stream != null && !micMuted) { stream.chunk(pcm).forEach(::offerLive); return }
+        val said = try { wakeEar?.feed(pcm, micMuted) }
+            catch (_: Throwable) { wakeEar = null; main.post { if (micActive) micFailed("This phone couldn't start listening for the wake word. Restart Raticode and try again.") }; return }
+        if (said == null) return
+        val next = ComputerLive.MicStream(held = true, said = said, keep = ComputerLive.WAKE_CHUNKS)
+        micStream = next; micMuted = false
+        main.post { wakeHeard(next) }
+    }
+
+    private fun wakeHeard(stream: ComputerLive.MicStream) {
+        if (micStream !== stream || computerMic == ComputerMicMode.OFF) return
+        computerMic = ComputerMicMode.STARTING
+        micSourceWatch = null
+        computerAudio.quiet()
+        computerAudio.play(ComputerTone.HEARD)
+        if (connection == null) connect()
+        reachComputer(stream, android.os.SystemClock.elapsedRealtime() + REACH_WAIT_MS)
+    }
+
+    /** What was said waits in memory until the computer is connected and said what it can do. */
+    private fun reachComputer(stream: ComputerLive.MicStream, deadline: Long) {
+        if (micStream !== stream) return
+        when {
+            connection != null && featuresKnown -> when {
+                !desktopAllowed -> voiceEnded(COMPUTER_REFUSES)
+                !features.computerLive -> voiceEnded("RT Computer Use isn't on at your computer. Open Raticode there and turn it on.")
+                else -> askForVoice(stream, if (features.computerWake) ComputerRemote.voiceWake() else ComputerRemote.voiceStart())
+            }
+            android.os.SystemClock.elapsedRealtime() >= deadline -> voiceEnded("This phone can't reach your computer. It may be off, asleep or on another network.")
+            else -> main.postDelayed({ reachComputer(stream, deadline) }, 200)
+        }
+    }
+
+    private fun askForVoice(stream: ComputerLive.MicStream, control: JSONObject) {
+        computerMic = ComputerMicMode.STARTING
+        micStream = stream
+        sendLiveControl(control) { ok, detail ->
+            if (micStream !== stream) {
+                // The microphone stopped before the computer answered: end what was started there.
+                if (ok && micStream == null) sendLiveControl(ComputerRemote.voiceStop())
+            } else if (!ok && computerWakeOn && latestComputer?.active == true) listenForStop(stream)
+            else if (!ok) voiceEnded(detail.ifBlank { "Live voice couldn't start on your computer." })
+            else {
+                val now = android.os.SystemClock.elapsedRealtime()
+                micSourceWatch = ComputerLive.VoiceSourceWatch(now)
+                muteAfter = now + MUTE_GRACE_MS
+                stream.release()
+                computerMic = ComputerMicMode.VOICE
+            }
+        }
+    }
+
+    /**
+     * The wake word while Rem already uses the computer, such as after live voice ended and its work goes on: the computer
+     * can't start live voice then. "Computer, stop" still stops Rem. The phrase is checked here and never leaves the phone.
+     */
+    private fun listenForStop(stream: ComputerLive.MicStream) {
+        kotlin.concurrent.thread(name = "wake-stop", isDaemon = true) {
+            val stop = try {
+                val spotter = stopSpotterFor()
+                try {
+                    val check = StopCheck(spotter)
+                    var fed = 0
+                    var answer: Boolean? = null
+                    // Up to MicStream's keep, more than the check ever needs, so nothing is dropped from the front meanwhile.
+                    val deadline = android.os.SystemClock.elapsedRealtime() + STOP_WAIT_MS
+                    while (answer == null && micStream === stream && android.os.SystemClock.elapsedRealtime() < deadline) {
+                        val held = stream.held()
+                        while (answer == null && fed < held.size) answer = check.feed(held[fed++])
+                        if (answer == null) Thread.sleep(50)
+                    }
+                    answer == true
+                } finally { spotter.close() }
+            } catch (_: Throwable) { false }
+            main.post {
+                if (micStream !== stream) return@post
+                if (!stop) return@post voiceEnded("Rem is still using your computer. Say “$computerWakeWord, stop”, or ask again when it's done.")
+                sendLiveControl(ComputerRemote.stop()) { ok, detail ->
+                    if (micStream === stream) voiceEnded(if (ok) null else detail.ifBlank { "Rem couldn't be stopped. Stop it on the computer." })
+                }
+            }
+        }
+    }
+
+    /** Live voice is on: notices when the computer ended it, or muted it. [toned]: a tone already said it ended. */
+    private fun followComputerVoice(toned: Boolean = false) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val watch = micSourceWatch
+        if (watch?.ended(latestComputer, now) == true)
+            return voiceEnded(if (watch.seenPhone) null else "Live voice didn't start on your computer. Open Raticode there and try again.", toned)
+        // Just after the wake word unmuted it, the computer may still say "Muted".
+        if (computerWakeOn && now >= muteAfter) {
+            val muted = latestComputer?.muted == true
+            if (muted && !micMuted) wakeEar?.forget()
+            micMuted = muted
+        }
+    }
+
+    /** Live voice through this phone ended or never started; [problem] says why when that wasn't asked for. */
+    private fun voiceEnded(problem: String?, toned: Boolean = false) {
+        val hadStarted = computerMic == ComputerMicMode.VOICE
+        if (problem == null) { if (!toned) computerAudio.play(ComputerTone.ENDED) }
+        // After a tap the error shows on the line the user is looking at; the wake word needs it said.
+        else if (computerWakeOn || hadStarted) tellComputerProblem(problem)
+        leaveVoice()
+    }
+
+    private fun tellComputerProblem(problem: String) {
+        showComputerError(problem)
+        computerAudio.tell(UpdateReader.Update(problem, failed = true), computerReadUpdates)
+    }
+
+    /** Gives the microphone back to the wake word, or turns it off. */
+    private fun leaveVoice() {
+        if (!computerWakeOn) return endMic()
+        micStream?.end()?.let(::offerLive); micStream = null
+        micSourceWatch = null; micMuted = false
+        wakeEar?.forget()
+        computerMic = ComputerMicMode.WAKE
+    }
+
+    private fun micFailed(problem: String) { tellComputerProblem(problem); if (computerWakeOn) ComputerMicService.noteStopped(getApplication()); endMic() }
+
+    /** Main thread. Ends live voice through this phone; [tellComputer] also ends it there. The wake word stays on. */
+    fun stopComputerMic(tellComputer: Boolean) {
+        if (computerMic == ComputerMicMode.OFF || computerMic == ComputerMicMode.WAKE) return
+        if (tellComputer && connection != null && computerMic == ComputerMicMode.VOICE) sendLiveControl(ComputerRemote.voiceStop())
+        leaveVoice()
+    }
+
+    /** Main thread. Turns this phone's microphone off for good: live voice and the wake word. */
+    fun stopComputerListening() {
+        WakePrefs.setOn(getApplication(), false)
+        computerWakeOn = false
+        stopComputerMic(tellComputer = true)
         endMic()
     }
 
+    /** Main thread: Android didn't let the microphone's service start. */
+    internal fun computerMicRefused() { if (micActive) { showComputerError("Android didn't allow the microphone. Keep Raticode open and try again."); endMic() } }
+
     private fun endMic() {
+        computerWakeOn = false
+        if (!micActive) return
         micRecorder?.stop(); micRecorder = null
         micStream?.end()?.let(::offerLive); micStream = null
-        micSourceWatch = null
+        micSourceWatch = null; micMuted = false; computerMicSilenced = false
+        stopWatchingHeadsets?.invoke(); stopWatchingHeadsets = null
+        wakeEar?.let { ear -> kotlin.concurrent.thread(name = "wake-close", isDaemon = true) { ear.close() } }; wakeEar = null
         computerMic = ComputerMicMode.OFF; micActive = false
+        computerAudio.close()
         ComputerMicService.stop(getApplication())
+        enqueue { leaveIfUnused() }
     }
 
-    /** Sync thread: the microphone stops when the link, desktop control, the live channel or App lock no longer allow it. */
+    /**
+     * Sync thread: live voice stops when the link, desktop control or the live channel no longer allow it. App lock stops
+     * live voice started with a tap. The wake word is for a phone nobody is looking at, so it goes on behind App lock and
+     * the phone's own lock; the user turned it on inside Raticode.
+     */
     private fun checkComputerMic() {
         if (!micActive) return
         val now = android.os.SystemClock.elapsedRealtime()
         if (now < nextMicCheck) return
         nextMicCheck = now + 500
-        val blocked = connection == null || !desktopAllowed || !features.computerLive
-            || dev.raticode.mobile.applock.AppLockRuntime.locked(getApplication())
         val linked = connection != null
+        val allowed = desktopAllowed && features.computerLive
+        val hidden = dev.raticode.mobile.applock.AppLockRuntime.locked(getApplication())
         main.post {
-            if (blocked) stopComputerMic(tellComputer = linked)
-            else if (computerMic == ComputerMicMode.VOICE && micSourceWatch?.ended(latestComputer, android.os.SystemClock.elapsedRealtime()) == true)
-                stopComputerMic(tellComputer = false)
+            if (hidden && !computerWakeOn) return@post stopComputerMic(tellComputer = linked)
+            if (computerMic == ComputerMicMode.STARTING && !computerWakeOn && !linked) return@post stopComputerMic(tellComputer = false)
+            if (computerMic != ComputerMicMode.VOICE) return@post
+            if (!linked) voiceEnded("This phone lost the connection to your computer, so live voice ended.")
+            else if (!allowed) voiceEnded(COMPUTER_REFUSES)
+            else followComputerVoice()
         }
     }
 
@@ -1829,10 +2172,12 @@ class LiveClient(app: Application,
      * Rem replying, or an earlier message still waiting for the desktop's answer, doesn't stop it ([RemSend]): each
      * goes in order behind the last. Only a message waiting for its files ([remHeld]) does: a new one fails with
      * [RemSend.BEHIND_HELD] rather than overtake it. [onFailed] runs on the main thread, instead of [onCommitted], when
-     * it wasn't queued.
+     * it wasn't queued. [claim]: a sender that stops waiting can call the message off with it, so a message it said
+     * wasn't sent never goes later.
      */
     fun sendRemMessage(text: String, fileIds: List<String>, screen: dev.raticode.mobile.voice.ScreenContext? = null,
                        replyTo: RemReference? = null, hold: Boolean = false, edit: RemRich.Edit? = null,
+                       claim: SendClaim? = null, toolSource: String? = null,
                        onCommitted: () -> Unit = {}, onRequest: (String) -> Unit = {}, onFailed: () -> Unit = {}) {
         val home = desktopViews["rem.home"] as? RemHome
         // Kept files go only to a desktop that takes them, like the edit itself.
@@ -1846,6 +2191,7 @@ class LiveClient(app: Application,
         val thread = remFiles
         main.post { desktopBusy = desktopBusy + "rem.home" }
         if (!enqueue {
+            if (claim?.take() == false) { main.post { desktopBusy = desktopBusy - "rem.home" }; return@enqueue }
             try {
                 // A message waiting on this phone for its files goes first. The composer stops Send once it shows, but
                 // a message sent just before then would overtake it, so it comes back with the reason instead.
@@ -1855,7 +2201,7 @@ class LiveClient(app: Application,
                 }
                 if (hold && fileIds.isNotEmpty() && HeldSends.decide(saved.optJSONObject("files"), fileIds.distinct(), thread,
                         System.currentTimeMillis()/1000) == HeldSends.Check.Wait) {
-                    val next = JSONObject(saved.toString())
+                    val next = JournalJson.copy(saved)
                     HeldSends.hold(next, text.trim(), params, fileIds.distinct(), thread!!, replyTo?.let(::referenceJson), sentEdit?.json())
                     store.save(next); saved = next
                     // The message box clears as the waiting message appears.
@@ -1870,7 +2216,8 @@ class LiveClient(app: Application,
                     }
                     RemRich.withFiles(params, fileIds.distinct())
                 }
-                val request = queueDesktop("desktop.action", "rem.message", params)
+                val tools = toolSource?.takeIf { fileIds.isEmpty() && screen == null && edit == null && replyTo == null }
+                val request = queueDesktop("desktop.action", "rem.message", params, toolSource = tools)
                 remSends[request] = RemHeld(text.trim(), fileIds.distinct(), replyTo = replyTo?.takeIf { params.has("refers_to") }, edit = sentEdit)
                 main.post { onCommitted(); onRequest(request) }
             } catch (failure: Exception) {
@@ -1887,6 +2234,15 @@ class LiveClient(app: Application,
      */
     fun fetchLink(link: ChatLink.File, source: LinkSource) {
         val key = ChatLinks.KEY + link.destination
+        if (streamed.on && desktopAllowed) {
+            linkFetch = LinkFetch(key, link.name)
+            val request = StreamedFiles.link(link, source)
+            streamed.check(request) { info, refused ->
+                val id = info?.let { streamed.addLink(key, request, it.name, it.size) }
+                linkFetch?.takeIf { it.key == key }?.let { linkFetch = it.copy(fileId = id, name = info?.name ?: it.name, error = refused?.detail) }
+            }
+            return
+        }
         val known = linkFiles[key]?.takeIf { id -> files.any { it.id == id && it.state in setOf("offered", "receiving", "available") } }
         val gate = FeatureGate.of(features.fileLinks, featuresKnown)
         linkFetch = when {
@@ -1935,13 +2291,23 @@ class LiveClient(app: Application,
      */
     fun autoFetchLink(link: ChatLink.File, source: LinkSource, size: Long) {
         val key = ChatLinks.KEY + link.destination
+        if (streamed.on && desktopAllowed) {
+            // Its thumbnail follows at once; a file the desktop won't send says why when tapped.
+            if (linkAuto.add(key)) StreamedFiles.link(link, source).let { request ->
+                streamed.check(request) { info, refused ->
+                    if (info != null) streamed.preview(streamed.addLink(key, request, info.name, info.size))
+                    else if (refused?.code == "offline") linkAuto.remove(key) else linkRefusals = linkRefusals + key
+                }
+            }
+            return
+        }
         if (size > FileTransfers.MAX_FILE || !linkAuto.add(key)) return
         if (!enqueue {
             if (connection == null || !desktopAllowed || !features.fileLinks) { linkAuto.remove(key); return@enqueue }
             linkFiles[key]?.let { id ->
                 val file = saved.optJSONObject("files")?.optJSONObject(id)
                 if (file != null && file.getString("state") in setOf("offered", "receiving", "available")) {
-                    main.post { linkCopies = linkCopies + (key to id) }
+                    main.post { storedLinks = storedLinks + (key to id) }
                     if (file.getString("state") == "offered") queue("file.request", file.getString("thread"), JSONObject().put("file_id", id))
                     return@enqueue
                 }
@@ -1960,6 +2326,15 @@ class LiveClient(app: Application,
      */
     fun openExplorerFile(projectId: String, path: String, size: Long?, modified: String) {
         val fetch = FileExplorer.Fetch(projectId, path, FileExplorer.name(path))
+        if (streamed.on && desktopAllowed) {
+            explorerFetch = fetch
+            val request = StreamedFiles.explorer(projectId, path)
+            streamed.check(request) { info, refused ->
+                val id = info?.let { streamed.add(request, it.name, it.size) }
+                explorerFetch?.takeIf { it.key == fetch.key }?.let { explorerFetch = it.copy(fileId = id, error = refused?.detail) }
+            }
+            return
+        }
         if (size != null && size > FileTransfers.MAX_FILE) { explorerFetch = fetch.copy(error = FileExplorer.TOO_LARGE); return }
         explorerFetch = fetch; awaitingExplorer = fetch.key
         fun failed(message: String) = main.post { if (explorerFetch?.key == fetch.key) explorerFetch = explorerFetch?.copy(error = message) }
@@ -1978,9 +2353,8 @@ class LiveClient(app: Application,
                 !features.fileExplorer -> { failed(FileExplorer.UPDATE_DESKTOP); return@enqueue }
             }
             if (desktopRequests.values.any { it.first == FileExplorer.KEY + fetch.key }) return@enqueue
-            val next = JSONObject(saved.toString())
-            val removed = RemAttachments.evictions(next, (size ?: 0).coerceAtLeast(0), FileExplorer.files(next))
-            if (removed == null) { failed(FileExplorer.NO_ROOM); return@enqueue }
+            val next = JournalJson.copy(saved)
+            val removed = RemAttachments.evictions(next, (size ?: 0).coerceAtLeast(0), storage.limit, FileExplorer.files(next))
             if (removed.isNotEmpty()) {
                 removed.forEach { transfers.remove(next, it) }
                 RemAttachments.forget(next, removed); FileExplorer.forget(next, removed)
@@ -2010,11 +2384,23 @@ class LiveClient(app: Application,
      * Fetches a file attached to one of the user's messages in Rem's chat from the desktop, for a message sent from
      * the desktop window or after this phone's own copy is gone. The desktop offers its stored copy on Rem's file
      * channel and the phone downloads it like any file, checked for size and SHA-256. Older fetched copies are
-     * removed first when the phone's file space would pass [RemAttachments.BUDGET].
+     * removed first when they would pass the storage limit.
      */
-    fun fetchAttachment(messageId: String, attachment: RemFile) {
+    fun fetchAttachment(messageId: String, attachment: RemFile, auto: Boolean = false) {
         if (attachment.id.isBlank() || attachment.id.length > 128 || messageId.isBlank() || messageId.length > 200) return
         val key = RemAttachments.KEY + attachment.id
+        if (streamed.on && desktopAllowed) {
+            val request = StreamedFiles.attachment(messageId, attachment.id)
+            attachmentFetches = attachmentFetches + (attachment.id to RemAttachments.Fetch.Asking)
+            streamed.check(request) { info, refused ->
+                if (info != null) streamed.preview(streamed.addAttachment(attachment.id, request, attachment.name, info.size))
+                val later = auto && refused?.code == "offline"
+                if (later) attachmentsOffline.add(attachment.id)
+                attachmentFetches = if (refused == null || later) attachmentFetches - attachment.id
+                    else attachmentFetches + (attachment.id to RemAttachments.failure(refused.code, refused.detail))
+            }
+            return
+        }
         if (!enqueue {
             if (!desktopAllowed || connection == null) return@enqueue
             // Just after connecting the desktop hasn't said yet whether it takes fetches.
@@ -2027,9 +2413,8 @@ class LiveClient(app: Application,
                 }
             }
             if (desktopRequests.values.any { it.first == key }) return@enqueue
-            val next = JSONObject(saved.toString())
-            val removed = RemAttachments.evictions(next, attachment.size.coerceAtLeast(0), FileExplorer.files(next))
-            if (removed == null) { main.post { attachmentFetches = attachmentFetches + (attachment.id to RemAttachments.Fetch.NoRoom) }; return@enqueue }
+            val next = JournalJson.copy(saved)
+            val removed = RemAttachments.evictions(next, attachment.size.coerceAtLeast(0), storage.limit, FileExplorer.files(next))
             if (removed.isNotEmpty()) {
                 removed.forEach { transfers.remove(next, it) }
                 RemAttachments.forget(next, removed); FileExplorer.forget(next, removed)
@@ -2048,7 +2433,7 @@ class LiveClient(app: Application,
     }
     /** Fetches a picture or video attachment once per session without a tap, so its preview can show. */
     fun autoFetchAttachment(messageId: String, attachment: RemFile) {
-        if (attachmentAuto.add(attachment.id)) fetchAttachment(messageId, attachment)
+        if (attachmentAuto.add(attachment.id)) fetchAttachment(messageId, attachment, auto = true)
     }
     private fun receiveLinkFile(key: String, body: JSONObject?, detail: String?) {
         val id = body?.optString("file_id")?.takeIf { runCatching { java.util.UUID.fromString(it).toString() == it }.getOrDefault(false) }
@@ -2056,7 +2441,7 @@ class LiveClient(app: Application,
         if (id != null) { linkFiles[key] = id; if (awaitingLink == key || key in linkAuto) linkDownloads.add(id) }
         val auto = key in linkAuto
         main.post {
-            if (id != null) linkCopies = linkCopies + (key to id) else if (auto) linkRefusals = linkRefusals + key
+            if (id != null) storedLinks = storedLinks + (key to id) else if (auto) linkRefusals = linkRefusals + key
             linkFetch?.takeIf { it.key == key }?.let { shown ->
                 linkFetch = if (id != null) shown.copy(fileId = id, name = name.ifBlank { shown.name }, error = null)
                     else shown.copy(error = detail?.ifBlank { null } ?: "Your desktop couldn't send this file.")
@@ -2096,6 +2481,23 @@ class LiveClient(app: Application,
             images = next
         }
     }
+    /**
+     * Asks for the thumbnails of a message's files before it scrolls into view ([NearbyThumbnails]), so a long chat loads
+     * them where the user reads instead of all at once. Nothing happens with a desktop that would send whole files for it.
+     */
+    fun showSoon(message: RemMessage) {
+        if (!streamed.on || !connected) return
+        showReplies(message.files)
+        message.files.forEach { if (streamed.holds(it.id)) streamed.preview(it.id) }
+        message.attachments.forEach { file ->
+            if (files.none { it.id == (attachmentCopies[file.id] ?: file.id) && FileTransfers.holds(it.direction, it.state) }) autoFetchAttachment(message.id, file)
+        }
+        if (message.linkedFiles.isNotEmpty()) LinkSource.of("rem", null, message.id)?.let { source -> message.linkedFiles.forEach { autoFetchLink(it.link, source, it.size) } }
+    }
+    /** Lists the files of Rem's replies that this desktop sends through file streams. */
+    fun showReplies(files: List<RemFile>) {
+        if (streamed.on) files.forEach { file -> file.reply?.let { streamed.add(StreamedFiles.reply(it), file.name, file.size, file.id) } }
+    }
     /** Downloads a picture or video on one of Rem's replies once, so its preview can show without a tap. */
     fun autoDownload(id: String) {
         if (files.firstOrNull { it.id == id }?.let { it.direction == "download" && it.state == "offered" } != true) return
@@ -2103,18 +2505,19 @@ class LiveClient(app: Application,
     }
     /** Makes the inline preview of a downloaded picture or video, off the main thread and in memory only. */
     fun requestMediaPreview(id: String) {
+        if (streamed.holds(id)) return streamed.preview(id)
         val file = files.firstOrNull { it.id == id && FileTransfers.holds(it.direction, it.state) } ?: return
         val kind = ChatMedia.kind(file.name) ?: return
         if (!mediaRequested.add(id)) return
-        mediaPreviews = mediaPreviews + (id to MediaPreview.Loading)
+        storedPreviews = storedPreviews + (id to MediaPreview.Loading)
         readMedia(id) { bytes ->
             mediaWorker.execute {
                 val preview = try { bytes?.let { runCatching { ChatMedia.preview(kind, it) }.getOrNull() } } finally { bytes?.fill(0) }
                 main.post {
-                    var next = mediaPreviews + (id to (preview ?: MediaPreview.Failed))
+                    var next = storedPreviews + (id to (preview ?: MediaPreview.Failed))
                     // Keep recent previews only; an evicted one is made again when shown.
                     while (next.size > ChatMedia.CACHE) next.keys.first().let { old -> next = next - old; mediaRequested.remove(old) }
-                    mediaPreviews = next
+                    storedPreviews = next
                 }
             }
         }
@@ -2123,25 +2526,53 @@ class LiveClient(app: Application,
     fun readText(id: String, onReady: (TextPreview?) -> Unit) = readTextUpTo(id, FileKinds.TEXT_PREVIEW_BYTES, onReady)
     /** The start of a stored HTML file, for its page preview, or null when it can't be read or isn't text. */
     fun readPage(id: String, onReady: (TextPreview?) -> Unit) = readTextUpTo(id, FileKinds.HTML_PREVIEW_BYTES, onReady)
-    private fun readTextUpTo(id: String, limit: Int, onReady: (TextPreview?) -> Unit) = readMedia(id) { bytes ->
+    private fun readTextUpTo(id: String, limit: Int, onReady: (TextPreview?) -> Unit) = readStart(id, limit) { bytes, more ->
         mediaWorker.execute {
             val text = try { bytes?.let { FileKinds.previewText(it, limit) } } finally { bytes?.fill(0) }
-            main.post { onReady(text) }
+            main.post { onReady(text?.let { if (more) it.copy(truncated = true) else it }) }
         }
     }
-    /** A stored picture at viewing size, or null when it can't be read. */
-    fun openImage(id: String, onReady: (android.graphics.Bitmap?) -> Unit) = readMedia(id) { bytes ->
-        mediaWorker.execute {
-            val bitmap = try { bytes?.let { runCatching { ChatMedia.decodeImage(it, ChatMedia.FULL_SIDE) }.getOrNull() } } finally { bytes?.fill(0) }
-            main.post { onReady(bitmap) }
+    /** The first [limit] bytes of a file, or all of a stored one, and whether a streamed file has more. */
+    private fun readStart(id: String, limit: Int, onReady: (ByteArray?, Boolean) -> Unit) {
+        if (streamed.holds(id)) streamed.start(id, limit, onReady) else readMedia(id) { onReady(it, false) }
+    }
+    /** A picture at viewing size, or null when it can't be read. */
+    fun openImage(id: String, onReady: (android.graphics.Bitmap?) -> Unit) {
+        if (streamed.holds(id)) return streamed.picture(id, onReady)
+        readMedia(id) { bytes ->
+            mediaWorker.execute {
+                val bitmap = try { bytes?.let { runCatching { ChatMedia.decodeImage(it, ChatMedia.FULL_SIDE) }.getOrNull() } } finally { bytes?.fill(0) }
+                main.post { onReady(bitmap) }
+            }
         }
     }
+    /** A video or sound for the in-app player, which closes it. A streamed one plays while it loads. */
+    fun openMedia(id: String, onReady: (android.media.MediaDataSource?) -> Unit) {
+        if (streamed.holds(id)) streamed.source(id, onReady) else readMedia(id) { onReady(it?.let(::BytesSource)) }
+    }
+    /** A picture for the file viewer, which plays small animated ones. */
+    fun openDrawable(id: String, onReady: (android.graphics.drawable.Drawable?) -> Unit) {
+        val animated = files.firstOrNull { it.id == id }?.let { it.streamed && it.size > ANIMATED } != true
+        if (!animated) return openImage(id) { bitmap -> onReady(bitmap?.let { android.graphics.drawable.BitmapDrawable(getApplication<Application>().resources, it) }) }
+        readStart(id, ANIMATED) { bytes, _ -> mediaWorker.execute {
+            val drawn = try { bytes?.let { runCatching { ChatMedia.drawable(it) }.getOrNull() } } finally { bytes?.fill(0) }
+            // A type this phone can't decode, such as SVG, comes drawn from the desktop.
+            if (drawn == null && streamed.holds(id)) openImage(id) { bitmap -> onReady(bitmap?.let { android.graphics.drawable.BitmapDrawable(getApplication<Application>().resources, it) }) }
+            else main.post { onReady(drawn) }
+        } }
+    }
+    /** A PDF to draw pages from. Only the parts of a streamed one that show are read. */
+    fun openPdf(id: String, onReady: (PdfSource?) -> Unit) {
+        if (streamed.holds(id)) streamed.descriptor(getApplication(), id) { onReady(it?.let(PdfSource::Open)) } else readMedia(id) { onReady(it?.let(PdfSource::Bytes)) }
+    }
+    /** A whole text file, or null when it isn't text or is past [FileKinds.WHOLE_TEXT]. */
+    fun readWholeText(id: String, onReady: (String?) -> Unit) = readTextUpTo(id, FileKinds.WHOLE_TEXT) { onReady(it?.takeIf { text -> !text.truncated }?.text) }
     /**
      * The verified bytes of a stored file (a finished download or this phone's own upload) for the in-app player
      * and previews, delivered on the main thread.
      * The caller zeroes them when playback ends.
      */
-    fun readMedia(id: String, onReady: (ByteArray?) -> Unit) {
+    private fun readMedia(id: String, onReady: (ByteArray?) -> Unit) {
         if (!enqueue {
             val bytes = runCatching { transfers.read(saved, id) }.getOrNull()
             main.post { onReady(bytes) }
@@ -2177,7 +2608,7 @@ class LiveClient(app: Application,
         progressRuns = progressRuns.filterNot { it.id in runs }
         TaskNotification.clear(app)
         if (runs.isEmpty() || locked) return@enqueue
-        val next = JSONObject(saved.toString())
+        val next = JournalJson.copy(saved)
         TaskProgress.save(next, TaskProgress.hide(TaskProgress.load(next), runs))
         store.save(next); saved = next
         progressConfirmed()
@@ -2187,7 +2618,7 @@ class LiveClient(app: Application,
         val app = getApplication<Application>()
         if (!RemNotifications.active(app)) return
         if (RemNotifications.takeBaseline(app) && (saved.has(NOTICE_CURSOR) || saved.has(NOTICE_MARK) || saved.has(NOTICE_ROUNDS))) {
-            val next = JSONObject(saved.toString()).apply { remove(NOTICE_CURSOR); remove(NOTICE_MARK); remove(NOTICE_ROUNDS) }
+            val next = JournalJson.copy(saved).apply { remove(NOTICE_CURSOR); remove(NOTICE_MARK); remove(NOTICE_ROUNDS) }
             store.save(next); saved = next
         }
         val include = RemAlertRules.sendable(RemNotifications.include(app), features.remNoticesWorkflow)
@@ -2254,9 +2685,7 @@ class LiveClient(app: Application,
     private fun endAlertReply() {
         if (replyUntil == 0L || android.os.SystemClock.elapsedRealtime() < replyUntil) return
         replyUntil = 0
-        if (onScreen || backgroundEnabled || voiceActive || shareActive || !reconnect) return
-        reconnect = false; connection?.close(); connection = null; main.post { connected = false }
-        publishStatus("Disconnected. Pairing is retained.")
+        if (reconnect) leaveIfUnused()
     }
     /**
      * Tidies dictated words on the desktop with the model chosen in its Settings. Never fails: when tidying is off,
@@ -2304,7 +2733,7 @@ class LiveClient(app: Application,
     }
     /** [named] sees the request's ID before it goes out, so an answer can never arrive before the caller knows it. */
     private fun queueDesktop(type: String, op: String, params: JSONObject, pictureDraft: String? = null,
-                             pictureResult: ((String?) -> Unit)? = null, requestId: String? = null, named: (String) -> Unit = {}): String {
+                             pictureResult: ((String?) -> Unit)? = null, requestId: String? = null, toolSource: String? = null, named: (String) -> Unit = {}): String {
         check(!locked && !stopped)
         val request = requestId ?: java.util.UUID.randomUUID().toString()
         desktopRequests[request] = DesktopViews.key(op, params) to (type == "desktop.action")
@@ -2333,7 +2762,10 @@ class LiveClient(app: Application,
             if (pictureResult != null) main.post { pictureResult(null) }
             publish()
             if (type == "desktop.read" && op == Rems.READ) pictureReplay.reading(request)
-            if (!pictureReplay.hold(event)) connection?.send(event)
+            if (!pictureReplay.hold(event)) {
+                if (toolSource != null) offerPhoneTools(request, toolSource, params.getString("body"))
+                connection?.send(event)
+            }
         }
         return request
     }
@@ -2359,6 +2791,15 @@ class LiveClient(app: Application,
     }
     /** Forgets only the message sent again or moved back into the message box. */
     fun dismissRemUnsent(request: String) { remUnsent = remUnsent - request }
+    /**
+     * A message the phone couldn't queue while the next draft was already in the message box. It waits in Rem's chat
+     * with Try again and Edit, after the messages already sent and before any sent later.
+     */
+    internal fun keepRemUnsent(held: RemHeld, detail: String) {
+        val after = (remQueued.map { it.sequence } + remUnsent.values.map { it.message.sequence }).maxOrNull() ?: 0L
+        val message = RemSend.Queued(java.util.UUID.randomUUID().toString(), held.text, held.fileIds, held.replyTo?.id, after + 1)
+        remUnsent = remUnsent + (message.id to RemUnsent(message, detail, held.replyTo, held.edit))
+    }
     /** Drops queued polling reads of [ops]; an older desktop would close the session on an op it doesn't know. */
     private fun dropQueuedReads(state: JSONObject, ops: Set<String>): Boolean {
         return Outbox.drop(state) { it.optString("type") == "desktop.read" && it.optJSONObject("payload")?.optString("op").orEmpty() in ops }
@@ -2545,7 +2986,8 @@ class LiveClient(app: Application,
             main.post {
                 if (key == ComputerRemote.STATUS && !computerRequests.finish(request, false)) return@post
                 if (key == "rem.home") remHomeRefreshing = false
-                if (!(action && key == Kanban.BOARD)) desktopErrors = desktopErrors + (key to detail)
+                if (key == ComputerRemote.STATUS) showComputerError(detail)
+                else if (!(action && key == Kanban.BOARD)) desktopErrors = desktopErrors + (key to detail)
                 if (action) { desktopBusy = desktopBusy - key; requestError = detail }
                 undoReadNow(request)
             }
@@ -2676,7 +3118,8 @@ class LiveClient(app: Application,
                 val had = features
                 features = had.copy(media = had.media || view.media, fileLinks = had.fileLinks || view.fileLinks, richResults = had.richResults || view.richResults,
                     draftDeltas = had.draftDeltas || view.draftDeltas, reviewRetry = had.reviewRetry || view.reviewRetry, runPause = had.runPause || view.runPause,
-                    remDecisions = had.remDecisions || view.decisions, voiceTidy = view.voiceTidy, attachmentFiles = had.attachmentFiles || view.attachmentFiles)
+                    remDecisions = had.remDecisions || view.decisions, voiceTidy = view.voiceTidy, attachmentFiles = had.attachmentFiles || view.attachmentFiles,
+                    fileStreams = had.fileStreams || view.fileStreams)
                 homeReplying = view.turnState == "replying"
                 if (!homeReplying && replyDraft.text.isNotEmpty()) { replyDraft = RemRich.Draft(); main.post { remDraft = "" } }
                 receiveProgress(state, view)
@@ -2689,7 +3132,8 @@ class LiveClient(app: Application,
         if (view is DesktopOverview || view is RemHome) {
             val allowed = features.media; val links = features.fileLinks; val rich = features.richResults; val retry = features.reviewRetry
             val tidy = features.voiceTidy; val attachments = features.attachmentFiles; val pausing = features.runPause
-            main.post { mediaProxy = allowed; fileLinks = links; richResults = rich; reviewRetry = retry; voiceTidy = tidy; attachmentFiles = attachments; runPause = pausing }
+            val streaming = features.fileStreams
+            main.post { streamed.turn(streaming); checkOffers(storedFiles.filter { it.direction == "download" && it.state == "offered" }); mediaProxy = allowed; fileLinks = links; richResults = rich; reviewRetry = retry; voiceTidy = tidy; attachmentFiles = attachments; runPause = pausing }
         }
         // An action can change the open screen too, such as a task's runs.
         if (action) nextDesktop = 0
@@ -2706,7 +3150,17 @@ class LiveClient(app: Application,
             if (view is RemHome) {
                 remHomeRefreshing = false
                 // Messages that slid out of the newest window join the earlier pages, so none go missing between them.
-                remEarlier = RemSearch.keepEarlier(remEarlier, desktopViews["rem.home"] as? RemHome, view)
+                val previous = desktopViews["rem.home"] as? RemHome
+                if (previous != null && previous.historyId != view.historyId) {
+                    // An in-flight page may arrive after Clear history. Drop it even if a
+                    // thread in the new history happens to have the same message ID.
+                    clearConversationPages()
+                    historyRequest = null
+                    historyTarget = null
+                    remHistoryBusy = false
+                    remHistoryError = ""
+                }
+                remEarlier = RemSearch.keepEarlier(remEarlier, previous, view)
                 if (remEarlier.isEmpty()) { remEarlierCount = null; remEarlierTickets = emptyMap(); remEarlierExtras = emptyList() }
             }
             val shown = if (key == "rem.home" && view is RemHome) shownRemHome(request, view) else view
@@ -2736,6 +3190,8 @@ class LiveClient(app: Application,
             desktopControl = true
             savedViewAt = savedViewAt + times.filterKeys { it !in desktopViews }
             desktopViews = views + desktopViews
+            // Files read before show again before the computer answers, from the copies here.
+            if ((views["rem.home"] as? RemHome)?.fileStreams == true) streamed.turn(true)
         }
     }
     /** Keeps [key]'s newest answer for the next start; written a few seconds later on [viewWriter]. */
@@ -2804,14 +3260,48 @@ class LiveClient(app: Application,
     internal suspend fun searchConversations(query: String, mine: Boolean, remId: String?, before: Long?) =
         conversationRead(RemSearch.SEARCH, RemConversations.searchParams(query, mine, remId, before))?.let(RemConversations::page)
 
+    // Keep fetched replies and their tickets together in the view model. The screen can
+    // leave composition while showing a task, and long conversations don't fit in a Bundle.
+    private val loadedConversations = mutableStateMapOf<Pair<String, String>, RemHistoryPage>()
+
+    private fun clearConversationPages() {
+        conversationReads.values.forEach { it.cancel() }
+        loadedConversations.clear()
+    }
+
+    internal fun loadedConversation(historyId: String, root: String): RemHistoryPage =
+        loadedConversations[historyId to root] ?: RemHistoryPage(emptyList(), 0, emptyMap())
+
+    internal var readConversationPage: suspend (String, String) -> RemHistoryPage? = { root, before ->
+        readConversationHistory(root, before.ifEmpty { null })
+    }
+
+    internal suspend fun loadConversationPage(historyId: String, root: String, before: String): Boolean {
+        val page = readConversationPage(root, before) ?: return false
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        val current = desktopViews["rem.home"] as? RemHome
+        if (current?.historyId != historyId || page.messages.firstOrNull()?.id != root) return false
+        val previous = loadedConversation(historyId, root)
+        loadedConversations[historyId to root] = page.copy(
+            messages = RemConversations.messages(root, previous.messages + page.messages),
+            tickets = previous.tickets + page.tickets)
+        return true
+    }
+
+    // Older desktops support direct reads but don't identify a history for caching pages.
     internal suspend fun conversationMessages(id: String, before: String? = null): RemHistoryPage? {
+        val page = readConversationHistory(id, before) ?: return null
+        remEarlierTickets = remEarlierTickets + page.tickets
+        return page
+    }
+
+    private suspend fun readConversationHistory(id: String, before: String?): RemHistoryPage? {
         val params = JSONObject().put("root_id", id).put("before", before)
         val body = conversationRead(RemSearch.HISTORY, params) ?: return null
         val page = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
             DesktopViews.parse(RemSearch.HISTORY, body) as RemHistoryPage
         }
         if (page.messages.firstOrNull()?.id != id || (page.earlier > 0 && page.messages.size < 2)) return null
-        remEarlierTickets = remEarlierTickets + page.tickets
         return page
     }
 
@@ -2896,9 +3386,10 @@ class LiveClient(app: Application,
             return
         }
         if (request != historyRequest) return
-        historyRequest = null
         val page = body?.let { DesktopViews.parse(RemSearch.HISTORY, it) as RemHistoryPage }
         main.post {
+            if (request != historyRequest) return@post
+            historyRequest = null
             val target = historyTarget
             remHistoryBusy = false
             if (page == null) {
@@ -2970,14 +3461,14 @@ class LiveClient(app: Application,
         try { commits.during { apply(event) } }
         catch (failure: Exception) {
             if (reachesSyncLoop(failure) || failure is LiveStorageLimit) throw failure
-            val next = JSONObject(saved.toString())
+            val next = JournalJson.copy(saved)
             if (!LiveJournal.skipUnapplied(next, event)) throw failure
             store.save(next); saved = next; publish()
             notePhone("warn", "Skipped a ${event.optString("type").take(40)} from the desktop that this phone couldn't apply: ${failure.javaClass.simpleName}")
         }
     }
     private fun apply(event: JSONObject) {
-        var next = JSONObject(saved.toString())
+        var next = JournalJson.copy(saved)
         event.fields("version", "id", "thread_id", "request_id", "sequence", "type", "payload")
         require(event.integer("version") == 2L); val id = event.uuid("id")
         val sequence = event.integer("sequence"); val type = event.string("type", 40)
@@ -3022,7 +3513,7 @@ class LiveClient(app: Application,
                         remReady = info.getBoolean("rem_ready"); remoteControl = allowed; desktopControl = full
                         if (!full) computerRequests.clear()
                         if (!allowed) approvals = emptyList()
-                        if (!full) { desktopViews = emptyMap(); savedViewAt = emptyMap(); desktopBusy = emptySet(); kanbanQueue.clear(); kanbanChanges = emptyList(); kanbanSendingRequest = null; remReadingNow = false; readNowRequest = null; remHomeSent = null; desktopDigests.clear(); mediaProxy = false; fileLinks = false; attachmentFiles = false; workflows = null; workflowRuns = null; workflowTriggers = null; workflowTriggerApproval = null; workflowFailures = null; workflowTests = null; runFailure = null; sourceControl = null; sourceControlHistory = null; fileExplorer = null; workflowNotice = null
+                        if (!full) { clearConversationPages(); desktopViews = emptyMap(); savedViewAt = emptyMap(); desktopBusy = emptySet(); kanbanQueue.clear(); kanbanChanges = emptyList(); kanbanSendingRequest = null; remReadingNow = false; readNowRequest = null; remHomeSent = null; desktopDigests.clear(); mediaProxy = false; fileLinks = false; attachmentFiles = false; streamed.keepOffers(); offersChecked.retainAll(streamed::holds); workflows = null; workflowRuns = null; workflowTriggers = null; workflowTriggerApproval = null; workflowFailures = null; workflowTests = null; runFailure = null; sourceControl = null; sourceControlHistory = null; fileExplorer = null; workflowNotice = null
                             richResults = false; previews = emptyMap(); previewRequested.clear(); reviewRetry = false; runPause = false; remDraft = ""; threadReadSync = false; threadPurgeSync = false; threadEditFork = false; remAlerts = null; remAlertFilter = null; remAlertWorkflow = null; desktopBrowser = null; desktopPosts = null; desktopComputerUse = null
                             remSearch = RemSearchState(); remEarlier = emptyList(); remEarlierCount = null; remEarlierTickets = emptyMap(); remEarlierExtras = emptyList(); remHistoryBusy = false; remHistoryError = "" }
                     }
@@ -3160,6 +3651,20 @@ class LiveClient(app: Application,
         }
         return threads
     }
+    /**
+     * Reads a shared thread's offers through file streams where the desktop allows it; others keep their Download. While Use
+     * Raticode from this phone is off the desktop doesn't say it streams, but an offer too large to download says so itself.
+     */
+    private fun checkOffers(offers: List<LiveFile>) {
+        for (offer in offers) if ((streamed.on || offer.size > FileTransfers.MAX_FILE) && offersChecked.add(offer.id)) {
+            val source = StreamedFiles.offer(offer.thread, offer.id)
+            streamed.check(source) { info, refused ->
+                if (info != null) streamed.add(source, info.name, info.size, offer.id)
+                // Not reached: asked again with the next list.
+                else if (refused?.code == "offline") offersChecked.remove(offer.id)
+            }
+        }
+    }
     private fun publish() {
         val list = saved.optJSONArray("threads") ?: JSONArray()
         val threadList = (0 until list.length()).map { list.getJSONObject(it).let { item -> item.getString("thread_id") to item.getString("title") } }
@@ -3181,6 +3686,8 @@ class LiveClient(app: Application,
         val fileList = fileObject.keys().asSequence().map { id -> fileObject.getJSONObject(id).let { file ->
             LiveFile(id, file.getString("thread"), file.getString("name"), file.getString("state"), file.getString("direction"), file.getLong("offset"), file.getLong("size"))
         } }.toList()
+        // Offers a desktop with file streams may let this phone read at once, at any size.
+        val offers = fileList.filter { it.direction == "download" && it.state == "offered" && fileObject.getJSONObject(it.id).getLong("expires_at") > System.currentTimeMillis() / 1000 }
         val marks = saved.optJSONObject("read_marks")
         val contexts = (0 until list.length()).map { list.getJSONObject(it) }.associate { t -> t.getString("thread_id") to ThreadContext(t.optString("provider"), t.optString("model"), t.optLong("revision", 1), t.optString("project_id").takeUnless { it == "null" || it.isBlank() }, t.optString("effort").takeUnless { it == "null" }.orEmpty(), t.optString("group", "active"), t.optBoolean("running"), t.optString("updated_at"), t.optString("permission_mode"), t.optBoolean("can_manage"), t.optBoolean("delete_pending"), ThreadActivity.unread(t, marks), t.optString("read_at")) }
         val catalog = saved.optJSONObject("catalog")
@@ -3223,7 +3730,7 @@ class LiveClient(app: Application,
         val copies = RemAttachments.files(saved)
         val queuedRem = RemSend.queued(saved.optJSONArray("outbox"))
         val pictures = RemPictureDraft.read(saved)
-        main.post { remPictureDrafts = pictures; attachmentCopies = copies; remHeld = held; remQueued = queuedRem; creatingThread = pendingCreation; permissionModes = modeMap; defaultPermissions = defaults; efforts = effortMap; threadContexts = contexts; threadResources = resourceMap; providers = providerMap; projects = projectMap; historyBefore = beforeMap; creationTemplates = templates; lanAvailable = hasLan; paired = hasPeer; pendingPair = hasPending; files = fileList; drafts = draftMap; threads = threadList; messages = messageList; fleet = fleetSnapshot }
+        main.post { remPictureDrafts = pictures; storedAttachments = copies; remHeld = held; remQueued = queuedRem; creatingThread = pendingCreation; permissionModes = modeMap; defaultPermissions = defaults; efforts = effortMap; threadContexts = contexts; threadResources = resourceMap; providers = providerMap; projects = projectMap; historyBefore = beforeMap; creationTemplates = templates; lanAvailable = hasLan; paired = hasPeer; pendingPair = hasPending; storedFiles = fileList; checkOffers(offers); drafts = draftMap; threads = threadList; messages = messageList; fleet = fleetSnapshot }
     }
     companion object {
         /** The desktop control setting as the desktop last reported it, kept in the journal. */
@@ -3233,11 +3740,12 @@ class LiveClient(app: Application,
         private const val NOTICE_ROUNDS = "rem_notice_rounds"
         private const val NOTICE_INTERVAL = 10_000L
         private const val PROGRESS_INTERVAL = 15_000L
+        private const val ANIMATED = 4 * 1024 * 1024
         private const val PROGRESS_STALE = 120_000L
         private const val SELF_WORK_INTERVAL = 30_000L
         private const val ALERT_REPLY_MILLIS = 120_000L
     }
-    override fun onCleared() { stopped = true; viewWriter.shutdown(); imports.cancel(); queuedImports.toList().forEach { if (queuedImports.remove(it)) it.close() }; reconnect = false; activeCandidate?.close(); connection?.close(); wifi.close(); tailscale.close(); store.close(); super.onCleared() }
+    override fun onCleared() { stopped = true; viewWriter.shutdown(); imports.cancel(); queuedImports.toList().forEach { if (queuedImports.remove(it)) it.close() }; reconnect = false; activeCandidate?.close(); connection?.close(); streamed.forget(); wifi.close(); tailscale.close(); store.close(); super.onCleared() }
 }
 
 /** The workflow approvals in an approval.snapshot. An older desktop also lists requests of kinds this phone no longer has; they are left out. */
@@ -3259,6 +3767,18 @@ internal fun parseApprovalNext(list: JSONArray?): List<ApprovalNext> {
             names(step.getJSONArray("runs")), names(step.getJSONArray("may_run")))
     }
 }
+
+/** Not quite silence (the smallest sound there is), which the computer would take for a broken microphone. */
+private val HUSH = ByteArray(ComputerLive.CHUNK_BYTES) { index -> if (index % 4 == 0) 1 else 0 }
+/** How long a wake phrase waits for a computer that isn't connected, within [ComputerLive.WAKE_CHUNKS]. */
+private const val REACH_WAIT_MS = 8000L
+private const val MUTE_GRACE_MS = 2000L
+private const val STOP_WAIT_MS = 6000L
+private const val MIC_RETRIES = 3
+private const val MIC_RETRY_MS = 2000L
+private const val COMPUTER_SILENT = "Your computer didn't answer. Check the connection and try again."
+private const val COMPUTER_BUSY = "Your computer is still busy with your last tap. Try again."
+private const val COMPUTER_REFUSES = "Your computer doesn't let this phone use RT Computer Use now. Check this phone in its paired devices."
 
 /** What this phone's microphone does for RT Computer Use: off, waiting for the computer's OK, live voice, or wake word. */
 enum class ComputerMicMode { OFF, STARTING, VOICE, WAKE }

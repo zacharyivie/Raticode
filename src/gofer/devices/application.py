@@ -21,7 +21,8 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from jsonschema import Draft202012Validator, ValidationError  # type: ignore[import-untyped]
 
-from gofer.devices.files import DeviceFiles
+from gofer.devices.file_streams import FileStreams
+from gofer.devices.files import MAX_FILE, DeviceFiles, FileTarget
 from gofer.devices.job_extensions import event_schema
 from gofer.devices.registry import (
     DEFAULT_DESKTOP_NAME,
@@ -390,6 +391,7 @@ class DeviceApplication:
                 settled INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(peer,request));
             """)
         self.files = DeviceFiles(registry)
+        self.streams = FileStreams(self)
         with registry.transaction():
             # Older databases kept an index of queued organization jobs.
             registry.db.execute("DROP INDEX IF EXISTS device_work_incoming_queued")
@@ -521,6 +523,8 @@ class DeviceApplication:
                 "device_outbox",
                 "device_files",
                 "device_file_chunks",
+                "device_stream_peers",
+                "device_stream_offers",
                 "device_workspace_peers",
                 "device_workspace_threads",
                 "device_workspace_versions",
@@ -537,6 +541,7 @@ class DeviceApplication:
             ):
                 db.execute(f"DELETE FROM {table} WHERE peer=?", (peer,))
             self.locks.forget_peer(peer)
+            self.workspace.forget_peer(peer)
             db.execute("DELETE FROM endpoints WHERE device_id=?", (peer,))
             db.execute("DELETE FROM peer_names WHERE device_id=?", (peer,))
             db.execute("DELETE FROM peers WHERE device_id=?", (peer,))
@@ -986,41 +991,39 @@ class DeviceApplication:
         if cursor is not None:
             self._prune_acknowledged(peer, cursor)
         events = self.pending(peer, payload["after_sequence"] or 0, payload["limit"])
-        threads = []
-        for grant in db.execute(
+        grants = db.execute(
             "SELECT thread,context FROM device_grants WHERE peer=? ORDER BY thread", (peer,)
-        ):
-            context = self._decode(peer, grant["context"])
-            threads.append(
-                {
-                    "thread_id": grant["thread"],
-                    "title": context.get("title", "Remote Rem"),
-                    "revision": context.get("revision", 1),
-                    "project_id": context.get("project_id"),
-                    "resource_ids": context.get("resource_ids", []),
-                    "provider": context["provider"],
-                    "model": context["model"],
-                    **(
-                        self.workspace.details(
-                            peer,
-                            grant["thread"],
-                            context,
-                            activity=payload.get("include_activity") is True,
-                        )
-                        if payload.get("include_thread_details")
-                        else {}
-                    ),
-                    **(
-                        {"can_create": context.get("allow_thread_create") is True}
-                        if payload.get("include_connection")
-                        else {}
-                    ),
-                }
-            )
+        ).fetchall()
         offset = payload.get("threads_offset", 0)
-        page = []
+        page: list[dict[str, Any]] = []
         page_bytes = 0
-        for candidate in threads[offset : offset + 50]:
+        # Only this page's threads are read: the phone asks for every page every 5 seconds.
+        for grant in grants[offset : offset + 50]:
+            context = self._decode(peer, grant["context"])
+            candidate = {
+                "thread_id": grant["thread"],
+                "title": context.get("title", "Remote Rem"),
+                "revision": context.get("revision", 1),
+                "project_id": context.get("project_id"),
+                "resource_ids": context.get("resource_ids", []),
+                "provider": context["provider"],
+                "model": context["model"],
+                **(
+                    self.workspace.details(
+                        peer,
+                        grant["thread"],
+                        context,
+                        activity=payload.get("include_activity") is True,
+                    )
+                    if payload.get("include_thread_details")
+                    else {}
+                ),
+                **(
+                    {"can_create": context.get("allow_thread_create") is True}
+                    if payload.get("include_connection")
+                    else {}
+                ),
+            }
             size = len(json.dumps(candidate).encode())
             if page_bytes + size > 45000:
                 break
@@ -1040,7 +1043,7 @@ class DeviceApplication:
                         {
                             "threads_offset": payload["threads_offset"],
                             "next_threads_offset": next_offset
-                            if len(threads) > next_offset
+                            if len(grants) > next_offset
                             else None,
                         }
                         if "threads_offset" in payload
@@ -1142,16 +1145,12 @@ class DeviceApplication:
         """One file transfer step in a granted conversation or Rem's file channel."""
         kind = event["type"]
         db = self.registry.db
-        grant = db.execute(
-            "SELECT 1 FROM device_grants WHERE peer=? AND thread=?",
-            (peer, event["thread_id"]),
-        ).fetchone()
         # Rem's chat has one private file channel per phone, open only
         # while the user lets that phone use Raticode.
         rem_files = event["thread_id"] == self.desktop.files_thread(peer) and self.desktop.allowed(
             peer
         )
-        if grant is None and not rem_files:
+        if not rem_files and not self.has_thread_grant(peer, event["thread_id"]):
             raise PairingError("file_thread_grant_required")
         if kind == "file.offer":
             self.files.offer(peer, event["thread_id"], payload)
@@ -1186,6 +1185,7 @@ class DeviceApplication:
                 )
             ]
         if kind == "file.request":
+            self._hold_offer(peer, event["thread_id"], payload["file_id"])
             db.execute(
                 "INSERT OR REPLACE INTO device_file_sends VALUES (?,?,?,?)",
                 (peer, payload["file_id"], event["thread_id"], event["request_id"]),
@@ -1614,8 +1614,8 @@ class DeviceApplication:
             return f"{self.name} doesn't share that project with that computer"
         if task["type"] != "research" and task["execution_mode"] != "conversation":
             return "Only research and conversation tasks run on another computer for now"
-        provider = task.get("provider")
-        if provider and provider not in (context.get("provider_permissions") or {}):
+        # One that names none would run on this computer's own choice, which may not be allowed.
+        if task.get("provider") not in (context.get("provider_permissions") or {}):
             return f"{self.name} doesn't allow that provider for that computer's work"
         # Its own request sent again isn't another task.
         held = self.registry.db.execute(
@@ -2301,31 +2301,90 @@ class DeviceApplication:
         self, peer: str, thread: str, path: str, origin_request: str | None = None
     ) -> dict[str, Any]:
         with self.registry.transaction():
-            self._trusted(peer)
-            row = self.registry.db.execute(
-                "SELECT context FROM device_grants WHERE peer=? AND thread=?", (peer, thread)
+            target = self._offer_target(peer, thread, path, origin_request)
+            if not self.streams.used_by(peer) or not (
+                self.desktop.allowed(peer) or self._too_large_to_copy(target)
+            ):
+                # A phone that isn't let use Raticode can't tell that this desktop streams, so
+                # it downloads what file events can carry. Larger offers can only be streamed.
+                offer = self.files.snapshot(peer, thread, target.root, target.path, target.identity)
+                return self._emit_offer(peer, thread, offer)
+        # A phone that opens file streams reads the file itself, at any size, so nothing
+        # is copied. Hashing a large file takes a while, so it runs outside the lock and
+        # the permissions are checked again before the offer goes out.
+        offer, version = self.streams.describe(target)
+        with self.registry.transaction():
+            if self._offer_target(peer, thread, path, origin_request) != target:
+                raise PairingError("scoped_file_unavailable")
+            self.streams.remember_offer(peer, thread, offer, target, version)
+            return self._emit_offer(peer, thread, offer)
+
+    @staticmethod
+    def _too_large_to_copy(target: FileTarget) -> bool:
+        try:
+            return target.path.lstat().st_size > MAX_FILE
+        except OSError:
+            return False
+
+    def _hold_offer(self, peer: str, thread: str, identifier: str) -> None:
+        """Copy an offer made for file streams that the phone asks for by file events.
+
+        That happens when Use Raticode from this phone was turned off after the offer. The
+        phone checks the copy against the hash it was offered.
+        """
+        held = self.registry.db.execute(
+            "SELECT 1 FROM device_files WHERE peer=? AND id=?", (peer, identifier)
+        ).fetchone()
+        if held is not None or not self.streams.has_offer(peer, thread, identifier):
+            return
+        target = self.streams.offered(peer, thread, identifier)
+        self.files.snapshot(
+            peer, thread, target.root, target.path, target.identity, identifier=identifier
+        )
+
+    def _emit_offer(self, peer: str, thread: str, offer: dict[str, Any]) -> dict[str, Any]:
+        return self._emit(
+            peer, {"thread_id": thread, "request_id": str(uuid4())}, "file.offer", offer
+        )
+
+    def _offer_target(
+        self, peer: str, thread: str, path: str, origin_request: str | None
+    ) -> FileTarget:
+        """The file a shared thread may send this phone. Inside a registry transaction."""
+        self._trusted(peer)
+        row = self.registry.db.execute(
+            "SELECT context FROM device_grants WHERE peer=? AND thread=?", (peer, thread)
+        ).fetchone()
+        if row is None:
+            raise PairingError("file_thread_grant_required")
+        if origin_request is not None:
+            work = self.registry.db.execute(
+                "SELECT thread FROM device_work WHERE peer=? AND request=?",
+                (peer, origin_request),
             ).fetchone()
-            if row is None:
-                raise PairingError("file_thread_grant_required")
-            if origin_request is not None:
-                work = self.registry.db.execute(
-                    "SELECT thread FROM device_work WHERE peer=? AND request=?",
-                    (peer, origin_request),
-                ).fetchone()
-                if work is None or work[0] != thread or not self.runnable(peer, origin_request):
-                    raise PairingError("originating_request_not_authorized")
-            from gofer.ui.device_chat import validate_context
+            if work is None or work[0] != thread or not self.runnable(peer, origin_request):
+                raise PairingError("originating_request_not_authorized")
+        from gofer.ui.device_chat import validate_context
 
-            context = validate_context(self._decode(peer, row[0]))
-            offer = self._thread_snapshot(peer, thread, context, Path(path))
-            return self._emit(
-                peer, {"thread_id": thread, "request_id": str(uuid4())}, "file.offer", offer
-            )
+        return self.thread_target(validate_context(self._decode(peer, row[0])), Path(path))
 
-    def _thread_snapshot(
-        self, peer: str, thread: str, context: dict[str, Any], path: Path
-    ) -> dict[str, Any]:
-        """Snapshot a file from a shared thread's project folders for that thread."""
+    def has_thread_grant(self, peer: str, thread: str) -> bool:
+        """Whether this thread is still shared with the phone. Under the registry lock."""
+        row = self.registry.db.execute(
+            "SELECT 1 FROM device_grants WHERE peer=? AND thread=?", (peer, thread)
+        ).fetchone()
+        return row is not None
+
+    def offered_target(self, peer: str, params: dict[str, Any]) -> FileTarget:
+        """The file behind an offer in a thread still shared with this phone."""
+        thread = str(params.get("thread_id") or "")
+        if not self.has_thread_grant(peer, thread):
+            raise PairingError("file_thread_grant_required")
+        return self.streams.offered(peer, thread, str(params.get("file_id") or ""))
+
+    @staticmethod
+    def thread_target(context: dict[str, Any], path: Path) -> FileTarget:
+        """Where a file from a shared thread's project folders is read from."""
         root = Path(context["project_path"])
         identity = context["project_identity"]
         if context.get("desktop_parity"):
@@ -2340,8 +2399,7 @@ class DeviceApplication:
             if selected is None:
                 raise PairingError("file_not_in_open_desktop_project")
             root, identity = Path(selected["root"]), selected["identity"]
-        offer: dict[str, Any] = self.files.snapshot(peer, thread, root, path, identity)
-        return offer
+        return FileTarget(root, path, identity)
 
     def spawn_thread(self, peer: str, origin_request: str, action: dict[str, Any]) -> None:
         """Apply the same explicit Rem child-thread action as the desktop renderer."""

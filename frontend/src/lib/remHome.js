@@ -39,6 +39,7 @@ export const RUN_STATES = Object.freeze({
   // Not run states: a task card for a task that waits for other tasks (task.dependency).
   waiting: { label: "Waiting for another task", tone: "neutral", active: false, spinning: false },
   held: { label: "On hold", tone: "attention", active: false, spinning: false },
+  deleted: { label: "Deleted", tone: "neutral", active: false, spinning: false },
 });
 export const runState = (state, needsUser, pausedBy) => state === "blocked" && needsUser === false
   ? { ...RUN_STATES.blocked, label: "Couldn't finish", tone: "danger" }
@@ -123,12 +124,17 @@ const GROUPS = [
   { id: "done", label: "Done", kinds: ["done"] },
 ];
 export function groupTasks(tasks = [], now = new Date()) {
-  const visible = tasks.filter(task => !task.deleted_at);
+  const kinds = new Map(GROUPS.flatMap(group => group.kinds.map(kind => [kind, group.id])));
+  const grouped = new Map(GROUPS.map(group => [group.id, []]));
+  // Each task's state and sort key are worked out once: Done alone can hold hundreds.
+  for (const task of tasks) {
+    if (task.deleted_at) continue;
+    const activity = taskActivity(task, now);
+    const id = kinds.get(activity.kind);
+    grouped.get(id)?.push({ item: { task, activity }, key: sortKey({ task }, id) });
+  }
   return GROUPS.map(group => {
-    const items = visible
-      .map(task => ({ task, activity: taskActivity(task, now) }))
-      .filter(item => group.kinds.includes(item.activity.kind))
-      .sort((a, b) => sortKey(a, group.id).localeCompare(sortKey(b, group.id)));
+    const items = grouped.get(group.id).sort((a, b) => a.key.localeCompare(b.key)).map(entry => entry.item);
     return { ...group, label: group.id === "attention" && items.every(item => item.task.last_run?.needs_user === false) ? "Updates" : group.label, items };
   }).filter(group => group.items.length);
 }
@@ -337,14 +343,20 @@ export function afterEditable(task, draft) {
 export function workStatus(work, tasks = []) {
   if (!work) return null;
   const task = tasks.find(item => item.id === work.task_id);
-  // A card without a run (a task on hold) follows the task: waiting, held, then its first run.
+  // A card without a run follows the task while it waits and when its first run starts.
   const run = !work.run_id ? task?.active_run || task?.last_run || undefined
     : task?.active_run && task.active_run.id === work.run_id ? task.active_run
       : task?.last_run && task.last_run.id === work.run_id ? task.last_run
         : (task?.recent_runs || []).find(item => item.id === work.run_id);
   // The card's own state is the run's as the desktop last served the chat; it covers
   // a run the task list no longer has, such as one of a deleted task.
-  const state = run?.state || (!work.run_id && task?.dependency ? (task.dependency.state === "held" ? "held" : "waiting") : work.state);
+  const dependency = !work.run_id && !run ? task?.dependency : null;
+  let state = run?.state || work.state;
+  if (dependency) {
+    state = task.state === "paused" ? "paused" : dependency.state === "held" ? "held" : "waiting";
+  }
+  const status = runState(state, run?.needs_user ?? work.needs_user, run?.paused_by || run?.paused?.by || work.paused_by);
+  const sleep = runSleep(run);
   return {
     task,
     run,
@@ -360,9 +372,10 @@ export function workStatus(work, tasks = []) {
     taskId: task?.id || work.task_id || "",
     // Paused by you, or by self-work making way for your own work.
     pausedBy: state === "paused" ? (run ? pausedBy(run) : work.paused_by === "priority" ? "priority" : "user") : "",
-    ...runState(state, run?.needs_user ?? work.needs_user, run?.paused_by || run?.paused?.by || work.paused_by),
-    label: (runSleep(run) && sleepLabel(runSleep(run))) || (runState(state).active && activeLabel(run)) || runState(state, run?.needs_user ?? work.needs_user, run?.paused_by || run?.paused?.by || work.paused_by).label,
-    sleeping: Boolean(runSleep(run)),
+    ...status,
+    label: (state === "waiting" && dependency?.state === "met" && "Starting soon")
+      || (sleep && sleepLabel(sleep)) || (status.active && activeLabel(run)) || status.label,
+    sleeping: Boolean(sleep),
   };
 }
 
@@ -390,11 +403,13 @@ export function replyGroups(messages = [], extras = []) {
     if (!members.has(root)) members.set(root, []);
     members.get(root).push(message);
   }
-  // Replies in the order the desktop lists them, then any it doesn't know yet (unsent ones).
+  // Each summary lists only its own window. Stored positions span pages. Keep
+  // summary order for older backends and put unsent replies last.
   for (const [root, replies] of members) {
     const order = new Map((byId.get(root).replies?.ids || []).map((id, index) => [id, index]));
     const rank = message => (order.has(message.id) ? order.get(message.id) : order.size);
-    members.set(root, replies.map((message, index) => [message, index]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map(([message]) => message));
+    const position = message => message.reply_seq || Infinity;
+    replies.sort((a, b) => position(a) - position(b) || rank(a) - rank(b));
   }
   return { byId, groupOf, members };
 }

@@ -27,7 +27,7 @@ import java.util.Random
 
 /**
  * A message waiting on the phone for its files goes first, against `live-device-fixture.py --workspace --remote
- * --desktop --slow-files`, whose desktop takes 150 ms per 16 KiB chunk. A second message sent right after it, before
+ * --desktop --slow-files`, whose desktop takes 400 ms per 16 KiB chunk. A second message sent right after it, before
  * the chat shows it waiting and turns Send off, doesn't overtake it: it comes back with the reason, and the desktop
  * gets only the first, once its picture has arrived.
  */

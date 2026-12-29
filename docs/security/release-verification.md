@@ -21,7 +21,9 @@ An advisory with no fixed release yet can be allowed in `python-audit-exceptions
 Each exception names one advisory (its ID or an alias), one package and one exact
 version, with a reason and an expiry date. A relock to another version, an expired
 exception or any other advisory still fails, and the published audit JSON keeps the
-allowed advisory. The script prints a note when an exception is no longer needed.
+allowed advisory. An exception stops covering its advisory as soon as pip-audit lists
+a fixed version, so the release relocks to the fix; an exception with no reason, or one
+listed twice, fails too. The script prints a note when an exception is no longer needed.
 
 ## Engine check
 

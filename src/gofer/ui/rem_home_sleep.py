@@ -24,11 +24,12 @@ Run fields:
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from gofer.ui import rem_running_task
 from gofer.ui.tool_server import TOOL_FAILURE_HINT, ToolServer
 from gofer.utils.instants import stored_instant
 
@@ -88,7 +89,13 @@ def offered(run: dict[str, Any], role: str) -> bool:
 
 
 def guidance(run: dict[str, Any], role: str) -> str:
-    return WAIT_GUIDANCE + (SLEEP_GUIDANCE if offered(run, role) else "")
+    if not offered(run, role):
+        return WAIT_GUIDANCE
+    return (
+        WAIT_GUIDANCE
+        + SLEEP_GUIDANCE
+        + ("" if run.get("remote_origin") else rem_running_task.GUIDANCE)
+    )
 
 
 def asleep(run: dict[str, Any] | None) -> bool:
@@ -319,7 +326,13 @@ def public(run: dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 @contextmanager
-def sleep_tools(home: RemHome, run: dict[str, Any], role: str) -> Iterator[dict[str, Any] | None]:
+def sleep_tools(
+    home: RemHome,
+    run: dict[str, Any],
+    role: str,
+    *,
+    on_question: Callable[[bool], None] | None = None,
+) -> Iterator[dict[str, Any] | None]:
     """Serve ``rem_wait.sleep`` for one worker turn; revoked when the turn ends.
 
     Every call checks that the run is still at this turn's epoch, so a Stop, an edit or a
@@ -330,6 +343,11 @@ def sleep_tools(home: RemHome, run: dict[str, Any], role: str) -> Iterator[dict[
         return
 
     def call(name: str, arguments: dict[str, Any]) -> Any:
+        if name == "message" and not run.get("remote_origin"):
+            result = rem_running_task.send(home, run, arguments)
+            if on_question and result["sent"] and arguments.get("kind") == "question":
+                on_question("command" in arguments)
+            return result
         if name != "sleep":
             raise ValueError("Unknown tool")
         with home.store.connect() as db:
@@ -350,6 +368,7 @@ def sleep_tools(home: RemHome, run: dict[str, Any], role: str) -> Iterator[dict[
     url = server.register(
         call,
         [
+            *([] if run.get("remote_origin") else [rem_running_task.TOOL]),
             {
                 "name": "sleep",
                 "description": (
@@ -382,8 +401,9 @@ def sleep_tools(home: RemHome, run: dict[str, Any], role: str) -> Iterator[dict[
                     "additionalProperties": False,
                 },
                 "annotations": {"readOnlyHint": False},
-            }
+            },
         ],
+        "Use message for running task updates and questions when available. "
         "Use sleep only for waits on things outside Raticode that take longer than about "
         "10 minutes.",
         label="Wait",

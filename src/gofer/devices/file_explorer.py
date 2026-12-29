@@ -12,8 +12,8 @@ the project. Links are listed but never opened. Files that may hold credentials
 
 ``files.text`` sends the start of a text file as text, so the phone can show
 code, notes and logs of any size without downloading them. ``files.open`` offers
-the whole file (at most 10 MiB) on the phone's Rem chat file channel, through
-the normal end-to-end file transfer, for pictures, videos, PDFs and other files.
+the whole file (at most 10 MiB) on the phone's Rem chat file channel, for phones
+from before file streams (``file_streams.py``), which open a file of any size.
 Nothing here writes, renames or deletes anything.
 """
 
@@ -31,7 +31,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from gofer.devices.desktop_control import _HIDDEN, Refused
-from gofer.devices.files import MAX_FILE
 from gofer.utils.atomic_output import open_folder_below
 
 if TYPE_CHECKING:
@@ -54,7 +53,6 @@ NO_FILE = "This file is no longer on your computer."
 NOT_FILE = "This is not a regular file, so it can't be opened from the phone."
 LINKED = "This is a link to somewhere else, so the phone doesn't follow it."
 SENSITIVE = "This file may hold passwords, keys or sign-ins, so it stays on your computer."
-TOO_LARGE = "This file is larger than the 10 MB a phone can download. Open it on your computer."
 UNREADABLE = "Your computer couldn't read this."
 UNSUPPORTED = "Browsing files from the phone isn't supported on this computer's system."
 
@@ -341,11 +339,10 @@ def read(op: str, data: dict[str, Any], projects: dict[str, dict[str, str]]) -> 
 def offer_target(
     projects: dict[str, dict[str, str]], params: dict[str, Any], data_dir: Path | None = None
 ) -> tuple[str, Path, Path, os.stat_result]:
-    """The project folder and file a ``files.open`` names, checked before the snapshot."""
+    """The project folder and file the phone names, checked before it is opened to send."""
     identifier, root = _project(projects, params)
     names = parts(params.get("path"))
     with _file(root, names, data_dir) as (_, info):
-        if info.st_size > MAX_FILE:
-            raise Refused("unavailable", TOO_LARGE)
+        checked = info
     resolved = Path(root).resolve()
-    return identifier, resolved, resolved.joinpath(*names), info
+    return identifier, resolved, resolved.joinpath(*names), checked

@@ -6,9 +6,10 @@ A message joins a thread, the group of replies under its first message (its root
 - Rem's answer to a request joins the request's thread, so every prompt a Rem answers
   becomes a thread, and its tasks and files show on the outside of it;
 - every message about a task (its Started card, a Scheduled card, a restart's notice, an
-  update, a follow-up with new instructions) joins the thread the task already has, its
-  first message's, so a task started again from a later message still lands there; a new
-  task joins the request it came from (``task_origin``). A new task self-work starts has
+  update, a follow-up with new instructions, an @You message from its worker while it
+  runs) joins the thread the task already has, its first message's, so a task started
+  again from a later message still lands there; a new task joins the request it came
+  from (``task_origin``). A new task self-work starts has
   neither: it joins the thread of the objective it serves, or its Rem's one thread for
   self-work toward no objective (``self_work_root``), so a busy session lists a few
   threads rather than one per task. The first such card starts that thread, listed with
@@ -42,6 +43,13 @@ Known = Callable[[str], "tuple[str, str] | None"]
 
 # The most replies one group sends beyond what the chat already holds, newest kept.
 MAX_EXTRA_REPLIES = 200
+REPLY_PAGE = 50
+# The index can exclude replaced messages. Whether a legacy notice duplicates
+# another message depends on the rest of the run, including rows outside a page.
+NOT_REPLACED = "json_type(body, '$.replaced_by') IS NOT 'text'"
+VISIBLE = (
+    f"{NOT_REPLACED} AND CASE WHEN id GLOB 'queued-*' THEN NOT duplicate_notice(body) ELSE 1 END"
+)
 
 
 def answered_request(identity: str, rem_id: str = "") -> str | None:
@@ -89,6 +97,30 @@ def root_of(
     return None
 
 
+def task_of(db: sqlite3.Connection, item: dict[str, Any]) -> tuple[str, str]:
+    """The IDs of the task and run Rem message [item] is about, each ``""`` when unknown.
+
+    A task card names both. A running task's @You message (``running_task``) names only its
+    run: the run's row has the task, and once the run is cleaned up, its cards still do.
+    """
+    work = item.get("work")
+    if isinstance(work, dict) and work.get("task_id"):
+        return str(work["task_id"]), str(work.get("run_id") or "")
+    running = item.get("running_task")
+    run_id = str(running.get("run_id") or "") if isinstance(running, dict) else ""
+    if not run_id:
+        return "", ""
+    row = (
+        db.execute("SELECT task FROM runs WHERE id=?", (run_id,)).fetchone()
+        or db.execute(
+            "SELECT json_extract(body, '$.work.task_id') FROM messages "
+            "WHERE json_extract(body, '$.work.run_id')=? ORDER BY seq LIMIT 1",
+            (run_id,),
+        ).fetchone()
+    )
+    return str(row[0] or "") if row else "", run_id
+
+
 def task_origin(
     db: sqlite3.Connection, item: dict[str, Any], before: int | None = None
 ) -> str | None:
@@ -101,11 +133,12 @@ def task_origin(
     neither, such as one self-work starts: its own first card starts a thread. [before]
     limits the first message to messages stored before seq [before].
     """
-    work = item.get("work")
-    if item.get("role") == "user" or not isinstance(work, dict) or not work.get("task_id"):
+    if item.get("role") == "user":
+        return None
+    task_id, run_id = task_of(db, item)
+    if not task_id:
         return None
     identity = str(item["id"])
-    task_id = str(work["task_id"])
     first = db.execute(
         "SELECT id FROM messages WHERE json_extract(body, '$.work.task_id')=? AND id!=? "
         "AND seq<? AND id NOT LIKE 'reply-%' AND id NOT LIKE 'files-%' ORDER BY seq LIMIT 1",
@@ -113,7 +146,6 @@ def task_origin(
     ).fetchone()
     if first:
         return str(first[0])
-    run_id = str(work.get("run_id") or "")
     occurrence: Any = None
     recipe: Any = None
     if run_id:
@@ -285,14 +317,16 @@ def self_work_root(db: sqlite3.Connection, item: dict[str, Any]) -> str | None:
 
 
 # Named anew whenever the rules change, so stored messages are grouped by the newest.
-STAMPED_SETTING = "reply_roots_stamped_3"
+STAMPED_SETTING = "reply_roots_stamped_4"
 
 
 def stamp_existing(db: sqlite3.Connection) -> int:
     """Give messages written before groups existed their ``reply_root``, oldest first.
 
     Runs once per data folder. Only IDs and reply links are read, never whole bodies,
-    and only messages that join a group are rewritten. Returns how many were.
+    and only messages that join a group are rewritten. A reply stored under a message that
+    joins a group only now, such as an answer to an @You question, moves to that group with
+    it, so no group is inside another. Returns how many were rewritten.
     """
     runs = {
         str(identity): request
@@ -303,10 +337,11 @@ def stamp_existing(db: sqlite3.Connection) -> int:
     }
     seen: dict[str, tuple[str, str]] = {}
     stamped: list[tuple[str, str]] = []
-    for seq, identity, role, refers_to, rem_id, root, work in db.execute(
+    for seq, identity, role, refers_to, rem_id, root, work, running in db.execute(
         "SELECT seq, id, json_extract(body, '$.role'), json_extract(body, '$.refers_to'), "
         "json_extract(body, '$.rem_id'), json_extract(body, '$.reply_root'), "
-        "json_extract(body, '$.work') FROM messages ORDER BY seq"
+        "json_extract(body, '$.work'), json_extract(body, '$.running_task') "
+        "FROM messages ORDER BY seq"
     ).fetchall():
         identity, role = str(identity), str(role or "rem")
         if root is None:
@@ -319,18 +354,41 @@ def stamp_existing(db: sqlite3.Connection) -> int:
             item = {"id": identity, "role": role, "refers_to": refers_to}
             if work:
                 item["work"] = json.loads(work)
+            if running:
+                item["running_task"] = json.loads(running)
             root = resolve(db, item, base, asked, seen.get, before=int(seq))
             if root:
                 stamped.append((root, identity))
+        elif moved := seen.get(str(root), ("", ""))[1]:
+            root = moved
+            stamped.append((root, identity))
         seen[identity] = (role, str(root or ""))
     db.executemany("UPDATE messages SET body=json_set(body, '$.reply_root', ?) WHERE id=?", stamped)
     return len(stamped)
 
 
+def reply_positions(db: sqlite3.Connection, messages: list[dict[str, Any]]) -> None:
+    """Mark gaps even when chat history and the newest replies overlap only in part.
+
+    Look up the preceding sequence through the reply index without fetching its body.
+    Sequences order pages even if several replies carry the same timestamp.
+    """
+    replies = {m["id"]: m for m in messages if m.get("reply_root")}
+    if not replies:
+        return
+    for identity, seq, previous in db.execute(
+        "SELECT m.id, m.seq, (SELECT seq FROM messages "
+        "WHERE json_extract(body, '$.reply_root')=json_extract(m.body, '$.reply_root') "
+        f"AND {VISIBLE} AND seq < m.seq ORDER BY seq DESC LIMIT 1) "
+        "FROM messages m WHERE m.id IN (SELECT value FROM json_each(?))",
+        (json.dumps(list(replies)),),
+    ):
+        replies[identity].update(reply_seq=seq, previous_reply_seq=previous or 0)
+
+
 def extras(
     db: sqlite3.Connection,
     messages: list[dict[str, Any]],
-    hidden: Callable[[list[dict[str, Any]]], set[str]],
 ) -> list[dict[str, Any]]:
     """The roots and replies of the groups [messages] touch that aren't among them.
 
@@ -350,7 +408,7 @@ def extras(
         f"WITH roots(root) AS (VALUES {marks}) "
         "SELECT roots.root, seq, id, body FROM roots JOIN messages ON seq IN ("
         "SELECT seq FROM messages WHERE json_extract(body, '$.reply_root')=roots.root "
-        "ORDER BY seq DESC LIMIT ?)",
+        f"ORDER BY seq DESC LIMIT ?) WHERE {VISIBLE}",
         [*sorted(roots), MAX_EXTRA_REPLIES],
     )
     roots_with_replies: set[str] = set()
@@ -360,14 +418,15 @@ def extras(
         if identity not in shown:
             wanted[identity] = (int(seq), json.loads(body))
     for root in roots_with_replies - shown - wanted.keys():
-        row = db.execute("SELECT seq, body FROM messages WHERE id=?", (root,)).fetchone()
+        row = db.execute(
+            f"SELECT seq, body FROM messages WHERE id=? AND {VISIBLE}", (root,)
+        ).fetchone()
         if row:
             wanted[root] = (int(row[0]), json.loads(row[1]))
     found = [message for _, message in sorted(wanted.values(), key=lambda item: item[0])]
     for message in found:
         message.pop("diagnostic", None)
-    gone = hidden(found)
-    return [m for m in found if m["id"] not in gone]
+    return found
 
 
 def _file_key(item: dict[str, Any]) -> str:
@@ -442,7 +501,7 @@ TITLE_MAX = 80
 STARTS_ALONE = (
     "json_extract(body, '$.reply_root') IS NULL "
     "AND json_extract(body, '$.work.task_id') IS NOT NULL "
-    "AND coalesce(json_extract(body, '$.role'), 'rem') != 'user'"
+    f"AND coalesce(json_extract(body, '$.role'), 'rem') != 'user' AND {VISIBLE}"
 )
 
 
@@ -490,7 +549,7 @@ def _groups_by_id(db: sqlite3.Connection, ids: list[str]) -> dict[str, tuple[int
     places = ",".join("?" * len(ids))
     rows = db.execute(
         "SELECT json_extract(body, '$.reply_root') AS root, count(*), max(seq) FROM messages "
-        f"WHERE root IN ({places}) GROUP BY root",
+        f"WHERE root IN ({places}) AND {VISIBLE} GROUP BY root",
         ids,
     )
     groups = {str(root): (int(count), int(seq)) for root, count, seq in rows}
@@ -502,7 +561,7 @@ def _groups_by_id(db: sqlite3.Connection, ids: list[str]) -> dict[str, tuple[int
 def _newest_groups(db: sqlite3.Connection) -> dict[str, tuple[int, int]]:
     rows = db.execute(
         "SELECT json_extract(body, '$.reply_root') AS root, count(*), max(seq) FROM messages "
-        "WHERE root IS NOT NULL GROUP BY root ORDER BY max(seq) DESC LIMIT ?",
+        f"WHERE root IS NOT NULL AND {VISIBLE} GROUP BY root ORDER BY max(seq) DESC LIMIT ?",
         (MAX_THREADS,),
     ).fetchall()
     groups = {str(root): (int(count), int(seq)) for root, count, seq in rows}
@@ -531,9 +590,7 @@ class _Summary:
     tasks: set[str] = field(default_factory=set)
 
 
-def _summaries(
-    db: sqlite3.Connection, groups: dict[str, tuple[int, int]], hidden: set[str] | None = None
-) -> dict[str, _Summary]:
+def _summaries(db: sqlite3.Connection, groups: dict[str, tuple[int, int]]) -> dict[str, _Summary]:
     if not groups:
         return {}
     keys = sorted(groups)
@@ -541,7 +598,7 @@ def _summaries(
     roots = {
         str(identity): json.loads(body)
         for identity, body in db.execute(
-            f"SELECT id, body FROM messages WHERE id IN ({places})", keys
+            f"SELECT id, body FROM messages WHERE id IN ({places}) AND {VISIBLE}", keys
         )
     }
     newest = {
@@ -573,12 +630,10 @@ def _summaries(
     for root, identity, role, rem_id, task in db.execute(
         "SELECT json_extract(body, '$.reply_root'), id, json_extract(body, '$.role'), "
         "json_extract(body, '$.rem_id'), json_extract(body, '$.work.task_id') "
-        f"FROM messages WHERE json_extract(body, '$.reply_root') IN ({places}) "
-        f"OR id IN ({places}) ORDER BY seq",
+        f"FROM messages WHERE (json_extract(body, '$.reply_root') IN ({places}) "
+        f"OR id IN ({places})) AND {VISIBLE} ORDER BY seq",
         [*keys, *keys],
     ):
-        if hidden and identity in hidden:
-            continue
         summary = summaries.get(str(root or identity))
         if summary is None:
             continue
@@ -703,53 +758,34 @@ class _SearchEntry:
     name: str
 
 
-def _search_index(db: sqlite3.Connection) -> tuple[list[_SearchEntry], set[str]]:
-    """Visible activity and case-folded default names, independent of each user's marks."""
-    from gofer.ui.rem_home_store import hidden_in_run
+def _search_index(db: sqlite3.Connection) -> list[_SearchEntry]:
+    """Visible activity and case-folded default names, independent of each user's marks.
 
-    # Opening a thread leaves out edited requests, their cancelled replies and
-    # redundant start notices. None can supply a name, activity or a participant.
-    hidden = {
-        key
-        for (key,) in db.execute(
-            """SELECT id FROM messages WHERE instr(body, '"replaced_by"')
-               AND json_type(body, '$.replaced_by') = 'text'"""
-        )
-    }
-    hidden.update(
-        key
-        for key, body in db.execute(
-            "SELECT id, body FROM messages WHERE id GLOB 'queued-*' "
-            "AND json_extract(body, '$.body') GLOB 'Started *.'"
-        )
-        if hidden_in_run(db, json.loads(body))
-    )
+    Edited requests, their cancelled replies and redundant start notices fail
+    ``VISIBLE``, so none can supply a name, activity or a participant.
+    """
     # A task card can be both a standalone thread and the root of later replies.
     # Group before applying the cursor so it can't reappear on a later page.
     rows = db.execute(
         f"""
         WITH activity AS (
-            SELECT json_extract(body, '$.reply_root') AS root, seq, 1 AS reply, id
-            FROM messages WHERE json_extract(body, '$.reply_root') IS NOT NULL
-            UNION ALL SELECT id, seq, 0, id FROM messages WHERE {STARTS_ALONE}
+            SELECT json_extract(body, '$.reply_root') AS root, seq, 1 AS reply
+            FROM messages WHERE json_extract(body, '$.reply_root') IS NOT NULL AND {VISIBLE}
+            UNION ALL SELECT id, seq, 0 FROM messages WHERE {STARTS_ALONE}
         )
         SELECT root, sum(reply), max(seq) AS newest FROM activity
-        WHERE id NOT IN (SELECT value FROM json_each(?)) GROUP BY root
-        ORDER BY newest DESC
-        """,
-        (json.dumps(sorted(hidden)),),
+        GROUP BY root ORDER BY newest DESC
+        """
     )
     # Only the compact entries survive a batch. Keep message bodies out of the sort.
     entries = []
     while batch := rows.fetchmany(MAX_THREADS):
-        keys = [key for key, _, _ in batch if key not in hidden]
-        if not keys:
-            continue
+        keys = [key for key, _, _ in batch]
         names = {}
         for key, objective, body, task in db.execute(
             "SELECT id, json_extract(body, '$.thread_title'), json_extract(body, '$.body'), "
             "json_extract(body, '$.work.title') FROM messages "
-            f"WHERE id IN ({','.join('?' * len(keys))})",
+            f"WHERE id IN ({','.join('?' * len(keys))}) AND {VISIBLE}",
             keys,
         ):
             # An objective is searchable beyond the shortened title shown in the list.
@@ -758,7 +794,7 @@ def _search_index(db: sqlite3.Connection) -> tuple[list[_SearchEntry], set[str]]
         for key, count, seq in batch:
             if key in names:
                 entries.append(_SearchEntry(key, count, seq, names[key]))
-    return entries, hidden
+    return entries
 
 
 class ConversationSearch:
@@ -767,9 +803,9 @@ class ConversationSearch:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._counter = -1
-        self._index: tuple[list[_SearchEntry], set[str]] = ([], set())
+        self._index: list[_SearchEntry] = []
 
-    def read(self, db: sqlite3.Connection) -> tuple[list[_SearchEntry], set[str]]:
+    def read(self, db: sqlite3.Connection) -> list[_SearchEntry]:
         counter = _message_counter(db)
         with self._lock:
             if counter == self._counter:
@@ -802,7 +838,7 @@ def search_conversations(
         return {"conversation_threads": [], "next": None}
     limit = max(1, min(limit, 30))
     marks = saved.get("threads") or {}
-    entries, hidden = index.read(db)
+    entries = index.read(db)
 
     def matches() -> Iterator[tuple[str, tuple[int, int]]]:
         for entry in entries:
@@ -820,7 +856,7 @@ def search_conversations(
     candidates = matches()
     found: dict[str, _Summary] = {}
     while batch := dict(islice(candidates, limit + 1)):
-        for key, summary in _summaries(db, batch, hidden).items():
+        for key, summary in _summaries(db, batch).items():
             if (mine and not summary.involved) or (rem_id and rem_id not in summary.speakers):
                 continue
             if len(found) == limit:
@@ -914,7 +950,8 @@ def change_thread(
     change it can't make.
     """
     newest = db.execute(
-        "SELECT max(seq) FROM messages WHERE json_extract(body, '$.reply_root')=?", (root,)
+        f"SELECT max(seq) FROM messages WHERE json_extract(body, '$.reply_root')=? AND {VISIBLE}",
+        (root,),
     ).fetchone()[0]
     if newest is None:
         # A task's card no one has answered yet: the thread is that card alone.

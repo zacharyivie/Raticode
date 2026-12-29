@@ -1,5 +1,9 @@
 package dev.raticode.mobile.live
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -74,13 +78,37 @@ class RemSendTest {
         assertEquals(listOf(second), RemSend.pending(listOf(third), listOf(second), setOf(third.id)))
     }
 
-    @Test fun aMessageThatCouldntBeQueuedComesBackAheadOfWhatWasTypedSince() {
-        assertEquals("First thought", RemSend.restoredDraft("First thought", ""))
-        assertEquals("First thought\nSecond thought", RemSend.restoredDraft("First thought", "Second thought"))
-        assertEquals("Typed since", RemSend.restoredDraft("  ", "Typed since"))
-        assertEquals(RemSend.MAX_CHARS, RemSend.restoredDraft("a".repeat(3000), "b".repeat(3000)).length)
-        assertEquals(listOf("f1", "f2", "f3"), RemSend.restoredFiles(listOf("f1", "f2"), listOf("f2", "f3"), 8))
-        assertEquals(listOf("f1", "f2"), RemSend.restoredFiles(listOf("f1", "f2"), listOf("f3"), 2))
+    @Test fun recoveryNeedsAnEmptyMessageBox() {
+        fun occupied(text: String = "", files: List<String> = emptyList(), reading: Boolean = false,
+                     reply: RemReference? = null, edit: RemRich.Edit? = null) = RemSend.hasDraft(text, files, reading, reply, edit)
+        assertFalse(occupied())
+        assertTrue(occupied("Next thought"))
+        assertTrue(occupied(" "))
+        assertTrue(occupied(files = listOf("screenshot")))
+        assertTrue(occupied(reading = true))
+        assertTrue(occupied(reply = RemReference("quoted")))
+        assertTrue(occupied(edit = RemRich.Edit("editing")))
+    }
+
+    @Test fun editRecoversOnlyTheFailedMessagesWordsAvailableFilesAndQuote() {
+        val files = listOf("budget", "notes", "missing").map { id ->
+            LiveClient.LiveFile(id, "files", "$id.txt", if (id == "missing") "failed" else "available", "upload", 10, 10)
+        }
+        fun unsent(text: String, fileIds: List<String>, replyTo: RemReference? = null) =
+            LiveClient.RemUnsent(RemSend.Queued("id-$text", text, fileIds, replyTo?.id), "Connection lost.", replyTo, null)
+        val failed = unsent("Check the totals", listOf("budget", "missing"), RemReference("costs"))
+        val next = LiveClient.RemHeld("Review the notes", listOf("notes"), replyTo = RemReference("meeting"))
+        val empty = LiveClient.RemHeld("", emptyList())
+        fun recover(message: LiveClient.RemUnsent, draft: LiveClient.RemHeld) = RemSend.forEdit(message,
+            RemSend.hasDraft(draft.text, draft.fileIds, false, draft.replyTo, draft.edit), files, "files")
+        assertEquals(null, recover(failed, next))
+        assertEquals(next, recover(unsent(next.text, next.fileIds, next.replyTo), empty))
+        assertEquals(LiveClient.RemHeld("Check the totals", listOf("budget"), RemReference("costs")), recover(failed, empty))
+        // An upload on another channel, or a download, can't go with the retry either.
+        assertEquals(emptyList<String>(), RemSend.availableFiles(listOf("budget"), files, "other"))
+        val plain = unsent("Just the words", emptyList())
+        assertEquals(null, recover(plain, next))
+        assertEquals(LiveClient.RemHeld("Just the words", emptyList()), recover(plain, empty))
     }
 
     @Test fun theBoxSaysYouCanKeepTypingWhileRemReplies() {
@@ -98,5 +126,22 @@ class RemSendTest {
         assertEquals("Message this conversation", thread(false, true))
         assertEquals("Message this conversation · @ to pick a Rem", thread(true, true))
         assertEquals("Offline. Sends on reconnect", thread(false, false))
+    }
+
+    @Test fun aMessageThePhoneGaveUpOnNeverGoesLater() = runBlocking {
+        // The queue's thread is busy connecting for longer than the sender waits.
+        val late = SendClaim(); val answer = CompletableDeferred<String>()
+        assertEquals(null, late.queuedWithin(1, answer))
+        assertFalse("the queue finds it called off", late.take())
+        // One the queue took just before the wait ended is awaited, not reported as unsent.
+        val taken = SendClaim(); val slow = CompletableDeferred<String>()
+        assertTrue(taken.take()); assertFalse(taken.giveUp())
+        val waiting = async { taken.queuedWithin(1, slow) }
+        delay(30); assertFalse(waiting.isCompleted)
+        slow.complete("request-1")
+        assertEquals("request-1", waiting.await())
+        // A failure is an answer too.
+        val failed = SendClaim().also { it.take() }
+        assertEquals(null, failed.queuedWithin(1000, CompletableDeferred("")))
     }
 }

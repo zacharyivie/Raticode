@@ -7,7 +7,7 @@ import org.json.JSONObject
  * When Rem's message box on the phone can send, as on the desktop: Rem replying, or an earlier message still on its
  * way to the desktop, never stops the next one. The desktop keeps each message unread and Rem reads them together
  * after its quiet wait ([RemHome.WAITING]), so you can send several in a row. The box empties the moment you tap Send,
- * ready for the next message; one the phone couldn't queue comes back ahead of anything typed meanwhile. Like a thread's
+ * ready for the next message; one the phone couldn't queue comes back only if the box is still free. Like a thread's
  * chat, Rem's chat sends while the phone reconnects too: the message waits in the encrypted outbox as [Queued] and goes
  * once the desktop answers again.
  */
@@ -29,12 +29,21 @@ object RemSend {
     /** Whether a suggested reply under Rem's newest message sends on a tap; Rem replying or a reconnect doesn't stop it either. */
     fun canFollowUp(desktopControl: Boolean, held: Boolean): Boolean = desktopControl && !held
 
-    /** The message box's words when a message the phone couldn't queue comes back: its own [sent] words, then what was [typed] since. */
-    fun restoredDraft(sent: String, typed: String): String =
-        listOf(sent, typed).filter { it.isNotBlank() }.joinToString("\n").take(MAX_CHARS)
+    /** A quote or an edit still owns the message box even after the user clears its words. */
+    fun hasDraft(text: String, files: List<String>, reading: Boolean, replyTo: RemReference?, edit: RemRich.Edit?): Boolean =
+        text.isNotEmpty() || files.isNotEmpty() || reading || replyTo != null || edit != null
 
-    /** The message box's files when such a message comes back: its own [sent] files first, then any added since. */
-    fun restoredFiles(sent: List<String>, added: List<String>, max: Int): List<String> = (sent + added).distinct().take(max)
+    /** Only uploads the desktop still has on Rem's file channel can go with a retry or edit. */
+    fun availableFiles(fileIds: List<String>, files: List<LiveClient.LiveFile>, thread: String?): List<String> =
+        fileIds.filter { id ->
+            files.any { it.id == id && it.thread == thread && it.direction == "upload" && it.state == "available" }
+        }
+
+    /** What Edit on a message that didn't send puts in the message box: nothing while the box holds a draft ([occupied]). */
+    @androidx.annotation.RequiresApi(29)
+    fun forEdit(unsent: LiveClient.RemUnsent, occupied: Boolean, files: List<LiveClient.LiveFile>, thread: String?): LiveClient.RemHeld? =
+        if (occupied) null
+        else LiveClient.RemHeld(unsent.message.text, availableFiles(unsent.message.fileIds, files, thread), unsent.replyTo, unsent.edit)
 
     /** What the empty message box says; [idle] when nothing else applies, such as an opened conversation thread's [Rems.threadHint]. */
     fun placeholder(connected: Boolean, held: Boolean, replying: Boolean, hasFiles: Boolean, severalRems: Boolean,
@@ -86,4 +95,26 @@ object RemSend {
 
     /** The box while Rem replies, as on the desktop: what you type now joins the messages Rem reads next. */
     const val REPLYING = "Rem is replying… keep typing"
+}
+
+/**
+ * One message's place in the send queue, held by whoever waits for it to be queued. The queue shares a thread with
+ * connecting to the desktop, which can take longer than a sender waits. The sender then said "couldn't queue this
+ * message, try again", but the message still went once the thread was free, and so did the second try. Now exactly one
+ * side wins: the queue takes the message, or the sender gives it up and it never goes.
+ */
+class SendClaim {
+    private val settled = java.util.concurrent.atomic.AtomicInteger()
+    /** The queue's side: true when the message may go. */
+    fun take(): Boolean = settled.compareAndSet(0, 1)
+    /** The sender's side: true when the message will never go; false when the queue already has it. */
+    fun giveUp(): Boolean = settled.compareAndSet(0, 2)
+
+    /**
+     * Waits up to [millis] for [queued], the request's ID or "" when it failed. Null when it wasn't queued and won't
+     * be. Once the queue has taken the message, its answer is awaited however long it takes.
+     */
+    suspend fun queuedWithin(millis: Long, queued: kotlinx.coroutines.CompletableDeferred<String>): String? =
+        (kotlinx.coroutines.withTimeoutOrNull(millis) { queued.await() } ?: if (giveUp()) null else queued.await())
+            ?.takeIf { it.isNotEmpty() }
 }

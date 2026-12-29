@@ -54,17 +54,26 @@ def brain_twins(root: Path) -> list[tuple[str, str]]:
     links. Unreadable folders are skipped.
     """
     paths: list[str] = []
-    for parent, dirs, names in os.walk(root, followlinks=False):
-        here = Path(parent)
-        dirs[:] = sorted(
-            name
-            for name in dirs
-            if name not in {".raticode", ".git"} and not (here / name).is_symlink()
-        )
-        for name in sorted(names):
-            path = here / name
-            if not path.is_symlink():
-                paths.append(path.relative_to(root).as_posix())
+    # Library health walks the whole brain every minute, so this asks the folder listing
+    # what each entry is instead of asking about every file on its own.
+    folders = [""]
+    while folders:
+        prefix = folders.pop()
+        inside, names = [], []
+        try:
+            with os.scandir(root / prefix) as entries:
+                for entry in entries:
+                    if entry.is_symlink():
+                        continue
+                    if not entry.is_dir():
+                        names.append(entry.name)
+                    elif entry.name not in {".raticode", ".git"}:
+                        inside.append(entry.name)
+        except OSError:
+            continue
+        paths += [prefix + name for name in sorted(names)]
+        # The last one is read next, so a folder's files come before the next folder's.
+        folders += [f"{prefix}{name}/" for name in sorted(inside, reverse=True)]
     return case_twins(paths)
 
 

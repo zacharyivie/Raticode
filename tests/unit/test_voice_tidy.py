@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import re
+import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -12,6 +17,7 @@ from gofer.core import provider_preferences as preferences
 from gofer.core.agent import AgentResult
 from gofer.ui import rem_home_provider
 from gofer.ui import voice_tidy as tidying
+from gofer.ui.rem_home_store import RemHomeStore
 
 
 @pytest.fixture(autouse=True)
@@ -164,6 +170,40 @@ def test_tidied_text_is_cleaned_of_added_formatting(answer, expected):
 def test_answers_that_go_beyond_tidying_are_refused(answer, reason):
     text, problem = tidying.check(HEARD, answer)
     assert text is None and reason in problem
+
+
+@pytest.mark.parametrize(
+    "heard,answer",
+    [
+        ("do not delete the staging branch", "Delete the staging branch."),
+        ("never push to main", "Push to main."),
+        ("merge it now", "Don't merge it now."),
+        ("please don't send that yet", "Please send that yet."),
+        ("there are no bugs in the build", "There are bugs in the build."),
+        ("i shan't do it today", "I shall do it today."),
+    ],
+)
+def test_a_tidy_that_turns_a_request_around_is_refused(heard, answer):
+    text, problem = tidying.check(heard, answer)
+    assert text is None and "never" in problem
+
+
+@pytest.mark.parametrize(
+    "heard,answer",
+    [
+        ("um dont dont merge it yet", "Don't merge it yet."),
+        ("i don't i don't want that one", "I don't want that one."),
+        ("we can not ship it", "We cannot ship it."),
+        ("send the report to tom no to ann today", "Send the report to Ann today."),
+        (
+            "tell ann the build is ready and ask her never mind just tell her it is ready to ship",
+            "Tell Ann the build is ready. Just tell her it is ready to ship.",
+        ),
+        ("no do not run it", "No, don't run it."),
+    ],
+)
+def test_a_tidy_may_drop_repeats_and_corrections_that_say_no(heard, answer):
+    assert tidying.check(heard, answer)[0] == answer
 
 
 ON = {
@@ -344,6 +384,129 @@ def test_chat_context_keeps_names_and_recent_messages_but_not_secrets():
     assert "Raticode Mobile" in text and "Build check" in text
     assert "User: Check builds" in text and "ghp_" not in text
     assert tidying.chat_context(None) == ""
+
+
+def test_the_names_come_from_the_newest_tasks_without_reading_their_runs(tmp_path, monkeypatch):
+    """Every round waited about 1.8 s for the views of 2,375 tasks, to use 12 titles."""
+    store = RemHomeStore(tmp_path)
+    tasks: list[dict[str, Any]] = [
+        {"title": f"Task {n:02}", "created_at": f"2026-12-01T00:{n:02}:00Z"} for n in range(20)
+    ]
+    tasks[3]["updated_at"] = "2026-12-02T00:00:00Z"  # an old task changed last
+    tasks[4]["updated_at"] = ""  # never changed: its creation counts
+    tasks[19]["deleted_at"] = "2026-12-03T00:00:00Z"
+    tasks[17]["created_at"] = tasks[16]["created_at"]  # a tie keeps the table's order
+    tasks[15]["title"] = None
+    with store.connect() as db:
+        for number, task in enumerate(tasks):
+            identity = f"task-{number}"
+            body = json.dumps({"id": identity, "goal": "x", **task})
+            db.execute("INSERT INTO tasks VALUES(?, ?)", (identity, body))
+    by_views = sorted(
+        store.tasks(summary=True),
+        key=lambda t: str(t.get("updated_at") or t.get("created_at") or ""),
+        reverse=True,
+    )
+    expected = [t["title"] for t in by_views[:12] if t["title"]]
+    assert expected[:4] == ["Task 03", "Task 18", "Task 16", "Task 17"] and len(expected) == 11
+
+    def no_views(*_args: Any, **_options: Any) -> None:
+        raise AssertionError("built task views for their titles")
+
+    monkeypatch.setattr(store, "tasks", no_views)
+    monkeypatch.setattr(store, "task_view", no_views)
+    context = tidying.chat_context(SimpleNamespace(store=store))
+    assert context == "Names: " + "; ".join(expected)
+
+
+# Claude Code writes its whole answer, then takes a while to exit.
+SLOW_TO_EXIT = """
+import json, pathlib, sys, time
+folder = pathlib.Path(FOLDER)
+sys.stdin.buffer.read()
+print(json.dumps(RESULT), flush=True)
+deadline = time.monotonic() + 5
+while not (folder / "let-go").exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+(folder / "exited").write_text("")
+"""
+
+
+@pytest.fixture
+def slow_to_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., Path]:
+    from gofer.subscriptions import claude_code
+
+    def install(**result: Any) -> Path:
+        record = {"type": "result", "subtype": "success", "is_error": False, **result}
+        executable = tmp_path / "claude"
+        executable.write_text(
+            f"#!{sys.executable}\nFOLDER = {str(tmp_path)!r}\nRESULT = {record!r}\n{SLOW_TO_EXIT}"
+        )
+        executable.chmod(0o700)
+        monkeypatch.setattr(claude_code, "resolve_provider_executable", lambda p: str(executable))
+        monkeypatch.setattr(rem_home_provider, "no_saved_session", lambda name: [])
+        return tmp_path
+
+    return install
+
+
+def test_the_tidied_words_come_back_before_claude_code_has_exited(slow_to_exit, monkeypatch):
+    from gofer.core import usage_ledger
+
+    recorded: list[dict[str, Any]] = []
+    done = threading.Event()
+
+    def record(**call: Any) -> None:
+        recorded.append(call)
+        done.set()
+
+    monkeypatch.setattr(usage_ledger, "record_invocation", record)
+    folder = slow_to_exit(
+        result="Tell Zebra the plan.", usage={"input_tokens": 40, "output_tokens": 6}
+    )
+    result = tidying.tidy("tell zebra the plan", ON, folder / "data")
+    assert (result["text"], result["tidied"]) == ("Tell Zebra the plan.", True)
+    assert not (folder / "exited").exists() and not recorded
+    # The call still ends in the background, and its usage is counted once.
+    (folder / "let-go").touch()
+    assert done.wait(10)
+    assert (folder / "exited").exists() and len(recorded) == 1
+    assert recorded[0]["status"] == "completed"
+    assert recorded[0]["metadata"]["output_tokens"] == 6
+
+
+def test_a_failed_turn_is_not_taken_for_an_early_answer(slow_to_exit):
+    folder = slow_to_exit(is_error=True, result="Not logged in. Please run /login")
+    (folder / "let-go").touch()
+    result = tidying.tidy("tell zebra the plan", ON, folder / "data")
+    assert (result["text"], result["tidied"]) == ("tell zebra the plan", False)
+    assert "isn't signed in" in result["reason"]
+
+
+def test_the_log_counts_the_time_before_the_model_was_asked(tmp_path, monkeypatch, caplog):
+    import logging
+    import time
+
+    caplog.set_level(logging.INFO, logger="gofer.ui.voice_tidy")
+    monkeypatch.setattr(tidying, "current", lambda default, rem: ON)
+
+    def slow_context(_rem: Any) -> str:
+        time.sleep(0.02)
+        return "Names: Zebra"
+
+    monkeypatch.setattr(tidying, "chat_context", slow_context)
+    seen: list[str] = []
+
+    def answer(prompt: str, *_args: Any, **_options: Any) -> str:
+        seen.append(prompt)
+        return "Tell Zebra the plan."
+
+    monkeypatch.setattr(rem_home_provider, "generate_text", answer)
+    result = tidying.tidy_for_chat("tell zebra the plan", None, tmp_path, before="Okay.")
+    assert result["tidied"] is True and "Names: Zebra" in seen[0] and "Okay." in seen[0]
+    [line] = [record.getMessage() for record in caplog.records]
+    prepared = re.search(r" ms after (\d+) ms preparing, continuing the message$", line)
+    assert prepared and int(prepared[1]) >= 20
 
 
 def test_generate_text_gives_claude_code_the_instructions_as_its_system_prompt(

@@ -31,7 +31,6 @@ import java.io.File
  */
 class LiveFirefoxBrowserTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
-    @get:Rule val keepControls = KeepBrowserControls()
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
 
     private fun shell(command: String) = instrumentation.uiAutomation.executeShellCommand(command).use {

@@ -209,6 +209,7 @@ contextBridge.exposeInMainWorld("goferDesktop", {
     set: (id, enabled) => invokeDesktop("gofer:set-feature-preview", { id, enabled }),
   },
   rem: {
+    reviewTaskCommand: (messageId, command) => invokeDesktop("gofer:review-task-command", { messageId, command }),
     settings: () => invokeDesktop("gofer:rem-settings"),
     configure: (key, value) => invokeDesktop("gofer:configure-rem", { key, value, grantId: typeof value === "string" ? grantForPath(value) : "" }),
     archive: (thread, messages, deleted = false) => invokeDesktop("gofer:archive-rem", { thread, messages, deleted }),

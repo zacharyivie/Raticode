@@ -5,6 +5,7 @@ import { computerVoiceSession, MAX_INSTRUCTIONS, screenPhonePhrase } from "./com
 
 const SCREEN_FAILED = "Couldn't check your phone's words. Live voice stopped.";
 import { spokenReply, voiceControl } from "./computerVoiceInstructions.js";
+import { spokenControls } from "./spokenControls.js";
 
 const require = createRequire(import.meta.url);
 const { createInstructionQueue } = require("../../electron/computer-instructions.cjs");
@@ -13,7 +14,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 
 // The desktop's side of live voice, enough for the renderer: the real instruction
 // queue, one worker turn at a time, and the state each reply carries.
-function desktop({ status, now } = {}) {
+function desktop({ status, now, answer } = {}) {
   let next = 0;
   const queue = createInstructionQueue({ newId: () => `i${++next}`, ...(now ? { now } : {}) });
   let listener;
@@ -44,6 +45,7 @@ function desktop({ status, now } = {}) {
       }
       // Like the desktop's spokenAnswer: yes gives control back or answers the prompt.
       if (action === "answer") {
+        if (answer) return { ...state(), answered: "", ...answer(value) };
         if (flags.waiting && value.reply) {
           flags = { ...flags, waiting: false };
           return { ...state(), answered: value.reply === "yes" ? "allow" : "deny" };
@@ -78,8 +80,8 @@ function doAll(queue, done) {
   return true;
 }
 
-function voice({ status, now, onUpdate, work, busy, onRem, screen, source, wakeWord, talkToRem, spokenUnmute } = {}) {
-  const side = desktop({ status, now });
+function voice({ status, now, onUpdate, work, busy, onRem, screen, source, wakeWord, checkWake, talkToRem, spokenUnmute, onHearing, answer } = {}) {
+  const side = desktop({ status, now, answer });
   const done = [];
   const turns = [];
   const changes = {};
@@ -94,7 +96,7 @@ function voice({ status, now, onUpdate, work, busy, onRem, screen, source, wakeW
     id: "this-press", threadId: "thread", bridge: side.bridge,
     onChange: patch => Object.assign(changes, patch),
     onEnd(message, cancelPending, left) { ended.push(message); cancelled.push(cancelPending); unfinished.push(left); },
-    busy, screen, source, wakeWord, talkToRem, spokenUnmute,
+    busy, screen, source, wakeWord, checkWake, talkToRem, spokenUnmute, onHearing,
     onMute: muted => log.push(muted ? "muted" : "unmuted"),
     // By default the update call fails and the words are added as heard.
     onUpdate: async (queue, heard) => {
@@ -105,10 +107,10 @@ function voice({ status, now, onUpdate, work, busy, onRem, screen, source, wakeW
       turns.push(text);
       return work ? work(side.queue, instruction, done) : doAll(side.queue, done);
     },
-    async onRem(text) {
+    async onRem(text, extra) {
       toRem.push(text);
       log.push(`Rem: ${text}`);
-      return onRem ? onRem(text) : true;
+      return onRem ? onRem(text, extra) : true;
     },
   });
   return { ...side, session, done, turns, changes, toRem, ended, updated, cancelled, unfinished, log };
@@ -129,14 +131,14 @@ test("live voice ignores a late status reply after Stop and a stale Stop after r
   emit({ id: "old-press", active: false });
   session.heard("", "Click the button");
   await settle(session);
-  assert.deepEqual(actions(), ["start", "listening", "update-queue", "trace", "status"]);
+  assert.deepEqual(actions(), ["start", "listening", "heard", "update-queue", "trace", "heard", "status"]);
   emit({ active: false, reason: "button" });
   pending.resolve({ active: true, id: "this-press" });
   await flush();
   session.heard("", "Click the button");
   await settle(session);
   assert.deepEqual(done, []);
-  assert.deepEqual(actions(), ["start", "listening", "update-queue", "trace", "status", "stop"]);
+  assert.deepEqual(actions(), ["start", "listening", "heard", "update-queue", "trace", "heard", "status", "stop"]);
 });
 
 test("live voice discards speech spanning a takeover or approval and keeps listening across messages", async () => {
@@ -480,16 +482,17 @@ test("a spoken stop with the words people add to it ends live voice", () => {
 test("a spoken pause with the words people add to it pauses Rem; pausing something on the screen is an instruction", () => {
   for (const words of ["Pause", "Pause.", "Pause!", "Rem, pause.", "Pause, Rem.", "Pause it, please.", "Pause now.",
     "Pause for a moment.", "OK, pause.", "Wait, pause.", "Hold on, pause.", "Pause what you're doing.", "Pause computer use."]) {
-    assert.deepEqual(voiceControl(words, true), { pause: true }, words);
+    assert.deepEqual(spokenControls(words), [{ pause: true }], words);
   }
   // The wake word works like Rem's name.
-  assert.deepEqual(voiceControl("Jarvis, pause.", true, { names: ["Jarvis"] }), { pause: true });
+  assert.deepEqual(spokenControls("Jarvis, pause.", { names: ["Jarvis"] }), [{ pause: true }]);
   // Until the phrase ends it only holds Rem's input: "Pause" may go on to "the video".
   assert.deepEqual(voiceControl("Pause"), { hold: true });
   for (const words of ["Pause the video.", "Don't pause.", "Press pause on the player, then wait."]) {
-    assert.notDeepEqual(voiceControl(words, true), { pause: true }, words);
+    assert.equal(spokenControls(words), null, words);
   }
-  assert.equal(voiceControl('Type "pause"', true), null);
+  assert.equal(spokenControls('Type "pause"'), null);
+  assert.equal(spokenControls("Click the Pause button"), null);
   assert.equal(voiceControl("Click the Pause button", true), null);
 });
 
@@ -847,6 +850,48 @@ test("spoken yes and no answer Rem's question or approval, and other words say w
   assert.equal(session.closed, true);
 });
 
+test("a spoken answer that can't count is said on the phone, where nobody sees this window", async () => {
+  const cases = [
+    [{ waiting: true }, "Yes", { needsClick: true }, /can't take a spoken yes.*Say no to refuse, or allow it on the phone's card or the computer/],
+    [{ waiting: true }, "Auto mode", { needsClick: true, clickOnly: true }, /can't be made by voice.*tap on the phone's card or a click on the computer/],
+    [{ waiting: true }, "Hmm, let me think", {}, /waiting for your answer. Say yes, no or a choice/],
+    [{ paused: true }, "Hmm, let me think", {}, /paused. Say continue/],
+  ];
+  for (const [state, words, result, said] of cases) {
+    const heard = async source => {
+      const made = voice({ source, talkToRem: true, answer: () => result, ...(source ? { screen: async () => ({ allowed: true }) } : {}) });
+      await made.session.start();
+      await made.session.listening();
+      made.emit(state);
+      made.session.heard("", words);
+      await settle(made.session);
+      assert.deepEqual(made.toRem, []);
+      assert.ok(made.changes.missed, "this window says it too");
+      return made.updates.filter(update => update.action === "failure").map(update => update.value);
+    };
+    const onPhone = await heard("phone");
+    assert.equal(onPhone.length, 1, words);
+    assert.match(onPhone[0], said);
+    assert.deepEqual(await heard(""), [], "at the desk the window's own words are enough");
+  }
+});
+
+test("live voice from the phone ends with its reason, so a request said right before “stop” isn't lost in silence", async () => {
+  const ending = async (source, phrase) => {
+    const { session, updates } = voice({ source, talkToRem: true, ...(source ? { screen: async () => ({ allowed: true }) } : {}) });
+    await session.start();
+    await session.listening();
+    if (phrase) session.heard("", phrase, session.revision, false, [[phrase.indexOf("Stop"), 0.8]].filter(([at]) => at > 0));
+    else session.end("Nothing was heard for 5 minutes.");
+    await settle(session);
+    return updates.find(update => update.action === "stop").value;
+  };
+  assert.deepEqual(await ending("phone", "Investigate the crash in settings. Stop"), { why: "Stopped. Rem didn't get “Investigate the crash in settings.”.", failed: true });
+  assert.deepEqual(await ending("phone", ""), { lost: true, why: "Nothing was heard for 5 minutes.", failed: false });
+  assert.equal(await ending("phone", "Stop"), undefined, "the user's own stop needs no reason");
+  assert.equal(await ending("", "Investigate the crash in settings. Stop"), undefined, "at the desk the notice is on screen");
+});
+
 test("while Rem waits on the user, the recognizer listens normally once the interrupted phrase ends, so a yes said then counts", async () => {
   for (const [reason, said, answered] of [["waiting", "Yes", "allow"], ["waiting", "No", "deny"], ["paused", "Resume", "resume"]]) {
     const { session, emit, updates, updated } = voice();
@@ -1183,6 +1228,181 @@ test("one fast phrase unmutes, does what it says and mutes again, in the order s
   assert.equal(session.muted, false);
 });
 
+// The offline model often leaves out the punctuation: these are phrases as it wrote them.
+test("a mute at the end of a request is carried out and never reaches Rem, whoever's microphone it is", async () => {
+  for (const options of [{}, { source: "phone", screen: async () => ({ allowed: true }) }]) {
+    const { session, toRem } = voice({ talkToRem: true, ...options });
+    await session.start();
+    await session.listening();
+    session.heard("how many rats are in rata code Mute", "");
+    session.heard("", "how many rats are in rata code Mute");
+    await settle(session);
+    assert.deepEqual(toRem, ["how many rats are in rata code"]);
+    assert.equal(session.muted, true);
+    // The same word in small letters, after a pause the recognizer timed.
+    session.unmute();
+    session.heard("", "finish the picture mute", session.revision, false, [[19, 0.7]]);
+    await settle(session);
+    assert.deepEqual(toRem.slice(1), ["finish the picture"]);
+    assert.equal(session.muted, true);
+    session.unmute();
+    session.heard("", "Why does the mute button break", session.revision, false, []);
+    await settle(session);
+    assert.deepEqual(toRem.slice(2), ["Why does the mute button break"]);
+    assert.equal(session.muted, false);
+  }
+});
+
+test("a word that only sounds like mute, or a request about Mute, reaches Rem whole and leaves the microphone on", async () => {
+  const { session, toRem } = voice({ talkToRem: true });
+  await session.start();
+  await session.listening();
+  const said = [["where can we meet", [[13, 0.7]]], ["find a recipe with meat", [[19, 0.7]]], ["Research how Discord handles Mute", []],
+    ["Show me the shortcut that toggles Mute", null], ["Explain Mute", null]];
+  for (const [words, pauses] of said) {
+    session.heard("", words, session.revision, false, pauses);
+    await settle(session);
+  }
+  assert.deepEqual(toRem, said.map(([words]) => words));
+  assert.equal(session.muted, false);
+});
+
+test("a thread's own live voice and the wake word's first phrase also leave the mute out", async () => {
+  const thread = voice();
+  await thread.session.start();
+  await thread.session.listening();
+  thread.session.heard("", "Investigate the crash Mute");
+  await settle(thread.session);
+  assert.deepEqual(thread.updated, ["Investigate the crash"]);
+  assert.equal(thread.session.muted, true);
+  // The pause's place moves with the wake word taken off the front.
+  const woken = voice({ talkToRem: true, wakeWord: "computer" });
+  await woken.session.start();
+  await woken.session.listening();
+  woken.session.heard("", "Computer investigate the crash mute", woken.session.revision, false, [[31, 0.7]]);
+  await settle(woken.session);
+  assert.deepEqual(woken.toRem, ["investigate the crash"]);
+  assert.equal(woken.session.muted, true);
+});
+
+test("a pause at the end of a request pauses Rem without losing the request", async () => {
+  for (const talkToRem of [true, false]) {
+    const { session, toRem, updated, actions, changes } = voice({ talkToRem });
+    await session.start();
+    await session.listening();
+    session.heard("", "Open Mail. Pause.");
+    await settle(session);
+    assert.ok(actions().includes("pause"));
+    assert.equal(changes.blocked, "You have control");
+    assert.deepEqual(talkToRem ? toRem : updated, ["Open Mail"]);
+    // Rem is paused: "continue" gives control back, and what comes with it is a request.
+    session.heard("", "Continue, then open Calendar");
+    await settle(session);
+    assert.equal(changes.blocked, "", "control went back");
+    assert.deepEqual((talkToRem ? toRem : updated).slice(1), ["open Calendar"]);
+    assert.equal(session.closed, false);
+  }
+});
+
+test("the model's spelling of resume gives control back too", () => {
+  assert.equal(spokenReply("Resum"), "yes");
+  assert.equal(spokenReply("Resume"), "yes");
+});
+
+test("while Rem is paused, continue as part of a request is no answer", async () => {
+  const { session, toRem, emit, changes } = voice({ talkToRem: true });
+  await session.start();
+  await session.listening();
+  emit({ paused: true });
+  session.heard("", "Continue playing the song");
+  await settle(session);
+  assert.equal(changes.blocked, "You have control");
+  assert.deepEqual(toRem, []);
+  assert.match(changes.missed, /Rem is paused/);
+});
+
+test("a stop after a request stops at once and says the request didn't go", async () => {
+  const { session, toRem, ended, updates, unfinished } = voice({ talkToRem: true });
+  await session.start();
+  await session.listening();
+  session.heard("Investigate the crash in settings and then stop", "");
+  await settle(session);
+  assert.equal(session.closed, true);
+  assert.deepEqual(toRem, []);
+  assert.deepEqual(ended, ["Stopped. Rem didn't get “Investigate the crash in settings”."]);
+  assert.deepEqual(unfinished, [[]], "Continue doesn't bring back what was stopped");
+  assert.deepEqual(updates.at(-1), { action: "stop", value: undefined }, "the user's own stop, not a lost session");
+});
+
+test("a stop that is part of what is asked goes to Rem instead of ending live voice", async () => {
+  const { session, toRem, ended } = voice({ talkToRem: true });
+  await session.start();
+  await session.listening();
+  session.heard("Why did the game stop", "");
+  session.heard("", "Why did the game stop");
+  await settle(session);
+  session.heard("", "Don't stop");
+  await settle(session);
+  assert.deepEqual(toRem, ["Why did the game stop", "Don't stop"]);
+  assert.deepEqual(ended, []);
+  // A pause before it makes it a stop of its own.
+  session.heard("", "why did you open that stop", session.revision, false, [[22, 0.7]]);
+  assert.equal(session.closed, true);
+});
+
+test("the bar is told what was heard until Rem has answered it", async () => {
+  const replies = [];
+  const { session, updates } = voice({ talkToRem: true, onRem: () => {
+    const reply = Promise.withResolvers();
+    replies.push(reply);
+    return reply.promise;
+  } });
+  const heard = () => updates.filter(update => update.action === "heard").map(update => update.value);
+  await session.start();
+  await session.listening();
+  session.heard("", "Open Mail");
+  session.heard("", "How many rats are in rata code Mute");
+  await flush();
+  assert.deepEqual(heard(), ["Open Mail", "How many rats are in rata code"], "without the mute");
+  // The first reply leaves the newer phrase waiting.
+  replies[0].resolve("Opening Mail.");
+  await flush();
+  assert.equal(heard().length, 2);
+  replies[1].resolve("Eleven.");
+  await settle(session);
+  assert.deepEqual(heard().slice(2), [""]);
+});
+
+test("words that stop changing are read ahead for, once, without the controls after them", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let clock = 1000;
+  t.mock.method(performance, "now", () => clock);
+  const said = [];
+  const { session, toRem } = voice({ talkToRem: true, onHearing: words => said.push(words) });
+  const hear = (text, ms) => { clock += ms; session.heard(text, ""); };
+  await session.start();
+  await session.listening();
+  hear("open", 250);
+  hear("open my mail", 250);
+  hear("open my mail", 250);
+  assert.deepEqual(said, [], "a breath isn't the end of the phrase");
+  hear("open my mail", 250);
+  hear("open my mail", 250);
+  assert.deepEqual(said, ["open my mail"]);
+  hear("open my mail Mute", 250);
+  hear("open my mail Mute", 500);
+  assert.deepEqual(said, ["open my mail", "open my mail"]);
+  assert.deepEqual(toRem, [], "nothing acts on them");
+  // The phone's words wait for the phone guard.
+  const phone = voice({ talkToRem: true, source: "phone", screen: async () => ({ allowed: true }), onHearing: words => said.push(words) });
+  await phone.session.start();
+  await phone.session.listening();
+  phone.session.heard("open my bank", "");
+  clock += 600;
+  phone.session.heard("open my bank", "");
+  assert.equal(said.length, 2);
+});
+
 test("muted, the wake word lets one phrase through, and stop still stops", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { session, toRem } = voice({ talkToRem: true, spokenUnmute: () => true });
@@ -1217,6 +1437,36 @@ test("muted, the wake word lets one phrase through, and stop still stops", async
   session.unmute({ wakeWord: "Jarvis" });
   session.heard("", "Jarvis, stop");
   assert.equal(session.closed, true);
+});
+
+test("a phrase the phone woke for that has the wake word only later goes nowhere", async () => {
+  const start = async (options = {}) => {
+    const made = voice({ talkToRem: true, wakeWord: "computer", checkWake: true, ...options });
+    await made.session.start();
+    await made.session.listening();
+    return made;
+  };
+  const chatter = await start();
+  chatter.session.heard("", "I think my computer is slow today");
+  await settle(chatter.session);
+  assert.deepEqual(chatter.toRem, []);
+  assert.equal(chatter.session.closed, true);
+  assert.match(chatter.ended.at(-1), /middle of a sentence/);
+
+  const request = await start();
+  request.session.heard("", "Hey computer, open Mail");
+  // Only the first phrase has to start with it.
+  request.session.heard("", "Then restart my computer");
+  await settle(request.session);
+  assert.deepEqual(request.toRem, ["open Mail", "Then restart my computer"]);
+
+  // Muted, it goes back to being muted instead of ending what Rem is doing.
+  request.session.mute();
+  request.session.unmute({ wakeWord: "computer" });
+  request.session.heard("", "He bought a computer yesterday");
+  await settle(request.session);
+  assert.equal(request.toRem.length, 2);
+  assert.deepEqual([request.session.muted, request.session.closed], [true, false]);
 });
 
 test("unmuting by voice can answer Rem's question in the same breath", async () => {
@@ -1307,4 +1557,20 @@ test("muted, a takeover doesn't hold Rem's next instruction until someone speaks
   emit({});
   await settle(session);
   assert.deepEqual(done, ["Open Calendar"]);
+});
+
+test("a screened phone phrase passes its own phone turn to Rem only once", async () => {
+  const turns = [];
+  const { session } = voice({
+    talkToRem: true, source: "phone",
+    screen: async words => words.includes("brother") ? { allowed: true, phone_turn: "this-phrase" } : { allowed: true },
+    onRem: async (text, extra) => { turns.push([text, extra.phoneTurn]); return "Done."; },
+  });
+  await session.start();
+  await session.listening();
+  session.heard("", "Call my brother");
+  await settle(session);
+  session.heard("", "What day is it");
+  await settle(session);
+  assert.deepEqual(turns, [["Call my brother", "this-phrase"], ["What day is it", undefined]]);
 });

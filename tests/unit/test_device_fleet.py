@@ -1364,6 +1364,7 @@ def test_a_desktop_past_its_cap_of_handed_over_tasks_is_refused_with_the_reason(
                     "execution_mode": "work",
                     "title": f"Question {index}",
                     "prompt": "Read the logs",
+                    "provider": "codex",
                     "checks": [],
                 },
             }

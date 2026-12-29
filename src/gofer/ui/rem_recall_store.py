@@ -20,7 +20,14 @@ copy of the text) narrows each word of three or more characters to the messages 
 all of its trigrams, and ``instr`` on those confirms the word. The same triggers keep it
 in step, with FTS5's ``'delete'`` command for a message's old text. Stores made before
 the index fill it the same way in the background (``index``), after the text table;
-until that is done, and for short or common words, ``words_found`` scans as before.
+until that is done, and for short or common words, ``first_found`` scans as before.
+
+``run_brains`` keeps each run's Second Brain settings, a few hundred bytes that decide
+whether recall may read the run's thread. They live in the run's saved config, which on
+22 Dec 2026 averaged half a megabyte: reading them from there for every run read 1.2 GB
+the first time after Raticode started. Triggers on ``run_internals`` keep it in step and
+older runs are filled in the background (``fill_brains``). A run without a row there is
+read from its config as before (``run_brain_sql``), so a half-filled table changes nothing.
 
 ``changes`` row ``linked`` counts writes that can change which threads are linked from
 the chat: any write to ``threads``; chat messages whose task card's run is added, changed
@@ -35,13 +42,14 @@ be compared with the new one.
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from gofer.ui.rem_home_store import RemHomeStore
@@ -94,6 +102,31 @@ def _index(seq: str) -> str:
     )
 
 
+_BRAINS_FILL = "run_brains_fill"
+
+
+def run_brain_sql(runs: str = "runs") -> str:
+    """SQL for a run's Second Brain settings; ``runs`` names the runs table or its alias.
+
+    From its body while that still holds its config, then from ``run_brains``, then from
+    its whole saved config.
+    """
+    kept = f"FROM run_brains WHERE run_brains.id={runs}.id"
+    return (
+        f"COALESCE(json_extract({runs}.body, '$.config.brain'), "
+        f"CASE WHEN EXISTS (SELECT 1 {kept}) THEN (SELECT brain {kept}) "
+        "ELSE (SELECT json_extract(side.config, '$.brain') FROM run_internals side "
+        f"WHERE side.id={runs}.id) END)"
+    )
+
+
+# Config that isn't JSON gets no row, so reading that run fails as it did before.
+_KEEP_BRAIN = (
+    "DELETE FROM run_brains WHERE id=NEW.id; "
+    "INSERT INTO run_brains(id, brain) SELECT NEW.id, json_extract(NEW.config, '$.brain') "
+    "WHERE NEW.config IS NULL OR json_valid(NEW.config);"
+)
+
 _NEW_TEXT = f"{_INSERT} {_KEPT.format(row='NEW', source='')};"
 
 # Written the way sqlite_schema keeps them, so an older store's triggers are told apart
@@ -141,6 +174,18 @@ def _schema(stale: list[str]) -> str:
         "SELECT 1, 0, coalesce(max(seq), 0) FROM thread_messages;",
         f"INSERT OR IGNORE INTO {_FILL} SELECT 1, 0, coalesce(max(seq), 0) FROM thread_messages;",
         "INSERT OR IGNORE INTO changes VALUES('linked', 0);",
+        "CREATE TABLE IF NOT EXISTS run_brains(id TEXT PRIMARY KEY, brain TEXT);",
+        f"CREATE TABLE IF NOT EXISTS {_BRAINS_FILL}("
+        "id INTEGER PRIMARY KEY CHECK(id=1), done INTEGER NOT NULL, last INTEGER NOT NULL);",
+        "CREATE TRIGGER IF NOT EXISTS run_brains_insert AFTER INSERT ON run_internals "
+        f"BEGIN {_KEEP_BRAIN} END;",
+        # Every progress save writes the run's config again, nearly always the same one.
+        "CREATE TRIGGER IF NOT EXISTS run_brains_update AFTER UPDATE OF config ON run_internals "
+        f"WHEN OLD.config IS NOT NEW.config BEGIN {_KEEP_BRAIN} END;",
+        "CREATE TRIGGER IF NOT EXISTS run_brains_delete AFTER DELETE ON run_internals "
+        "BEGIN DELETE FROM run_brains WHERE id=OLD.id; END;",
+        f"INSERT OR IGNORE INTO {_BRAINS_FILL} "
+        "SELECT 1, 0, coalesce(max(rowid), 0) FROM run_internals;",
     ]
     for operation in ("INSERT", "UPDATE", "DELETE"):
         sql.append(
@@ -221,20 +266,8 @@ def indexed(db: sqlite3.Connection) -> bool:
 
 def filled(db: sqlite3.Connection) -> bool:
     """Whether the background fill has nothing left to do."""
-    return complete(db) and indexed(db)
-
-
-def _scanned(db: sqlite3.Connection, words: list[str]) -> list[Any]:
-    """Each thread, whether all its messages parsed, and whether any holds each word."""
-    found = "".join(", coalesce(max(instr(text, ?) > 0), 0)" for _ in words)
-    return db.execute(
-        f"SELECT thread, min(parsed){found} FROM thread_message_text GROUP BY thread", words
-    ).fetchall()
-
-
-def scan(db: sqlite3.Connection, words: list[str]) -> dict[str, tuple[int, ...] | None]:
-    """``words_found`` by reading every message's text."""
-    return {str(row[0]): tuple(row[2:]) if row[1] else None for row in _scanned(db, words)}
+    row = db.execute(f"SELECT done >= last FROM {_BRAINS_FILL}").fetchone()
+    return complete(db) and indexed(db) and bool(row and row[0])
 
 
 def _trigrams(word: str) -> list[str]:
@@ -259,71 +292,72 @@ def _narrows(db: sqlite3.Connection, word: str, messages: int) -> bool:
     return min(counts.get(gram, 0) for gram in grams) <= messages * COMMON_SHARE
 
 
-def _holding(db: sqlite3.Connection, word: str) -> set[str | None]:
-    """The threads with a message holding ``word``, from the messages with all its trigrams."""
+def _holding(db: sqlite3.Connection, word: str, settled: Collection[str]) -> set[str]:
+    """The threads not in ``settled`` with a message holding ``word``.
+
+    Read from the messages with all its trigrams. CASE keeps ``instr`` off a settled
+    thread's messages, whose text is then never read.
+    """
     match = " AND ".join('"' + gram.replace('"', '""') + '"' for gram in _trigrams(word))
     return {
         row[0]
         for row in db.execute(
             f"SELECT DISTINCT text.thread FROM {TRIGRAMS} "
             f"JOIN thread_message_text AS text ON text.seq={TRIGRAMS}.rowid "
-            f"WHERE {TRIGRAMS} MATCH ? AND instr(text.text, ?) > 0",
-            (match, word),
+            f"WHERE {TRIGRAMS} MATCH ? AND text.thread IS NOT NULL AND "
+            "CASE WHEN text.thread IN (SELECT value FROM json_each(?)) THEN 0 "
+            "ELSE instr(text.text, ?) > 0 END",
+            (match, json.dumps(list(settled)), word),
         )
     }
 
 
-# Each thread once, a seek per thread instead of a read per message. NULL comes first,
-# as GROUP BY puts it.
-_THREADS = """
-WITH RECURSIVE threads(thread) AS (
-    SELECT min(thread) FROM thread_message_text
-    UNION ALL
-    SELECT (SELECT min(thread) FROM thread_message_text WHERE thread > threads.thread)
-    FROM threads WHERE threads.thread IS NOT NULL
-)
-SELECT NULL WHERE EXISTS (SELECT 1 FROM thread_message_text WHERE thread IS NULL)
-UNION ALL
-SELECT thread FROM threads WHERE thread IS NOT NULL
-"""
+def _scanned(
+    db: sqlite3.Connection, words: list[str], settled: Collection[str]
+) -> list[tuple[str, int]]:
+    """Threads not in ``settled`` holding any of ``words``, with the first one each holds."""
+    first = " ".join(f"WHEN instr(text, ?) > 0 THEN {i}" for i in range(len(words)))
+    return [
+        (row[0], row[1])
+        for row in db.execute(
+            f"SELECT thread, min(CASE {first} END) AS first FROM thread_message_text "
+            "WHERE thread IS NOT NULL AND thread NOT IN (SELECT value FROM json_each(?)) "
+            "GROUP BY thread HAVING first IS NOT NULL",
+            (*words, json.dumps(list(settled))),
+        )
+    ]
 
 
-def words_found(db: sqlite3.Connection, words: list[str]) -> dict[str, tuple[int, ...] | None]:
-    """For each thread with messages, whether any non-thought message holds each word.
+def first_found(db: sqlite3.Connection, words: list[str]) -> dict[str, int | None]:
+    """The place in ``words`` of the first one each thread's non-thought messages hold.
 
-    A word is found as a substring of the lowercased text, as the old query found it.
-    A thread holding a message that couldn't be parsed maps to None: ask the old query.
-    Once the trigram index is filled, words it narrows well are looked up there; the
-    rest, or every word until then, are found in one scan. The answer is the scan's.
+    Threads holding none are left out. A word is found as a substring of the lowercased
+    text, as the old query found it. A thread with a message that couldn't be parsed maps
+    to None: ask the old query. ``words`` go from the one that counts most to the one that
+    counts least, and only a thread's best word scores, so once a thread has one its
+    messages aren't searched for later words. Once the trigram index is filled, words it
+    narrows well are looked up there first and one scan finds the rest.
     """
-    if not words or not indexed(db):
-        return scan(db, words)
-    messages = db.execute("SELECT count(*) FROM thread_message_text").fetchone()[0]
-    narrow = [i for i, word in enumerate(words) if _narrows(db, word, messages)]
-    if not narrow:
-        return scan(db, words)
+    if not words:
+        return {}
+    narrow: list[int] = []
+    if indexed(db):
+        messages = db.execute("SELECT count(*) FROM thread_message_text").fetchone()[0]
+        narrow = [i for i, word in enumerate(words) if _narrows(db, word, messages)]
+    best: dict[str, int] = {}
+    for i in narrow:
+        best.update((thread, i) for thread in _holding(db, words[i], best))
     wide = [i for i in range(len(words)) if i not in narrow]
-    threads: list[tuple[str | None, bool, dict[int, int]]]
     if wide:
-        threads = [
-            (row[0], bool(row[1]), dict(zip(wide, row[2:], strict=True)))
-            for row in _scanned(db, [words[i] for i in wide])
-        ]
-    else:
-        unparsed = {
-            row[0]
-            for row in db.execute("SELECT DISTINCT thread FROM thread_message_text WHERE parsed=0")
-        }
-        threads = [(row[0], row[0] not in unparsed, {}) for row in db.execute(_THREADS)]
-    holding = {i: _holding(db, words[i]) for i in narrow}
-    return {
-        str(thread): tuple(
-            scanned[i] if i in scanned else int(thread in holding[i]) for i in range(len(words))
-        )
-        if parsed
-        else None
-        for thread, parsed, scanned in threads
-    }
+        settled = [thread for thread, i in best.items() if i < wide[0]]
+        for thread, at in _scanned(db, [words[i] for i in wide], settled):
+            best[thread] = min(best.get(thread, len(words)), wide[at])
+    found: dict[str, int | None] = dict(best)
+    for (thread,) in db.execute(
+        "SELECT DISTINCT thread FROM thread_message_text WHERE parsed=0 AND thread IS NOT NULL"
+    ):
+        found[thread] = None
+    return found
 
 
 def _batch(store: RemHomeStore, rows: int, fill: str, source: str, copy: str) -> tuple[bool, float]:
@@ -372,12 +406,40 @@ def index(store: RemHomeStore, rows: int) -> tuple[bool, float]:
     return _batch(store, rows, _FILL, "thread_message_text", copy)
 
 
+def fill_brains(store: RemHomeStore, rows: int) -> tuple[bool, float]:
+    """Keep the Second Brain settings of up to ``rows`` more older runs in ``run_brains``.
+
+    Their configs are read on a snapshot, before the short write, so nobody waits for
+    that read. A run saved in between has the trigger's row already, which stays. Returns
+    whether the fill is complete and how long the batch took.
+    """
+    began = time.monotonic()
+    with store.read() as db:
+        done, last = db.execute(f"SELECT done, last FROM {_BRAINS_FILL}").fetchone()
+        found = db.execute(
+            "SELECT rowid, id, config IS NULL OR json_valid(config), "
+            "CASE WHEN json_valid(config) THEN json_extract(config, '$.brain') END "
+            "FROM run_internals WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ?",
+            (done, last, rows),
+        ).fetchall()
+    upto = found[-1][0] if len(found) == rows else last
+    if done < last:
+        with store.connect() as db:
+            db.executemany(
+                "INSERT OR IGNORE INTO run_brains(id, brain) SELECT ?, ? "
+                "WHERE EXISTS (SELECT 1 FROM run_internals WHERE id=?)",
+                [(run, brain, run) for _, run, readable, brain in found if readable],
+            )
+            db.execute(f"UPDATE {_BRAINS_FILL} SET done=max(done, ?)", (upto,))
+    return upto >= last, time.monotonic() - began
+
+
 _backfilling: set[Path] = set()
 _backfilling_lock = threading.Lock()
 
 
 def start_backfill(store: RemHomeStore) -> None:
-    """Fill in the text table, then the index, in the background, once at a time per database."""
+    """Fill in recall's tables and index in the background, once at a time per database."""
     with _backfilling_lock:
         if store.path in _backfilling:
             return
@@ -387,7 +449,7 @@ def start_backfill(store: RemHomeStore) -> None:
     ).start()
 
 
-def _left(store: RemHomeStore, fill: str, source: str) -> int | None:
+def _left(store: RemHomeStore, fill: str, source: str, key: str = "seq") -> int | None:
     """How many of ``source``'s rows ``fill`` has still to copy, or None when it's done."""
     with store.read() as db:
         done, last = db.execute(f"SELECT done, last FROM {fill}").fetchone()
@@ -395,7 +457,7 @@ def _left(store: RemHomeStore, fill: str, source: str) -> int | None:
             return None
         return int(
             db.execute(
-                f"SELECT count(*) FROM {source} WHERE seq>? AND seq<=?", (done, last)
+                f"SELECT count(*) FROM {source} WHERE {key}>? AND {key}<=?", (done, last)
             ).fetchone()[0]
         )
 
@@ -414,6 +476,16 @@ def _batches(store: RemHomeStore, step: Callable[[RemHomeStore, int], tuple[bool
 
 def _backfill_all(store: RemHomeStore) -> None:
     try:
+        began = time.monotonic()
+        # First: until it's done, the first recall after a start reads every run's config.
+        left = _left(store, _BRAINS_FILL, "run_internals", "rowid")
+        if left is not None:
+            _batches(store, fill_brains)
+            logger.info(
+                "Kept the Second Brain settings of %d runs for recall in %.1f s",
+                left,
+                time.monotonic() - began,
+            )
         began = time.monotonic()
         left = _left(store, "thread_message_text_backfill", "thread_messages")
         if left is not None:

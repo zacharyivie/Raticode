@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import functools
 import hashlib
 import json
@@ -21,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from gofer.core.agent import Agent, AgentConfig
+from gofer.core.agent import Agent, AgentConfig, AgentResult
 from gofer.core.prompt_envelope import AgentResources, resource_cli_args
 from gofer.core.provider_capabilities import (
     CLI_PROVIDERS,
@@ -454,7 +455,8 @@ class _RemClaude(ClaudeCodeSubscription):
     marked for caching (claude_user_message). The option and what goes on stdin are
     both decided here: with --input-format stream-json, every line on stdin must be a
     JSON message, and plain text fails with "Error parsing streaming input line".
-    mark_end off sends the same blocks without Rem's cache mark.
+    mark_end off sends the same blocks without Rem's cache mark. on_answer gets a
+    successful turn's answer as soon as it is complete, before the CLI has exited.
     """
 
     def __init__(
@@ -464,12 +466,14 @@ class _RemClaude(ClaudeCodeSubscription):
         blocks: PromptBlocks,
         *,
         mark_end: bool = True,
+        on_answer: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__()
         self._on_text = on_text
         self._images = tuple(images)
         self._blocks = blocks
         self._mark_end = mark_end
+        self._on_answer = on_answer
 
     @property
     def marks_end(self) -> bool:
@@ -477,7 +481,9 @@ class _RemClaude(ClaudeCodeSubscription):
 
     def unmarked(self) -> _RemClaude:
         """The same call without Rem's cache mark."""
-        return _RemClaude(self._on_text, self._images, self._blocks, mark_end=False)
+        return _RemClaude(
+            self._on_text, self._images, self._blocks, mark_end=False, on_answer=self._on_answer
+        )
 
     def _build_command(
         self,
@@ -499,13 +505,19 @@ class _RemClaude(ClaudeCodeSubscription):
         return claude_user_message(blocks, self._images, closing, mark_end=self._mark_end)
 
     def _parse_provider_output(self, stdout: str, stderr: str) -> tuple[str, dict[str, object]]:
-        if self._on_text is None:
+        if self._on_text is None and self._on_answer is None:
             return super()._parse_provider_output(stdout, stderr)
         try:
             payload = json.loads(stdout)
         except ValueError:
             payload = None
-        if isinstance(payload, dict) and payload.get("type") == "stream_event":
+        if not isinstance(payload, dict):
+            return super()._parse_provider_output(stdout, stderr)
+        if self._on_answer is not None and payload.get("type") == "result":
+            answer = payload.get("result")
+            if payload.get("subtype") == "success" and not payload.get("is_error") and answer:
+                self._on_answer(str(answer))
+        if self._on_text is not None and payload.get("type") == "stream_event":
             event = payload.get("event") or {}
             delta = event.get("delta") or {} if isinstance(event, dict) else {}
             if (
@@ -515,6 +527,51 @@ class _RemClaude(ClaudeCodeSubscription):
             ):
                 self._on_text(str(delta.get("text") or ""))
         return super()._parse_provider_output(stdout, stderr)
+
+
+class _EarlyAnswer:
+    """Hands over a call's answer while the CLI that wrote it is still exiting.
+
+    Claude Code takes about 0.4 s to exit after its result record, a third of a voice
+    tidy's wait. The call goes on in a thread of its own, which still ends the process,
+    enforces the time limit and records the usage.
+    """
+
+    def __init__(self) -> None:
+        self.text = ""
+        self._ready = threading.Event()
+
+    def give(self, text: str) -> None:
+        self.text = self.text or text
+        self._ready.set()
+
+    def wait_for(self, call: Callable[[], AgentResult]) -> AgentResult | None:
+        """The call's result, or None once ``text`` has the answer."""
+        ended: list[AgentResult] = []
+        failed: list[BaseException] = []
+
+        def work() -> None:
+            try:
+                ended.append(call())
+            except BaseException as exc:  # noqa: BLE001 - raised again for the caller below
+                failed.append(exc)
+                if self.text:
+                    log.warning("A call failed after its answer (%s)", type(exc).__name__)
+            finally:
+                self._ready.set()
+
+        # Set by an earlier call that ended without an answer and is tried again.
+        self._ready.clear()
+        context = contextvars.copy_context()
+        threading.Thread(
+            target=context.run, args=(work,), name="rem-early-answer", daemon=True
+        ).start()
+        self._ready.wait()
+        if self.text:
+            return None
+        if failed:
+            raise failed[0]
+        return ended[0]
 
 
 def generate_decision(
@@ -558,6 +615,7 @@ def generate_text(
     timeout: float = 180,
     images: Sequence[ChatImage] = (),
     envelope: bool = True,
+    answer_early: bool = False,
 ) -> str:
     """Run one tool-free, sessionless turn in an empty folder and return its text.
 
@@ -569,7 +627,9 @@ def generate_text(
     adds blocks reads this one back; other providers read its text. images are shown to
     the model; callers check chat_image_refusal first. envelope off sends the prompt as
     built, without the agent's envelope (Agent.run): Rem's own calls, whose prompt is
-    already a JSON object, so its quotes aren't escaped a second time.
+    already a JSON object, so its quotes aren't escaped a second time. answer_early
+    returns Claude Code's answer without waiting for its process to exit; the other
+    providers' calls end as usual.
     """
     name = config.get("provider", "codex")
     if name not in CLI_PROVIDERS:
@@ -607,6 +667,7 @@ def generate_text(
         subscription: Subscription
         # What sees a streamed reply's text as it grows; only Claude Code streams it.
         grow: Callable[[str], None] | None = None
+        early = _EarlyAnswer() if answer_early and name == "claude_code" else None
         if name == "codex":
             # Image options come first: --image takes several values, so an option
             # must follow it before the prompt argument.
@@ -657,7 +718,9 @@ def generate_text(
             if on_reply is not None:
                 grow = ReplyDraft(on_reply)
                 extra.append("--include-partial-messages")
-            subscription = _RemClaude(grow, images, as_blocks(prompt))
+            subscription = _RemClaude(
+                grow, images, as_blocks(prompt), on_answer=early.give if early else None
+            )
         elif name == "antigravity":
             subscription = AntigravitySubscription(tool_free=True)
         elif name == "grok":
@@ -683,7 +746,8 @@ def generate_text(
                 else None,
             }
         )
-        while True:
+
+        def call(subscription: Subscription) -> AgentResult:
             # Only a streamed reply can be told silent from busy: other calls print
             # nothing until they answer, so they wait out the whole timeout.
             watch = OutputWatch(stall_seconds=CHAT_STALL_SECONDS if grow is not None else None)
@@ -705,6 +769,14 @@ def generate_text(
                 )
             )
             log_call(name, watch, result.duration_seconds, result.exit_code)
+            return result
+
+        while True:
+            started = functools.partial(call, subscription)
+            ended = early.wait_for(started) if early else started()
+            if ended is None:
+                break
+            result = ended
             # Should a later Claude Code use more cache marks of its own, the API
             # refuses a fifth: the call goes again without Rem's, uncached but answered.
             if (
@@ -718,6 +790,8 @@ def generate_text(
             subscription = subscription.unmarked()
     if cancel.is_set():
         raise InterruptedError("Rem stopped")
+    if early and early.text:
+        return early.text
     if not result.success:
         raise ProviderFailure(name, result.message or result.output or "")
     return result.message or result.output or ""
@@ -785,7 +859,16 @@ class MalformedDecision(ValueError):
 # Top-level fields of the objects Rem asks its models for: decisions, recall requests,
 # answers to workers, task updates and review verdicts.
 ANSWER_KEYS = frozenset(
-    {"reply", "recall", "next_message", "follow_up", "summary", "needs_user", "criteria"}
+    {
+        "reply",
+        "recall",
+        "phone_tool",
+        "next_message",
+        "follow_up",
+        "summary",
+        "needs_user",
+        "criteria",
+    }
 )
 # Records a provider CLI writes about its own turn. When a turn ends without an answer,
 # its raw output is all that's left, and none of these records is Rem's answer.

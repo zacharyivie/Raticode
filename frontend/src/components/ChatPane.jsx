@@ -906,7 +906,7 @@ export function ChatPane({
   function follow(id, targetThread, text) {
     const bridge = window.goferDesktop?.computerVoice;
     void followThrough(text, {
-      send: (message, { onReply, onError }) => sendMessage(null, { text: message, attachments: [], threadId: id, targetThread, background: true, onReply, onError }),
+      send: (message, { onReply, onError }) => sendMessage(null, { text: message, attachments: [], threadId: id, targetThread, background: true, computerGoal: true, onReply, onError }),
       turnEnded: (reply, how) => bridge?.turnEnded?.(id, reply, how) ?? null,
       busy: () => deletedChatThreadIdsRef.current.has(id) || Boolean(activeChatTurnsRef.current[id]),
     });
@@ -1220,6 +1220,8 @@ export function ChatPane({
             remBrowser: { target: agentBrowser },
             remStreamText: true,
             ...(options.voice ? { remComputerVoice: true, remVoicePlan: options.voice.plan } : {}),
+            // Work Rem handed over: its record of RT Computer Use's turns says so.
+            ...(options.computerGoal ? { remComputerGoal: true } : {}),
             id: `workflow-assistant:${targetThreadId}`,
             chatThreadId: targetThreadId,
             // Names this thread when its tests wait behind another thread's.

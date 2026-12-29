@@ -23,6 +23,7 @@ from gofer.devices import desktop_control as module
 from gofer.devices import wake
 from gofer.devices.control import DeviceControl
 from gofer.devices.registry import PairingError
+from gofer.ui import rem_running_task
 from gofer.ui.rem_kanban import add_report, new_ticket, put_ticket, read_tickets
 from tests.helpers.stand_ins import MemorySecrets
 from tests.unit.test_device_application import application as application
@@ -110,6 +111,9 @@ class RemStore:
         # The phone never needs run traces or worker config.
         assert summary
         return [self.task]
+
+    def recent_task_titles(self, limit: int) -> list[str]:
+        return [str(self.task["title"])][:limit]
 
     def task_detail(self, identity: str, *, summary: bool = False) -> dict[str, Any]:
         # rem.task reads only the task the phone opened.
@@ -3376,7 +3380,7 @@ def test_phone_voice_tidy_answers_pending_then_the_tidied_words(phone, monkeypat
     release = threading.Event()
     finished = threading.Event()
 
-    def tidy(heard, selected, data_dir, *, context=""):
+    def tidy(heard, selected, data_dir, *, context="", **_options):
         release.wait(5)
         seen.update(heard=heard, context=context)
         return {"text": "Hello there.", "tidied": True, "reason": "", "model": "Haiku", "ms": 1}
@@ -4252,6 +4256,43 @@ def test_phone_decisions_say_which_commit_added_a_record_read_from_the_repositor
     assert module._decision_item({**item, "source": {"via": "chat"}})["read_from"] is None
 
 
+def test_a_phone_gets_a_running_tasks_messages_in_the_tasks_conversation(phone, home):
+    app, peer, _, send = phone
+    app.desktop.enable(peer, True)
+    app.desktop.rem = home
+    task = home.create_task(
+        {
+            "request_id": "start",
+            "title": "Fix it",
+            "type": "research",
+            "prompt": "Fix it",
+            "schedule": {"kind": "once", "timezone": "UTC"},
+            "acceptance_criteria": [{"id": "check", "description": "It works"}],
+        }
+    )["task"]
+    run = task["active_run"]["id"]
+    with home.store.connect() as db:
+        current = home.store.get(db, "runs", run)
+        current.update(state="executing", active_role="execute", active_turn_id="turn-1")
+        home.store.put(db, "runs", current)
+    rem_running_task.send(home, current, {"kind": "important", "text": "It builds."})
+    rem_running_task.send(home, current, {"kind": "question", "text": "Which branch?"})
+
+    def view() -> list[tuple[str, str, bool]]:
+        shown = send("desktop.read", "rem.home")["value"]["messages"]
+        return [
+            (m["body"].partition("\n")[2], m["reply_root"], m.get("open_question", False))
+            for m in shown
+            if m["body"].startswith("@You")
+        ]
+
+    card = f"queued-{run}"
+    assert view() == [("It builds.", card, False), ("Which branch?", card, True)]
+    with home.store.connect() as db:
+        home.store.put(db, "runs", {**current, "active_turn_id": "turn-2"})
+    assert view() == [("It builds.", card, False), ("Which branch?", card, False)]
+
+
 def test_a_phone_gets_whole_groups_of_replies_with_their_root_summed_up(phone, home, tmp_path):
     app, peer, _, send = phone
     app.desktop.enable(peer, True)
@@ -4634,3 +4675,66 @@ def test_phone_new_task_sends_done_when_lines_as_the_users_criteria(phone, home)
         {"title": "x", "type": "research", "prompt": "x", "criteria": "Not a list"},
     )
     assert refused["ok"] is False
+
+
+def test_phone_pages_one_partial_conversation_without_expanding_refreshes(phone, home):
+    app, peer, _, send = phone
+    app.desktop.enable(peer, True)
+    app.desktop.rem = home
+    with home.store.connect() as db:
+        ticket = new_ticket(db, title="Pairing guide", status="todo")
+        put_ticket(db, ticket)
+        key = f"REM-{ticket['number']}"
+        home.store.message(db, "Plan", identity="plan")
+        for n in range(1, 206):
+            if n == 3:
+                home.store.message(db, "Old", identity="old", refers_to="plan", replaced_by="r3")
+            home.store.message(db, key if n == 3 else str(n), identity=f"r{n}", refers_to="plan")
+    view = send("desktop.read", "rem.home")["value"]
+    assert view["conversation_pages"] is True
+    assert view["conversation_id"] == home.store.conversation()["conversation"]["id"]
+    assert view["conversation_threads"][0]["replies"] == 205
+    assert len(view["messages"]) == 80
+    held = view["reply_extras"] + view["messages"]
+    assert [m["id"] for m in held] == ["plan", *(f"r{n}" for n in range(6, 206))]
+    page = send("desktop.read", "rem.history", {"root_id": "plan", "before": "r6"})["value"]
+    assert key not in view["tickets"]
+    assert page["tickets"][key]["ticket_id"] == ticket["id"]
+    assert not page["has_more"]
+    assert page["messages"][-1]["reply_seq"] == held[1]["previous_reply_seq"]
+    assert [m["id"] for m in page["messages"] + held[1:]] == [
+        "plan",
+        *(f"r{n}" for n in range(1, 206)),
+    ]
+    assert (
+        send("desktop.read", "rem.history", {"root_id": "plan", "before": "old"})["code"]
+        == "not_found"
+    )
+    newest = send("desktop.read", "rem.history", {"root_id": "plan"})["value"]
+    assert newest["has_more"] and len(newest["messages"]) == 51
+    assert newest["earlier"] == 155
+    assert newest["messages"][1]["id"] == "r156"
+    assert (
+        send("desktop.read", "rem.history", {"root_id": "plan", "before": "plan"})["code"]
+        == "not_found"
+    )
+
+
+def test_phone_conversation_continues_from_the_first_reply_that_fit(phone, home):
+    app, peer, _, send = phone
+    app.desktop.enable(peer, True)
+    app.desktop.rem = home
+    with home.store.connect() as db:
+        home.store.message(db, "Plan", identity="plan")
+        for n in range(20):
+            home.store.message(db, "界" * 6000, identity=f"r{n}", refers_to="plan")
+    params = {"root_id": "plan"}
+    newest = send("desktop.read", "rem.history", params)["value"]
+    assert newest["has_more"] and 1 < len(newest["messages"]) < 21
+    params["before"] = newest["messages"][1]["id"]
+    earlier = send("desktop.read", "rem.history", params)["value"]
+    assert not earlier["has_more"]
+    assert earlier["messages"][0]["id"] == newest["messages"][0]["id"] == "plan"
+    assert [m["id"] for m in earlier["messages"][1:] + newest["messages"][1:]] == [
+        f"r{n}" for n in range(20)
+    ]

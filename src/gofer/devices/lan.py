@@ -7,10 +7,11 @@ import asyncio
 from gofer.devices.framing import MAX_FRAME, FrameError
 
 
-async def read_frame(reader: asyncio.StreamReader) -> bytes:
+async def read_frame(reader: asyncio.StreamReader, start: bytes = b"") -> bytes:
+    """The next frame. ``start`` is its length when the caller already read it."""
     # readexactly tolerates arbitrary split/coalesced TCP segments. Check before
     # requesting a body. The session owner supplies an absolute read deadline.
-    length = int.from_bytes(await reader.readexactly(4), "big")
+    length = int.from_bytes(start or await reader.readexactly(4), "big")
     if not 1 <= length <= MAX_FRAME:
         raise FrameError("frame_size_limit")
     return await reader.readexactly(length)

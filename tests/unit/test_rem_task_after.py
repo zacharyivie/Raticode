@@ -11,9 +11,10 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 
+from gofer.ui import rem_chat_replies, rem_task_archive, rems
 from gofer.ui.rem_home import RemHome
 from gofer.ui.rem_home_models import Recipe
-from gofer.ui.rem_home_store import RemHomeStore
+from gofer.ui.rem_home_store import RETENTION, RemHomeStore
 from tests.unit.test_rem_home import home as home
 from tests.unit.test_rem_home import recipe, wait_run
 
@@ -366,6 +367,137 @@ def test_a_requested_time_still_delays_the_start(home: RemHome):
     assert runs(home.store, fix["id"]) == []
     home.store.due(datetime.now(UTC) + timedelta(hours=2))
     assert len(runs(home.store, fix["id"])) == 1
+
+
+def queue_bell(home: RemHome) -> tuple[str, str]:
+    updates = later(home, "Running-task updates")
+    run = run_with(home, updates["id"], "executing")
+    reply = "I'll have a worker add the notification bell."
+    home.generate = lambda p, c, e: {
+        "reply": reply,
+        "tasks": [recipe(title="Add the notification bell", after=[updates["id"]])],
+    }
+    home.submit_message({"request_id": "bell", "body": "Add a notification bell."})
+    home._reply()
+    bell = next(t for t in home.store.tasks() if t["id"] != updates["id"])
+    assert bell["dependency"]["state"] == "waiting" and bell["last_run"] is None
+    return bell["id"], run["id"]
+
+
+def test_one_task_queued_after_running_work_has_a_live_chat_card(home: RemHome):
+    bell_id, run_id = queue_bell(home)
+
+    def conversation() -> list[dict[str, Any]]:
+        messages: list[dict[str, Any]] = home.store.conversation()["messages"]
+        rem_chat_replies.summarize(messages, home.store.reply_extras(messages))
+        return messages
+
+    root, answer = conversation()
+    assert answer["id"] == "reply-bell"
+    assert answer["body"] == "I'll have a worker add the notification bell."
+    assert answer["reply_root"] == root["id"] == "bell"
+    assert answer["work"] == {
+        "task_id": bell_id,
+        "title": "Add the notification bell",
+        "type": "develop",
+        "state": "waiting",
+        "run_id": "",
+        "thread_id": "",
+    }
+    assert root["replies"]["tasks"] == [{**answer["work"], "message_id": answer["id"]}]
+
+    set_state(home, run_id, "succeeded")
+    gate(home)
+    (started,) = runs(home.store, bell_id)
+    for state in ("executing", "succeeded"):
+        set_state(home, started["id"], state)
+        root, answer, update = conversation()
+        assert update["reply_root"] == "bell"
+        (card,) = root["replies"]["tasks"]
+        assert card["task_id"] == bell_id and card["message_id"] == answer["id"]
+        assert card["run_id"] == started["id"] and card["state"] == state
+
+
+def test_deleting_a_waiting_task_clears_its_chat_clock(home: RemHome):
+    bell_id, _ = queue_bell(home)
+    home.edit_task(bell_id, {"request_id": "delete"}, "delete")
+    assert all(task["id"] != bell_id for task in home.store.tasks())
+    root, answer = messages = home.store.conversation()["messages"]
+    rem_chat_replies.summarize(messages, [])
+    (card,) = root["replies"]["tasks"]
+    assert answer["work"]["state"] == card["state"] == "deleted"
+    assert not card["run_id"] and not card["thread_id"]
+    assert home.store.conversation_thread("bell")[1]["work"]["state"] == "deleted"
+
+
+def test_archived_task_keeps_its_result_on_the_original_waiting_card(home: RemHome):
+    bell_id, run_id = queue_bell(home)
+    set_state(home, run_id, "succeeded")
+    gate(home)
+    (started,) = runs(home.store, bell_id)
+    ended = datetime.now(UTC)
+    with home.store.connect() as db:
+        started.update(state="succeeded", finished_at=ended.isoformat())
+        home.store.put(db, "runs", started)
+    archived = rem_task_archive.archive(
+        home.store, {"request_id": "archive", "task_ids": [bell_id]}
+    )
+    assert archived["archived"] == [bell_id]
+    for messages in (home.store.conversation()["messages"], home.store.conversation_thread("bell")):
+        _, answer, update = messages
+        assert answer["work"]["state"] == update["work"]["state"] == "succeeded"
+        assert answer["work"]["step"] == "report"
+    assert started["thread_id"] in home.store.cleanup(ended + RETENTION)
+    assert home.store.conversation_thread("bell")[1]["work"]["state"] == "succeeded"
+
+
+def test_reopening_restores_only_missing_waiting_cards_on_the_original_rems_reply(home: RemHome):
+    updates = later(home, "Running-task updates")
+    run_with(home, updates["id"], "executing")
+    with home.store.connect() as db, rems.acting_as("astra"):
+        db.execute("DELETE FROM settings WHERE key='waiting_task_cards'")
+        for request in ("bell", "several", "ambiguous"):
+            home.store.message(db, "Add a bell.", role="user", identity=request)
+            home.store.message(db, "On it.", identity=f"reply-{request}")
+            task = home.store.add_task(
+                db,
+                # Astra's task outside its projects belongs to the default Rem.
+                Recipe.model_validate(
+                    recipe(home.data_dir, title=request, after_running="snapshot")
+                ),
+                context={"source_message_id": request},
+            )
+            assert rems.of(task) == rems.DEFAULT_ID
+            if request == "bell":
+                # A later edit belongs to the same conversation but has its own answer.
+                home.store.message(
+                    db, "Change the bell.", role="user", identity="edit", refers_to=request
+                )
+                home.store.message(db, "Updated.", identity="reply-edit")
+                home.store.mutate_task(
+                    task["id"],
+                    {"request_id": "change", "expected_revision": 1, "prompt": "Update the bell"},
+                    "edit",
+                    context={"source_message_id": "edit"},
+                    db=db,
+                )
+            if request == "several":
+                home.store.message(db, "Queued.", work={"task_id": task["id"], "state": "waiting"})
+        home.store.message(db, "Noted.", identity="reply-ambiguous", rem_id="rem")
+
+    store = RemHomeStore(home.data_dir)
+    try:
+        messages = {m["id"]: m for m in store.conversation()["messages"]}
+        answer = messages["reply-bell@astra"]
+        assert answer["body"] == "On it." and answer["reply_root"] == "bell"
+        assert answer["work"]["title"] == "bell" and answer["work"]["state"] == "waiting"
+        assert answer["rem_id"] == "astra" and rems.of(answer["work"]) == rems.DEFAULT_ID
+        assert "work" not in messages["reply-edit@astra"]
+        assert "work" not in messages["reply-ambiguous"]
+        assert "work" not in messages["reply-ambiguous@astra"]
+        assert "work" not in messages["reply-several@astra"]
+    finally:
+        store.close()
 
 
 def test_rem_queues_follow_up_tasks_from_a_chat_request(home: RemHome):

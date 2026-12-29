@@ -35,7 +35,6 @@ import org.mozilla.geckoview.GeckoSession
  */
 class GeckoPageFileDownloadTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
-    @get:Rule val keepControls = KeepBrowserControls()
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val app get() = instrumentation.targetContext.applicationContext as Application
 

@@ -1,4 +1,5 @@
 import { audioInputConstraints } from "./audioDevices.js";
+import { openMicrophoneTap } from "./microphoneTap.js";
 import { levelFromSamples } from "./voiceDots.js";
 import { PrerollBuffer } from "./wakeWord.js";
 
@@ -13,42 +14,34 @@ export async function openWarmMicrophone({
   onEnded = () => {},
 } = {}) {
   if (!mediaDevices?.getUserMedia || !AudioContextConstructor) throw new Error("Audio recording is not available in this desktop build.");
-  const stream = await mediaDevices.getUserMedia(audioInputConstraints(deviceId));
-  const stopTracks = () => stream.getTracks?.().forEach(track => track.stop());
-  let context;
-  try {
-    context = new AudioContextConstructor();
-    await context.resume?.();
-  } catch (error) {
-    stopTracks();
-    throw error;
-  }
+  const tap = openMicrophoneTap(AudioContextConstructor);
+  let stream;
+  const stopTracks = () => stream?.getTracks?.().forEach(track => track.stop());
   const preroll = new PrerollBuffer();
   const listeners = new Set();
   const levels = new Set();
-  const source = context.createMediaStreamSource(stream);
-  const processor = context.createScriptProcessor(4096, 1, 1);
-  const sink = context.createGain();
-  sink.gain.value = 0;
-  const chunkSamples = Math.max(1, Math.floor(context.sampleRate / 4));
   let chunks = [];
   let buffered = 0;
-  processor.onaudioprocess = (event) => {
-    const chunk = new Float32Array(event.inputBuffer.getChannelData(0));
+  function hear(chunk, sampleRate) {
     const level = levelFromSamples(chunk);
     for (const listener of levels) listener(level);
     chunks.push(chunk);
     buffered += chunk.length;
-    if (buffered < chunkSamples) return;
-    const pcm = pcmChunksToPcm16(chunks, context.sampleRate);
+    if (buffered < Math.max(1, Math.floor(sampleRate / 4))) return;
+    const pcm = pcmChunksToPcm16(chunks, sampleRate);
     chunks = [];
     buffered = 0;
     preroll.push(pcm);
     for (const listener of [...listeners]) listener(pcm);
-  };
-  source.connect(processor);
-  processor.connect(sink);
-  sink.connect(context.destination);
+  }
+  try {
+    stream = await mediaDevices.getUserMedia(audioInputConstraints(deviceId));
+    await tap.listen(stream, hear);
+  } catch (error) {
+    stopTracks();
+    void tap.close();
+    throw error;
+  }
   let closed = false;
   const track = stream.getAudioTracks?.()[0];
   const ended = () => { if (!closed) onEnded(); };
@@ -72,13 +65,9 @@ export async function openWarmMicrophone({
       track?.removeEventListener?.("ended", ended);
       listeners.clear();
       levels.clear();
-      processor.onaudioprocess = null;
-      source.disconnect();
-      processor.disconnect();
-      sink.disconnect();
+      void tap.close();
       stopTracks();
       preroll.clear();
-      void context.close?.();
     },
   };
 }

@@ -765,6 +765,7 @@ async def test_a_masked_turn_holding_the_computer_reads_only_its_own_grant_file(
     monkeypatch.setenv(computer_tools.FEATURE_ENV, "1")
     monkeypatch.setenv(computer_tools.SERVICE_URL_ENV, "http://127.0.0.1:9/computer")
     monkeypatch.setenv(computer_tools.ADMIN_TOKEN_ENV, "a" * 64)
+
     def review(url: str, token: str, payload: dict[str, Any], **kwargs: Any) -> dict[str, bool]:
         assert payload == {
             "action": "review",
@@ -2979,6 +2980,44 @@ def test_a_hidden_file_replaced_or_created_during_a_turn_stays_hidden(
     assert "NETRC:\n" in out, out
     assert "PGPASS:\n" in out, out
     assert "TOKEN" not in out, out
+
+
+@pytest.mark.parametrize("route", ["codex", "cursor"])
+def test_a_half_written_save_of_a_hidden_file_is_never_readable(
+    route: str, tmp_path: Path, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real bubblewrap: a turn that starts while another program is saving ``~/.claude.json``
+    or ``~/.git-credentials`` can't read the new copy, which holds the same secrets."""
+    if not bubblewrap_starts():
+        pytest.skip("bubblewrap can't make namespaces here")
+    home, work = tmp_path / "home", tmp_path / "work"
+    home.mkdir()
+    work.mkdir()
+    for name in (".claude.json", ".git-credentials"):
+        (home / name).write_text("OLD-TOKEN\n", encoding="utf-8")
+    for name in (".claude.json.tmp.12.ab", ".git-credentials.lock"):
+        (home / name).write_text("NEW-TOKEN\n", encoding="utf-8")
+    (home / ".gitconfig").write_text("BESIDE\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    command = ["sh", "-c", 'cat "$HOME"/.claude.json* "$HOME"/.git*; ls -A "$HOME"']
+    if route == "codex":
+        hidden = [home / ".claude.json", home / ".git-credentials"]
+        command = credential_mask.files_masked(command, hidden, writable=[work], data_dir=data_dir)
+    else:
+        limit = credential_mask.write_limit(
+            "cursor",
+            writable=[work],
+            stub_source=data_dir / credential_mask.STUB_SOURCE_FOLDER,
+            data_dir=data_dir,
+            env={},
+            home=home,
+        )
+        command = credential_mask.masked_command(command, data_dir=data_dir, write_limit=limit)
+    assert credential_mask.is_masked(command)
+    result = subprocess.run(command, cwd=work, capture_output=True, text=True, timeout=60)
+    assert "BESIDE" in result.stdout, result.stderr
+    assert "TOKEN" not in result.stdout
+    assert ".tmp." not in result.stdout and ".lock" not in result.stdout
 
 
 def _replaced_folder_turn(

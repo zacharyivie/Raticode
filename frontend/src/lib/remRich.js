@@ -89,6 +89,7 @@ export function replyTarget(message, limit = 280) {
     role: message.role || "rem",
     body: plain.length > limit ? `${plain.slice(0, limit - 1).trimEnd()}…` : plain,
     created_at: message.created_at || "",
+    ...(message.running_task?.question ? { taskQuestion: true } : {}),
     ...(message.kind === "task_update" ? { kind: "task_update" } : {}),
     ...(message.work?.title ? { title: message.work.title } : {}),
     ...(files ? { files } : {}),
@@ -170,6 +171,8 @@ export const ALREADY_READ = "Rem has already read this message. Cancel the reply
 // What Rem's progress line says while it waits to read unread messages, when the backend
 // sends no label of its own.
 export const WAITING_LABEL = "Waiting for more messages";
+// The hint under an empty message box while Read now shows, where Enter presses Read now.
+export const READ_NOW_HINT = "Enter to read now · Shift+Enter for a new line";
 
 // The whole seconds left before Rem reads the unread messages it waits on, at [now] (ms), or
 // null with no countdown: Rem isn't waiting, or the user is typing and each keystroke

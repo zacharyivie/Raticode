@@ -241,3 +241,48 @@ def test_a_queued_start_that_failed_once_still_runs_after_a_scheduler_restart(
     started = second.store.events(trigger_id=record.id)[0]
     assert (started.id, started.status) == (event_id, "passed")
     second._resign(wait_seconds=1)
+
+
+def test_a_queued_start_never_runs_once_its_trigger_is_turned_off(
+    data_dir: Path, source: Path
+) -> None:
+    engine, runs, clock, record, event_id = _queue_behind_a_held_run(data_dir, source)
+    engine.store.update(record.id, enabled=False, now=clock())
+    clock.advance(6)
+    engine.tick()
+    runs.release.set()
+    _settled(engine, runs, 1)
+    clock.advance(6)
+    engine.tick()
+    entry = next(e for e in engine.store.events(trigger_id=record.id) if e.id == event_id)
+    assert (entry.status, entry.message) == (
+        "skipped",
+        "Skipped because the trigger was turned off while this run was queued.",
+    )
+    assert len(runs.started) == 1
+
+
+def test_a_queued_start_needs_the_approval_its_trigger_asks_for_now(
+    data_dir: Path, source: Path
+) -> None:
+    """The start joined the queue while the trigger ran any edit; the user then asked for
+    approval again, and the workflow was edited after that."""
+    engine, runs, clock = _engine(data_dir, runs=FakeRuns(hold=True))
+    record, _ = engine.store.create(
+        kind="webhook", source_path=source, overlap="queue", run_unapproved=True
+    )
+    engine.become_owner()
+    assert engine.receive_webhook(record, {"call": 1}).status == "started"
+    _wait_for(lambda: len(runs.started) == 1)
+    queued = engine.receive_webhook(record, {"call": 2})
+    engine.store.update(record.id, run_unapproved=False, actor="user", now=clock())
+    source.write_text(source.read_text(encoding="utf-8") + "\n// not approved\n", encoding="utf-8")
+    clock.advance(6)
+    engine.tick()
+    runs.release.set()
+    _settled(engine, runs, 1)
+    clock.advance(6)
+    engine.tick()
+    entry = next(e for e in engine.store.events(trigger_id=record.id) if e.id == queued.event_id)
+    assert entry.status == "skipped"
+    assert len(runs.started) == 1

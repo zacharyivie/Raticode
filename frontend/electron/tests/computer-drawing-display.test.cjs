@@ -64,6 +64,9 @@ test("Rem's drawings show in color, pass clicks through, keep Stop clear and sta
   assert.ok(close(spotlight.pixels.outsideSpotlight, backdrop, 8), `no black wash without a compositor: ${spotlight.pixels.outsideSpotlight}`);
   assert.ok(!close(found.hiddenForScreenshot, [251, 146, 60]), `screenshots don't see the drawings: ${found.hiddenForScreenshot}`);
   assert.ok(close(found.clearedPixel, white, 12), `cleared: ${found.clearedPixel}`);
+  for (const pixel of found.shielded.boxEdges) assert.ok(close(pixel, white, 12), `nothing is painted on protected windows: ${pixel}`);
+  assert.ok(close(found.shielded.arrowShaft, [244, 114, 182]), `the rest of the drawing stays: ${found.shielded.arrowShaft}`);
+  assert.ok(close(found.shielded.after, [250, 204, 21]), `the box shows once they moved: ${found.shielded.after}`);
 
   // Where a compositor runs: tinted highlights, a dimmed screen around the spotlight.
   const composited = found.composited;

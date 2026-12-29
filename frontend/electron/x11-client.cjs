@@ -460,7 +460,7 @@ class X11Client extends EventEmitter {
     const reply = await this.request(73, 2, body);
     // receive() bounds each packet and never reuses it, so masking can write
     // directly to these pixels even when a socket read held several replies.
-    return { width, height, data: reply.subarray(32) };
+    return { width, height, depth: reply[1], data: reply.subarray(32) };
   }
 
   async extension(name) {

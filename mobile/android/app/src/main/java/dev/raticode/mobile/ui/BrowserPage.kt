@@ -36,7 +36,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -58,8 +57,8 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import dev.raticode.mobile.browser.BrowserAppLinks
 import dev.raticode.mobile.browser.BrowserApps
-import dev.raticode.mobile.browser.BrowserControlsMotion
 import dev.raticode.mobile.browser.BrowserMedia
 import dev.raticode.mobile.browser.BrowserMediaRules
 import dev.raticode.mobile.browser.BrowserRules
@@ -73,15 +72,14 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 /**
- * Raticode (chromium), the phone's built-in WebView browser: one compact row at the top (see [BrowserToolbar]) that folds to a strip while the
- * user reads. Pages run in Android's WebView on this phone's own internet connection.
+ * Raticode (chromium), the phone's built-in WebView browser: one compact row at the top (see [BrowserToolbar]). Pages run in Android's WebView on this phone's own internet connection.
  * The paired computer adds its open browser tabs to the tab switcher and takes pages sent to it; Rem gets a page only
  * when the user asks, as a draft in Rem's message box.
  */
 @RequiresApi(29)
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-internal fun BrowserPage(client: LiveClient, onBack: (() -> Unit)?, revealControls: Int = 0, onAskRem: (String) -> Unit) {
+internal fun BrowserPage(client: LiveClient, onBack: (() -> Unit)?, onAskRem: (String) -> Unit) {
     val context = LocalContext.current
     val browser = remember { BrowserRuntime.get(context) }
     // The default browser, unless the user picked a tab of the other built-in browser in the shared tab list.
@@ -89,15 +87,15 @@ internal fun BrowserPage(client: LiveClient, onBack: (() -> Unit)?, revealContro
     // With Firefox, Chrome, Edge or another of BrowserApps chosen, the page hands pages (and the app's own screens, where
     // it has links to them) to that app.
     val app = BrowserApps.byEngine(engine)
-    if (engine == BrowserRules.ENGINE_GECKO) GeckoPage(client, browser, onBack, revealControls, onAskRem)
+    if (engine == BrowserRules.ENGINE_GECKO) GeckoPage(client, browser, onBack, onAskRem)
     else if (app != null) BrowserAppPage(client, browser, app, onBack)
-    else RaticodeBrowser(client, browser, onBack, revealControls, onAskRem)
+    else RaticodeBrowser(client, browser, onBack, onAskRem)
 }
 
 @RequiresApi(29)
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-private fun RaticodeBrowser(client: LiveClient, browser: BrowserRuntime, onBack: (() -> Unit)?, revealControls: Int, onAskRem: (String) -> Unit) {
+private fun RaticodeBrowser(client: LiveClient, browser: BrowserRuntime, onBack: (() -> Unit)?, onAskRem: (String) -> Unit) {
     val context = LocalContext.current
     // Raticode (gecko)'s tabs share the tab list; its pages, and anything they play, run on while this browser shows.
     val gecko = remember { GeckoBrowser.get(context) }
@@ -167,22 +165,14 @@ private fun RaticodeBrowser(client: LiveClient, browser: BrowserRuntime, onBack:
     // Last, so it goes first: Back ends full screen before anything else.
     BackHandler(enabled = browser.fullscreen != null) { browser.exitFullscreen() }
 
-    val controls = remember { BrowserControlsState() }
-    DisposableEffect(browser) {
-        browser.scrollListener = controls::scrolledTo
-        onDispose { browser.scrollListener = null }
-    }
-    val controlsOpen = browserControlsOpen(controls, revealRequests = revealControls, tab = activeId, loading = page.loading,
-        held = editing || browser.find != null || sheet != null || historyOf != null || browser.menu != null || browser.ask != null || page.problem != null || page.url == BrowserRules.HOME)
-    val forwardFits = BrowserControlsMotion.forwardFits(LocalConfiguration.current.screenWidthDp, onBack != null)
+    val forwardFits = BrowserRules.forwardFits(LocalConfiguration.current.screenWidthDp, onBack != null)
 
-    // The keyboard, Raticode's bar or the phone turning resizes the whole browser; the controls folding doesn't.
-    Box(Modifier.fillMaxSize().onSizeChanged { controls.resized() }) {
+    Box(Modifier.fillMaxSize()) {
     val full = browser.fullscreen
     Column(Modifier.fillMaxSize()) {
         // While a video is full screen the page stays where it is under it, and its controls step aside.
         if (full == null) {
-        BrowserToolbar(controls, controlsOpen, "browser", page.url, page.desktop, page.loading, page.progress, page.canBack, page.canForward,
+        BrowserToolbar("browser", page.url, page.desktop, page.loading, page.progress, page.canBack, page.canForward,
             canReload = page.url != BrowserRules.HOME || page.problem != null, tabCount = allTabs(browser, gecko, BrowserTabs.CHROMIUM).size, showForward = forwardFits, onPageBack = onBack, onEdit = ::startEditing,
             onBack = { browser.back() }, onForward = { browser.forward() }, onStop = { browser.stop() }, onReload = { browser.reload() }, onTabs = { sheet = "tabs" }, onMenu = { sheet = "menu" },
             onBackLong = { historyOf = -1 }, onForwardLong = { historyOf = 1 }, privateTab = browser.activeIsPrivate, editor = if (!editing) null else ({
@@ -699,8 +689,8 @@ private fun AskDialog(ask: BrowserRuntime.Ask, browser: BrowserRuntime, context:
         }
         is BrowserRuntime.Ask.Media -> PageMediaDialog(ask.host, ask.camera, ask.microphone) { allowed ->
             if (allowed) browser.answerYes() else { browser.answerNo(); browser.notice = "The page wasn't given your ${BrowserRules.mediaAsk(ask.camera, ask.microphone)}." } }
-        is BrowserRuntime.Ask.OpenApp -> AlertDialog(onDismissRequest = browser::answerNo, title = { Text("Open another app?") },
-            text = { Text("This link leaves Raticode's browser and opens in another app on this phone:\n${ask.url.take(300)}") },
+        is BrowserRuntime.Ask.OpenApp -> AlertDialog(onDismissRequest = browser::answerNo, title = { Text(BrowserAppLinks.ASK_TITLE) },
+            text = { Text("${BrowserAppLinks.ASK_TEXT}\n${ask.url.take(300)}") },
             confirmButton = { TextButton(onClick = { browser.openApp(context, ask.url) }) { Text("Open") } },
             dismissButton = { TextButton(onClick = browser::answerNo) { Text("Cancel") } })
         is BrowserRuntime.Ask.Download -> AlertDialog(onDismissRequest = browser::answerNo, title = { Text("Download file?") },

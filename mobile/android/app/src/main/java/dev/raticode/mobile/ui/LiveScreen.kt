@@ -61,6 +61,8 @@ internal object LiveNavigation {
     const val APP_LOCK = "AppLock"
     /** Raticode as the phone's default browser and file viewer, reached from More. */
     const val OPEN_WITH = "OpenWith"
+    /** How much of this phone Raticode's files may fill, and removing them, reached from More. */
+    const val STORAGE = "Storage"
     /** Rem's self-work settings, reached from Desktop settings, the board's Self-work and Rem's report. */
     const val SELF_WORK = "SelfWork"
     /** Each computer's worker limit and load, reached from Usage. */
@@ -148,6 +150,7 @@ fun LiveScreen(onBack: () -> Unit = {}, initialThread: String? = null, liveClien
     // The user's bottom bar; the app opens to its first destination unless a caller names one.
     var savedBar by remember { mutableStateOf(NavBarPrefs.load(context)) }
     val client = liveClient ?: remember { LiveRuntime.client(context.applicationContext as android.app.Application) }
+    PhoneToolReview(client.phoneTools)
     val bar = savedBar
     val home = startPage ?: bar.first()
     val shortScreen = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 480
@@ -175,7 +178,6 @@ fun LiveScreen(onBack: () -> Unit = {}, initialThread: String? = null, liveClien
         previousPage = page
     }
     val topLevel = LiveNavigation.topLevel(bar)
-    var browserReveal by remember { mutableIntStateOf(0) }
     // A link another app sent while Raticode is the phone's default browser: a new tab in the browser chosen for links
     // from other apps (Settings › Open with Raticode). It is a tab like any other; Rem sees it only through Ask Rem.
     LaunchedEffect(externalLink) {
@@ -224,13 +226,15 @@ fun LiveScreen(onBack: () -> Unit = {}, initialThread: String? = null, liveClien
         // Update checks run only in the real app, never against a test's client.
         val updates = liveClient == null
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_START) { client.foreground(); if (updates) dev.raticode.mobile.update.AppUpdates.foreground(context) }
+            if (event == Lifecycle.Event.ON_START) { client.foreground(); client.resumeComputerWake(); if (updates) dev.raticode.mobile.update.AppUpdates.foreground(context) }
             if (event == Lifecycle.Event.ON_STOP) { client.background(); if (updates) dev.raticode.mobile.update.AppUpdates.background() }
         }
         lifecycle.addObserver(observer)
         if (liveClient == null && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) { client.foreground(); dev.raticode.mobile.update.AppUpdates.foreground(context) }
         onDispose { lifecycle.removeObserver(observer) }
     }
+    // The saved pairing loads after the first start, so the wake word listens again once it's there.
+    LaunchedEffect(client.paired) { if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) client.resumeComputerWake() }
     // Passing App lock is when the user first sees this page, so reading it and clearing its alerts wait for that.
     val appLocked = remember { dev.raticode.mobile.applock.AppLockRuntime.get(context) }.locked
     var wasAppLocked by remember { mutableStateOf(appLocked) }
@@ -394,8 +398,8 @@ fun LiveScreen(onBack: () -> Unit = {}, initialThread: String? = null, liveClien
             if (mediaTrack != null && !fullscreenVideo && !compactTyping && !(typing && shortScreen))
                 BrowserMediaBar(mediaTrack, onOpen = { dev.raticode.mobile.browser.BrowserMedia.reveal(context, it); page = "Browser" })
             if (!fullscreenVideo && !(typing && shortScreen)) AppUpdateBanner()
-            // Rem using the computer (RT Computer Use): its OKs, Resume and Stop on every page.
-            if (!fullscreenVideo && client.paired) ComputerRemoteBanner(client) { thread -> selected = thread; page = "Chat" }
+            // Rem using the computer (RT Computer Use): its OKs, Resume and Stop on every page but the Browser.
+            if (dev.raticode.mobile.live.ComputerRemote.showsBanner(client.paired, page)) ComputerRemoteBanner(client) { thread -> selected = thread; page = "Chat" }
             if (page == "Desktop" || page == "Files" || pairing) StudioHeader(if (client.paired) { if (client.connected) "Encrypted ${client.route}" else "Offline" } else "Mobile companion") {
                 if (client.paired) TextButton(onClick = { page = if (page == "Desktop") "Threads" else "Desktop" },
                     colors = ButtonDefaults.textButtonColors(contentColor = LocalStudioColors.current.onNavigation)) {
@@ -477,6 +481,8 @@ fun LiveScreen(onBack: () -> Unit = {}, initialThread: String? = null, liveClien
                     AppLockPage { page = LiveNavigation.MORE }
                 } else if (page == LiveNavigation.OPEN_WITH) {
                     OpenWithSettingsPage { page = LiveNavigation.MORE }
+                } else if (page == LiveNavigation.STORAGE) {
+                    StoragePage(client) { page = LiveNavigation.MORE }
                 } else if (page == LiveNavigation.PEOPLE) {
                     PeoplePage { page = LiveNavigation.MORE }
                 } else if (page == LiveNavigation.NAV_BAR) {
@@ -503,7 +509,7 @@ fun LiveScreen(onBack: () -> Unit = {}, initialThread: String? = null, liveClien
                 } else if (page == "Explorer") {
                     homeState.SaveableStateProvider("explorer") { FileExplorerPage(client, backFrom("Explorer"), ::askRem, ::pair) }
                 } else if (page == "Browser") {
-                    BrowserPage(client, backFrom("Browser"), browserReveal, ::askRem)
+                    BrowserPage(client, backFrom("Browser"), ::askRem)
                 } else if (page == "Chat" && selected != null && client.threads.any { it.first == selected }) {
                     val current = selected!!
                     val currentInfo = client.threadContexts[current]
@@ -671,7 +677,7 @@ fun LiveScreen(onBack: () -> Unit = {}, initialThread: String? = null, liveClien
                                 Text("Attach a file to give Rem more context. Files returned by your desktop will appear here.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             files.forEach { file -> SettingsGroup(file.name) {
-                                Text("${file.state} • ${file.bytes}/${file.size} bytes", style = MaterialTheme.typography.bodySmall)
+                                Text(if (file.streamed) "${fileBytes(file.size)} on your computer" else "${file.state} • ${file.bytes}/${file.size} bytes", style = MaterialTheme.typography.bodySmall)
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     if (file.direction == "upload" && file.state == "available") TextButton(onClick = { attachments = (attachments + file.id).distinct().take(8); page = "Chat" }) { Text("Attach to message") }
                                     if (file.direction == "download" && file.state == "offered") TextButton(onClick = { client.requestFile(file.id) }) { Text("Download") }
@@ -738,7 +744,7 @@ fun LiveScreen(onBack: () -> Unit = {}, initialThread: String? = null, liveClien
                 // Waiting approvals show on Approvals when it is on the bar, otherwise on More.
                 val badged = if ("Approvals" in bar) "Approvals" else LiveNavigation.MORE
                 LiveNavigation.tabs(bar).forEach { (target, label) ->
-                    RaticodeBottomItem(selected = page == target, onClick = { if (page == target && target == "Browser") browserReveal++ else page = target }, label = label,
+                    RaticodeBottomItem(selected = page == target, onClick = { page = target }, label = label,
                         description = LiveNavigation.destination(target)?.title ?: target, icon = destinationIcon(target),
                         badge = client.approvals.size.takeIf { target == badged && it > 0 }?.toString())
                 }

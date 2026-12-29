@@ -7,26 +7,14 @@ import { filterHistory, layoutHistoryGraph, unavailableHistoryNote } from "../li
 import { mainWorktreePath } from "../lib/useSourceControl.js";
 import { remoteUpstream, sourceControlErrorKind, sourceControlErrorSummary } from "../lib/sourceControlErrors.js";
 import { timeAgo } from "../lib/timeText.js";
-import { pathKey as normalizeWorkspacePath, joinWorkspacePath, samePath, workspaceBasename } from "../lib/workspacePaths.js";
+import { pathKey as normalizeWorkspacePath, workspaceBasename } from "../lib/workspacePaths.js";
 import { Dialog } from "./Dialog.jsx";
 import GitHistoryLane, { GitHistoryRefs, GitHistoryStats } from "./GitHistoryLane.jsx";
 import GitIntegrationControls from "./GitIntegrationControls.jsx";
 import HistoryBranchFilter from "./HistoryBranchFilter.jsx";
 import RemActionIcon from "./RemActionIcon.jsx";
+import SourceControlChanges from "./SourceControlChanges.jsx";
 import WorktreeContextMenu, { historyOperations, integrationOperations } from "./WorktreeContextMenu.jsx";
-
-// The letter sourceControlStatus gives a change, in words. A rename or copy also
-// comes back as A, with the path it came from.
-const CHANGE_WORDS = { M: "Modified", A: "Added", D: "Deleted", U: "Untracked", "!": "Conflict" };
-
-function changeDescription(entry) {
-  const word = CHANGE_WORDS[entry.status] || entry.status;
-  if (entry.status === "!") return `${word}: unresolved index conflict. Stage the working file to resolve.`;
-  if (!entry.originalPath) return word;
-  const moved = entry.indexStatus === "C" || entry.worktreeStatus === "C" ? "copied" : "renamed";
-  if (entry.status === "A") return `${moved === "copied" ? "Copied" : "Renamed"} from ${entry.originalPath}`;
-  return `${word}, ${moved} from ${entry.originalPath}`;
-}
 
 // The project sidebar's Source control view: Changes, History and Branches, the
 // commit message box, and the menus and dialogs they open. useSourceControl holds
@@ -48,6 +36,10 @@ export default function SourceControlPanel({ state, rootPath, activeFilePath, si
     setWorktreeRemovalError, removeWorktree, branchCleanup, setBranchCleanup, previewBranchCleanup,
     saveCleanupKeep, runBranchCleanup,
   } = state;
+  const [stagedEntries, unstagedEntries] = useMemo(() => [
+    sourceControl.entries.filter((entry) => entry.staged || entry.status === "!"),
+    sourceControl.entries.filter((entry) => entry.unstaged),
+  ], [sourceControl.entries]);
   const historyGraph = useMemo(() => layoutHistoryGraph(filterHistory(gitHistory.commits, historyQuery)), [gitHistory.commits, historyQuery]);
   // The pinned scrollbar under the graph column mirrors the list's horizontal scroll.
   const historyListRef = useRef(null);
@@ -120,8 +112,7 @@ export default function SourceControlPanel({ state, rootPath, activeFilePath, si
             </section> : null}
             {!sourceControl.active ? <p className="px-2 py-6 text-xs text-muted">This project is not a Git repository.</p> : <>
               {sourceTab === "changes" ? sourceControl.entries.length ? <>
-                {[["staged", "Staged"], ["unstaged", "Unstaged"]].map(([group, title]) => {
-                  const entries = sourceControl.entries.filter((entry) => entry[group] || (group === "staged" && entry.status === "!"));
+                {[["staged", "Staged", stagedEntries], ["unstaged", "Unstaged", unstagedEntries]].map(([group, title, entries]) => {
                   if (!entries.length) return null;
                   return <details key={group} open aria-label={title} className="mb-5">
                     <summary className="cursor-pointer px-1 py-1 text-[11px] font-semibold text-ink">
@@ -131,12 +122,7 @@ export default function SourceControlPanel({ state, rootPath, activeFilePath, si
                         <button aria-label={`Discard all ${group} changes`} title={`Discard all ${group} changes`} className="grid h-7 w-7 shrink-0 place-items-center rounded text-muted hover:bg-slate-100 hover:text-red-700 focus-visible:outline disabled:opacity-40" disabled={gitBusy || !entries.length || entries.some(entry => entry.status === "!")} type="button" onClick={(event) => { event.preventDefault(); event.stopPropagation(); void changeSourceControl(group === "staged" ? "revert-staged" : "revert", entries.filter(entry => group !== "staged" || entry.status !== "!").map((entry) => entry.path)); }}><Trash2 size={12} /></button>
                       </span>
                     </summary>
-                    {entries.map((entry) => <div key={entry.path} className={`scm-file flex min-h-12 items-center gap-1 rounded px-2 ${samePath(activeFilePath, joinWorkspacePath(rootPath, entry.path)) ? "bg-indigo-50" : "hover:bg-slate-50"}`}>
-                      <span aria-hidden="true" title={changeDescription(entry)} className="w-3 shrink-0 text-[10px] text-muted">{entry.status}</span>
-                      <button className="min-w-0 flex-1 truncate text-left text-[11px] text-ink" title={entry.path} type="button" onClick={() => onOpenFile?.(joinWorkspacePath(rootPath, entry.path), { diff: true, gitGroup: entry.status === "!" ? "unstaged" : group })}><span className="block truncate text-xs font-medium">{workspaceBasename(entry.path)}</span><span className="block truncate text-[11px] text-muted">{entry.path.includes("/") ? entry.path.slice(0, entry.path.lastIndexOf("/")) : ""}</span><span className="sr-only">, {changeDescription(entry)}</span></button>
-                      <button aria-label={`${group === "staged" ? "Unstage" : "Stage"} ${entry.path}`} title={group === "staged" ? "Unstage change" : "Stage change"} className="grid h-7 w-7 shrink-0 place-items-center rounded text-muted hover:bg-slate-100 focus-visible:outline disabled:opacity-40" disabled={stagingBusy || (group === "staged" && entry.status === "!")} type="button" onClick={() => void changeSourceControl(group === "staged" ? "unstage" : "stage", entry.path)}>{group === "staged" ? <Minus size={12} /> : <Plus size={12} />}</button>
-                      <button aria-label={`Discard ${group} changes to ${entry.path}`} title="Discard changes" className="grid h-7 w-7 shrink-0 place-items-center rounded text-muted hover:bg-slate-100 hover:text-red-700 focus-visible:outline disabled:opacity-40" disabled={gitBusy || entry.status === "!"} type="button" onClick={() => void changeSourceControl(group === "staged" ? "revert-staged" : "revert", entry.path)}><Trash2 size={12} /></button>
-                    </div>)}
+                    <SourceControlChanges entries={entries} group={group} rootPath={rootPath} activeFilePath={activeFilePath} stagingBusy={stagingBusy} gitBusy={gitBusy} onOpenFile={onOpenFile} onChange={changeSourceControl} />
                   </details>;
                 })}
               </> : <div className="px-3 py-10 text-center"><Check className="mx-auto mb-3 text-muted" size={20} /><strong className="text-sm font-semibold">Working tree clean</strong><p className="mt-1 text-xs text-muted">No uncommitted changes.</p></div> : null}

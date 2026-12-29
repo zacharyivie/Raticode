@@ -129,6 +129,11 @@ class ChatSteering:
             self._active[conversation_id] = turn
             return turn
 
+    def active_turn(self, conversation_id: str, turn_id: str) -> bool:
+        with self._lock:
+            turn = self._active.get(conversation_id)
+            return turn is not None and turn.turn_id == turn_id and not turn.stopped
+
     def steer(self, body: dict[str, Any]) -> dict[str, Any]:
         conversation_id = _identifier(body.get("conversationId"), "conversationId")
         turn_id = _identifier(body.get("turnId"), "turnId")

@@ -22,6 +22,7 @@ import pytest
 
 from gofer.devices import phone_live
 from gofer.devices.phone_computer import ComputerTurns, PhoneComputer
+from gofer.devices.storage import Identity
 from gofer.ui.computer_tools import NAME, UNAVAILABLE
 from gofer.ui.desktop_grants import DesktopService
 from tests.unit.test_device_application import application as application
@@ -270,7 +271,8 @@ def test_a_locked_phone_gets_nothing(live, window):
 
 def test_watching_pushes_queue_reply_and_voice_state_as_they_change(live, window):
     app, peer, push, pushed, send = live
-    assert send("desktop.read", "overview")["value"]["computer_live"] is True
+    overview = send("desktop.read", "overview")["value"]
+    assert (overview["computer_live"], overview["computer_wake"]) == (True, True)
     app.live.receive(
         peer, {"version": 2, "type": "live.watch", "computer": True, "preview": False}, push
     )
@@ -356,6 +358,73 @@ def test_live_voice_that_cant_start_says_why(live, window):
     app.live.receive(peer, audio(str(uuid4()), 0), push)
     time.sleep(0.2)
     assert not [c for c in window.calls if c.get("event") == "audio"]
+
+
+def test_a_phrase_the_phone_woke_for_starts_live_voice_with_its_wake_word(live, window):
+    app, peer, push, pushed, _send = live
+    start = control("voice_start", wake=True)
+    app.live.receive(peer, start, push)
+    assert results(pushed, start)["ok"] is True
+    talk = control("voice_start")
+    app.live.receive(peer, talk, push)
+    assert results(pushed, talk)["ok"] is True
+    assert [c for c in window.calls if c["action"] == "phone"] == [
+        {"action": "phone", "event": "start", "wake": True},
+        {"action": "phone", "event": "start"},
+    ]
+    # The words said before the computer answered go in ahead of new sound, none dropped.
+    stream = str(uuid4())
+    for seq in range(39):
+        app.live.receive(peer, audio(stream, seq, bytes(3200)), push)
+    wait_for(lambda: len([c for c in window.calls if c.get("event") == "audio"]) == 39)
+
+
+def test_the_phone_hears_what_voice_cant_answer_and_when_a_message_is_new(live, window):
+    app, peer, push, pushed, _send = live
+    ask = {"kind": "action", "app": "Mail", "text": "Send it?", "choices": []}
+    window.change(
+        active=True,
+        reply="Done.",
+        replyNumber=7,
+        approvals=[
+            {**ask, "id": "a1", "click": "allow"},
+            {**ask, "id": "a2", "kind": "question", "choices": ["Auto", "Manual"], "click": "any"},
+            {**ask, "id": "a3"},
+            {**ask, "id": "a4", "click": "everything"},
+        ],
+    )
+    app.live.receive(
+        peer, {"version": 2, "type": "live.watch", "computer": True, "preview": False}, push
+    )
+    record = wait_for(lambda: next((r for r in pushed if r["type"] == "live.computer"), None))
+    assert phone_live._VALIDATOR.is_valid(record)
+    state = record["state"]
+    assert [a.get("click") for a in state["approvals"]] == ["allow", "any", None, None]
+    assert (state["reply"], state["reply_number"]) == ("Done.", 7)
+
+
+def test_the_phone_hears_why_its_live_voice_ended(live, window):
+    app, peer, push, pushed, _send = live
+    window.change(
+        active=False,
+        replyNumber=8,
+        ending={"text": "Stopped. Rem didn't get “Open my email”.", "failed": True},
+    )
+    app.live.receive(
+        peer, {"version": 2, "type": "live.watch", "computer": True, "preview": False}, push
+    )
+    record = wait_for(lambda: next((r for r in pushed if r["type"] == "live.computer"), None))
+    assert phone_live._VALIDATOR.is_valid(record)
+    state = record["state"]
+    assert (state["active"], state["failed"], state["reply_number"]) == (False, True, 8)
+    assert state["reply"] == "Stopped. Rem didn't get “Open my email”."
+    window.change(ending=None)
+    record = wait_for(
+        lambda: next(
+            (r for r in pushed if r["type"] == "live.computer" and "reply" not in r["state"]), None
+        )
+    )
+    assert phone_live._VALIDATOR.is_valid(record)
 
 
 def test_sound_over_the_rate_cap_is_dropped(live, window, monkeypatch):
@@ -590,3 +659,217 @@ def test_a_phone_cant_pile_up_taps_waiting_on_a_slow_window(live, window):
     again = control("stop")
     app.live.receive(peer, again, push)
     assert results(pushed, again)["ok"] is True
+
+
+def second_phone(app) -> str:
+    """Another trusted phone that may use Raticode here."""
+    identity = Identity.create()
+    peer, registry = str(identity.device_id), app.registry
+    registry.propose(peer, identity.pin, "controller", registry.clock() + 300)
+    registry.confirm(peer, identity.pin.hex())
+    registry.acknowledge(
+        peer,
+        identity.pin,
+        "controller",
+        {"type": "session.ready_ack", "device_id": peer, "trust_revision": 1},
+    )
+    app.workspace.enable(peer, True)
+    app.desktop.enable(peer, True)
+    return peer
+
+
+def picture(frame: int, chars: int = 45_000) -> dict[str, Any]:
+    size = {"width": 480, "height": 270}
+    return {"version": 2, "type": "live.preview", "frame": frame, **size, "jpeg": "A" * chars}
+
+
+def test_a_stalled_connection_gets_the_newest_picture_and_stays_open(paired, monkeypatch):
+    """Pictures come twice a second. A second and a half without a chance to send left three
+    of them waiting, more than one turn may send, and that ended the phone's session."""
+    registry, app, identity = paired
+    monkeypatch.setattr(app.live, "may_send", lambda _peer, _record: True)
+    client, server, _ = connect(registry, app, identity)
+    for frame in range(5):
+        server.push(picture(frame, 60_000))
+    got = client.receive(server.poll())
+    assert [r["frame"] for r in got if r["type"] == "live.preview"] == [4]
+    # Other records all arrive, over as many turns as they need.
+    states = [
+        {"version": 2, "type": "live.computer", "state": {"reply": str(n) + "x" * 50_000}}
+        for n in range(5)
+    ]
+    for state in states:
+        server.push(state)
+    seen: list[dict[str, Any]] = []
+    for _ in range(4):
+        seen += client.receive(server.poll())
+    assert [r["state"]["reply"][0] for r in seen if r["type"] == "live.computer"] == list("01234")
+    assert not server.closed
+
+
+def test_a_picture_waiting_since_before_a_lock_never_goes_out(paired, monkeypatch):
+    registry, app, identity = paired
+    trusted = [True]
+    monkeypatch.setattr(app.live, "_trusted", lambda _peer: trusted[0])
+    client, server, _ = connect(registry, app, identity)
+    server.push(picture(1))
+    server.push(app.live._result(control("resume"), False, "unauthorized", "Locked."))
+    trusted[0] = False
+    sent = [r["type"] for r in client.receive(server.poll())]
+    # The answer to its own tap still says why nothing happened.
+    assert "live.preview" not in sent and "live.result" in sent
+
+
+def phone_events(window) -> list[dict[str, Any]]:
+    return [call for call in window.calls if call.get("action") == "phone"]
+
+
+def test_a_lock_always_stops_the_microphone_even_when_the_window_is_behind(
+    live, window, monkeypatch
+):
+    app, peer, push, pushed, _send = live
+    monkeypatch.setattr(phone_live, "RELAY_QUEUE", 4)
+    monkeypatch.setattr(phone_live, "AUDIO_BYTES_PER_SECOND", 10**9)
+    started, go = threading.Event(), threading.Event()
+    answer: Callable[[dict[str, Any]], dict[str, Any]] = window.admin
+
+    def slow(body: dict[str, Any]) -> dict[str, Any]:
+        if body.get("event") == "audio":
+            started.set()
+            go.wait(5)
+        return answer(body)
+
+    window.admin = slow
+    start = control("voice_start")
+    app.live.receive(peer, start, push)
+    assert results(pushed, start)["ok"]
+    # Hold one chunk in the window before filling the relay. Otherwise revocation
+    # can correctly drop every chunk before the relay thread even starts.
+    app.live.receive(peer, audio(str(uuid4()), 0), push)
+    assert started.wait(5)
+    for seq in range(1, 12):
+        app.live.receive(peer, audio(str(uuid4()), seq), push)
+    app.live.revoke(peer)
+    go.set()
+    wait_for(lambda: [e for e in phone_events(window) if e["event"] == "wake"])
+    names = [e["event"] for e in phone_events(window)]
+    assert names[-2:] == ["stop", "wake"]
+    # Sound that was still waiting is dropped with it, not played to the window.
+    assert names.count("audio") == 1
+    assert "lost" not in phone_events(window)[-2]
+
+
+def test_a_dropped_connection_is_not_the_user_pressing_stop(live, window):
+    app, peer, push, pushed, _send = live
+    start = control("voice_start")
+    app.live.receive(peer, start, push)
+    assert results(pushed, start)["ok"]
+    app.live.ended(peer, push)
+    stop = wait_for(lambda: [e for e in phone_events(window) if e["event"] == "stop"])[0]
+    assert stop["lost"] is True
+
+
+def test_a_second_phones_wake_word_never_takes_over_live_voice(live, window):
+    app, first, push, pushed, _send = live
+    start = control("voice_start")
+    app.live.receive(first, start, push)
+    assert results(pushed, start)["ok"]
+    second = second_phone(app)
+    answers: list[dict[str, Any]] = []
+    listen = control("wake_start")
+    app.live.receive(second, listen, answers.append)
+    refused = results(answers, listen)
+    assert (refused["ok"], refused["code"]) == (False, "conflict")
+    assert "Another phone" in refused["detail"]
+    stream = str(uuid4())
+    app.live.receive(second, audio(str(uuid4()), 0, purpose="wake"), answers.append)
+    app.live.receive(first, audio(stream, 0), push)
+    heard = wait_for(lambda: [e for e in phone_events(window) if e["event"] == "audio"])
+    assert [e["stream"] for e in heard] == [stream]
+    # Once the first phone stops, the second may listen.
+    window.change(active=False, session="", voiceSource="")
+    again = control("wake_start")
+    app.live.receive(second, again, answers.append)
+    assert results(answers, again)["ok"]
+    app.live.revoke(second)
+
+
+@pytest.mark.parametrize("name", ["resume", "stop"])
+def test_a_tap_waiting_on_the_window_at_the_lock_does_nothing_but_stop(live, window, name):
+    app, peer, push, pushed, _send = live
+    window.change(active=True, session="s1", paused=True)
+    waiting, go = threading.Event(), threading.Event()
+    answer = window.admin
+
+    def slow(body: dict[str, Any]) -> dict[str, Any]:
+        if body.get("action") == "status" and not go.is_set():
+            waiting.set()
+            go.wait(3)
+        return {"resumed": True} if body.get("action") == "resume" else answer(body)
+
+    window.admin = slow
+    tap = control(name, session="s1")
+    app.live.receive(peer, tap, push)
+    assert waiting.wait(3)
+    app.live.revoke(peer)
+    go.set()
+    assert results(pushed, tap)["ok"] is (name == "stop")
+    assert [c["action"] for c in window.calls if c["action"] in ("resume", "stop")] == (
+        ["stop"] if name == "stop" else []
+    )
+
+
+def test_a_reply_with_emoji_fits_the_phones_own_count(live, window):
+    """The phone counts an emoji as two characters and refuses the whole record past its
+    limit, with the approval waiting in it."""
+    app, peer, push, pushed, _send = live
+    window.change(
+        active=True,
+        session="s",
+        status="\U0001f600" * 150,
+        reply="Done. " * 332 + "\U0001f600" * 20,
+        queue=[{"text": "\U0001f600" * 200, "state": "waiting"}],
+        approvals=[{"id": "a1", "kind": "action", "app": "Mail", "text": "Send it?"}],
+    )
+    watch = {"version": 2, "type": "live.watch", "computer": True, "preview": False}
+    app.live.receive(peer, watch, push)
+    state = wait_for(lambda: [r["state"] for r in pushed if r["type"] == "live.computer"])[0]
+
+    def units(text: str) -> int:
+        return len(text.encode("utf-16-le")) // 2
+
+    assert units(state["reply"]) == 2000 and units(state["status"]) == 200
+    assert units(state["queue"][0]["text"]) == 300
+    assert [a["id"] for a in state["approvals"]] == ["a1"]
+
+
+def test_only_a_guarded_microphone_phrase_can_claim_its_phone_turn(live):
+    app, peer, push, pushed, _ = live
+    start = control("voice_start")
+    app.live.receive(peer, start, push)
+    assert results(pushed, start)["ok"]
+    stream = str(uuid4())
+    app.live.receive(
+        peer,
+        {"version": 2, "type": "live.phone.ready", "turn": stream, "source": "microphone"},
+        push,
+    )
+    words = "Please call Baby Bro"
+    assert "phone_turn" not in app.live.screen_phrase(words)
+    app.live.receive(peer, audio(stream, 0, purpose="wake"), push)
+    assert "phone_turn" not in app.live.screen_phrase(words)
+    stream = str(uuid4())
+    app.live.receive(
+        peer,
+        {"version": 2, "type": "live.phone.ready", "turn": stream, "source": "microphone"},
+        push,
+    )
+    app.live.receive(peer, audio(stream, 0), push)
+    token = app.live.screen_phrase(words)["phone_turn"]
+    assert not app.live.voice_turn(token, "Text someone else")
+    token = app.live.screen_phrase(words)["phone_turn"]
+    assert app.live.voice_turn(token, words).source == "microphone"
+    assert not app.live.voice_turn(token, words)
+    token = app.live.screen_phrase(words)["phone_turn"]
+    app.live.ended(peer, push)
+    assert not app.live.voice_turn(token, words)

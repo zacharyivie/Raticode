@@ -32,6 +32,11 @@ if TYPE_CHECKING:
     from gofer.ui.rem_self_work import SelfWork
 
 
+# Rounds started again because every run in the one before blocked, in a row, before research
+# ends for the session: a provider that stays broken can't start work every hour for ever.
+MAX_UNFINISHED_ROUNDS = 3
+
+
 def research(
     work: SelfWork,
     session: dict[str, Any],
@@ -143,7 +148,12 @@ def research(
     researching = any(r.get("kind") == "research" for r in passes)
     round_due = next_round_due(work, session, board=board)
     if not targets and not researching and slots > 0 and round_due is True:
-        session = begin_round(work, session)
+        again = unfinished_round(work, session) if board else ""
+        session = (
+            begin_round(work, session, why="the last round couldn't finish", unfinished=True)
+            if again
+            else begin_round(work, session)
+        )
         targets = open_targets()
     if before_research is not None and targets and slots > 0:
         # Right before a research round's next run: the Rem's blocked tasks go first.
@@ -171,6 +181,17 @@ def research(
         if board and pending
         else ""
     )
+    if round_due == "unfinished":
+        return started, (
+            "Out of work for now. The last round of research couldn't finish, so it runs again "
+            "an hour after it began." + waiting
+        )
+    if round_due == "gave_up":
+        return started, (
+            f"Out of work. Research couldn't finish {MAX_UNFINISHED_ROUNDS + 1} rounds in a "
+            "row, so it is done until self-work starts again. The last reason: "
+            f"{unfinished_round(work, session)}" + waiting
+        )
     if round_due == "nothing_new":
         return started, (
             "Out of work. The last round of research found nothing new, so research is done "
@@ -191,6 +212,11 @@ def next_round_due(work: SelfWork, session: dict[str, Any], *, board: bool) -> b
     """Whether a new research round may start now: True, False (not yet), or
     "nothing_new" when the last round found nothing, which ends research this session.
 
+    A round whose research all blocked found nothing because it never finished: on 25 Dec
+    2026 one with no model to run on ended a session that still had work. It is "unfinished"
+    until an hour after it began, then due again; after MAX_UNFINISHED_ROUNDS of those in a
+    row, "gave_up" ends research this session.
+
     With the board off nothing becomes a ticket, and each project and angle already waits
     IDEAS_AGAIN_AFTER between runs, so only the time between rounds applies.
     """
@@ -201,18 +227,54 @@ def next_round_due(work: SelfWork, session: dict[str, Any], *, board: bool) -> b
     )
 
     began = stored_instant(session.get("round_started_at") or session.get("started_at"))
+    ready = bool(began is None or work.clock() - began >= RESEARCH_ROUND_AFTER)
     if board:
         with work.store.read() as db:
             found = found_in(db, str(session.get("id") or ""))
         if found <= int(session.get("found_before_round") or 0):
-            return "nothing_new"
-    return bool(began is None or work.clock() - began >= RESEARCH_ROUND_AFTER)
+            if not unfinished_round(work, session):
+                return "nothing_new"
+            if int(session.get("unfinished_rounds") or 0) >= MAX_UNFINISHED_ROUNDS:
+                return "gave_up"
+            return ready or "unfinished"
+    return ready
+
+
+def round_prefix(session: dict[str, Any]) -> str:
+    """What the ``occurrence`` of each research run in the session's current round starts with."""
+    rounds = int(session.get("round") or 0)
+    return f"research:{session.get('id') or ''}:{f'r{rounds}:' if rounds else ''}"
+
+
+def unfinished_round(work: SelfWork, session: dict[str, Any]) -> str:
+    """Why the current round's research couldn't finish, or "" when some of it did.
+
+    A round counts only when every run in it ended blocked or with an unknown outcome. One
+    the user stopped isn't started again.
+    """
+    prefix = round_prefix(session)
+    with work.store.read() as db:
+        ended = db.execute(
+            "SELECT state, json_extract(body, '$.summary_short') FROM runs "
+            "WHERE substr(occurrence, 1, ?) = ? ORDER BY rowid",
+            (len(prefix), prefix),
+        ).fetchall()
+    if not ended or any(state not in ("blocked", "outcome_unknown") for state, _ in ended):
+        return ""
+    return str(ended[-1][1] or "it stopped before finishing.")
 
 
 def begin_round(
-    work: SelfWork, session: dict[str, Any], *, why: str = "the last round found new tickets"
+    work: SelfWork,
+    session: dict[str, Any],
+    *,
+    why: str = "the last round found new tickets",
+    unfinished: bool = False,
 ) -> dict[str, Any]:
-    """Start the next research round: every project and angle may be researched again."""
+    """Start the next research round: every project and angle may be researched again.
+
+    ``unfinished`` says it repeats a round whose research all blocked.
+    """
     # Imported here: rem_self_work imports this module.
     from gofer.ui.rem_self_work import found_in
 
@@ -227,6 +289,7 @@ def begin_round(
             round=int(current.get("round") or 0) + 1,
             round_started_at=work.clock().isoformat(),
             found_before_round=found,
+            unfinished_rounds=int(current.get("unfinished_rounds") or 0) + 1 if unfinished else 0,
             exhausted="",
         )
         work.store.set_setting(db, "self_work_state", state)
@@ -560,8 +623,7 @@ def start_research(
             return False
         task = work.store.add_task(db, guided(recipe, objectives, "research" if board else "ideas"))
         # Each round researches a project and angle again, as a run of its own.
-        rounds = int(session.get("round") or 0)
-        occurrence = f"research:{session['id']}:{f'r{rounds}:' if rounds else ''}{key}"
+        occurrence = f"{round_prefix(session)}{key}"
         run = work.store.add_run(db, task, occurrence, config, announce=False)
         work._pin_account(run)
         run["self_work"] = {

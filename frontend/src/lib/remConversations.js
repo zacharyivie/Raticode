@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { replyGroups } from "./remHome.js";
 import { remById } from "./rems.js";
+import { localChatStorage } from "./threadStorage.js";
 
 // How many Rems' pictures a listed thread stacks before "+N" stands for the rest.
 const THREAD_PICTURES = 3;
@@ -68,11 +69,11 @@ export function filterConversationThreads(threads = [], { mine = false, remId = 
 // Whether Mine is on, kept on this computer so the pane comes back the way it was left.
 const MINE_KEY = "raticode.remConversations.mine";
 
-export function mineConversationsOnly(storage = globalThis.window?.localStorage) {
+export function mineConversationsOnly(storage = localChatStorage()) {
   try { return storage?.getItem(MINE_KEY) === "true"; } catch { return false; }
 }
 
-export function saveMineConversationsOnly(on, storage = globalThis.window?.localStorage) {
+export function saveMineConversationsOnly(on, storage = localChatStorage()) {
   try { storage?.setItem(MINE_KEY, on ? "true" : "false"); } catch { /* not kept: still filters */ }
   return Boolean(on);
 }
@@ -82,7 +83,7 @@ export function saveMineConversationsOnly(on, storage = globalThis.window?.local
 const COLLAPSED_KEY = "raticode.remConversations.collapsed";
 const SECTIONS = new Set(["pinned", "for-you", "unread", "read"]);
 
-export function collapsedConversationGroups(storage = globalThis.window?.localStorage) {
+export function collapsedConversationGroups(storage = localChatStorage()) {
   try {
     const saved = JSON.parse(storage?.getItem(COLLAPSED_KEY) || "[]");
     return new Set(Array.isArray(saved) ? saved.filter(name => SECTIONS.has(name)) : []);
@@ -92,7 +93,7 @@ export function collapsedConversationGroups(storage = globalThis.window?.localSt
 }
 
 // [collapsed] with the section [name] opened if closed or closed if open, saved for next time.
-export function toggleConversationGroup(collapsed, name, storage = globalThis.window?.localStorage) {
+export function toggleConversationGroup(collapsed, name, storage = localChatStorage()) {
   const next = new Set(collapsed);
   if (next.has(name)) next.delete(name);
   else if (SECTIONS.has(name)) next.add(name);
@@ -118,6 +119,18 @@ function groupMessages(rootId, { byId, members }) {
 export function conversationReadTarget(thread, messages) {
   const sent = messages.filter(message => !message.pending && !message.failed);
   return thread.latest_id ? sent.find(message => message.id === thread.latest_id) : sent[thread.replies || 0];
+}
+
+// The reply after the newest gap, including gaps between chat pages and the
+// latest window. An empty cursor asks for the latest page, null means complete.
+export function beforeReply(thread, replies) {
+  const stored = replies.filter(message => !message.pending && !message.failed && !message.waiting);
+  const newest = stored.at(-1)?.reply_seq;
+  if (newest && newest < thread?.seq) return "";
+  for (let i = stored.length - 1; i >= 0; i--) {
+    if (stored[i].previous_reply_seq > (stored[i - 1]?.reply_seq || 0)) return stored[i].id;
+  }
+  return stored.length < thread?.replies ? stored[0]?.id || "" : null;
 }
 
 // A listed thread's first message as the list already knows it, shown while the thread's

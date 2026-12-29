@@ -149,7 +149,7 @@ class ShareSession(app: Application) : AndroidViewModel(app) {
     fun send() {
         if (phase != Phase.REVIEW || blocker != null || job?.isActive == true) return
         if (getApplication<Application>().getSystemService(KeyguardManager::class.java).isDeviceLocked) { error = LOCKED; return }
-        error = null; phase = Phase.SENDING
+        error = null; phase = Phase.SENDING; sending = null
         val note = text.trim().take(ShareIntake.MAX_TEXT)
         job = viewModelScope.launch {
             val failure = deliver(note)
@@ -160,7 +160,12 @@ class ShareSession(app: Application) : AndroidViewModel(app) {
     }
 
     /** Stops a send that hasn't been queued yet. Files already uploaded expire on the desktop unused. */
-    fun cancel() { if (phase == Phase.SENDING) { job?.cancel(); job = null; phase = Phase.REVIEW; error = "Stopped. Nothing was sent to Rem." } }
+    fun cancel() {
+        // Once the queue has the message it goes, so the send runs on to say so.
+        if (phase != Phase.SENDING || sending?.giveUp() == false) return
+        job?.cancel(); job = null; phase = Phase.REVIEW; error = "Stopped. Nothing was sent to Rem."
+    }
+    private var sending: dev.raticode.mobile.live.SendClaim? = null
 
     private fun home() = client.desktopViews["rem.home"] as? RemHome
 
@@ -208,8 +213,9 @@ class ShareSession(app: Application) : AndroidViewModel(app) {
         step = "Sending to Rem…"
         // An empty request: it wasn't queued, such as behind a chat message still waiting for its files.
         val queued = CompletableDeferred<String>()
-        client.sendRemMessage(note, ids, onRequest = { queued.complete(it) }, onFailed = { queued.complete("") })
-        val request = withTimeoutOrNull(QUEUE_MS) { queued.await() }?.takeIf { it.isNotEmpty() } ?: return client.requestError ?: NOT_QUEUED
+        val claim = dev.raticode.mobile.live.SendClaim().also { sending = it }
+        client.sendRemMessage(note, ids, claim = claim, onRequest = { queued.complete(it) }, onFailed = { queued.complete("") })
+        val request = claim.queuedWithin(QUEUE_MS, queued) ?: return client.requestError ?: NOT_QUEUED
         phase = Phase.QUEUED; watching = true
         step = "Queued on this phone. It goes to Rem as soon as your desktop answers."
         // Stop watching after a while so a share left in the background doesn't keep the phone polling. The message

@@ -18,6 +18,7 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
+import dev.raticode.mobile.live.BytesSource
 import dev.raticode.mobile.live.ChatMedia
 import dev.raticode.mobile.live.MediaKind
 import dev.raticode.mobile.live.MediaPreview
@@ -41,7 +42,7 @@ class RemMediaUiTest {
 
     @Test fun tilesSayWhatIsHappening() {
         val picture = Bitmap.createBitmap(480, 320, Bitmap.Config.ARGB_8888).also { Canvas(it).drawColor(Color.rgb(90, 120, 200)) }
-        val poster = ChatMedia.videoPoster(sample(), ChatMedia.THUMB_SIDE)
+        val poster = ChatMedia.videoPoster(BytesSource(sample()), ChatMedia.THUMB_SIDE)
         var dark by mutableStateOf(false)
         val opened = mutableListOf<String>()
         compose.setContent {
@@ -77,13 +78,15 @@ class RemMediaUiTest {
         var open by mutableStateOf(true)
         compose.setContent {
             RaticodeTheme {
-                if (open) VideoPlayerDialog("demo.mp4", null, load = { done -> done(bytes) }, onClose = { open = false }, onOpenElsewhere = null)
+                if (open) VideoPlayerDialog("demo.mp4", null, load = { done -> done(BytesSource(bytes)) }, onClose = { open = false }, onOpenElsewhere = null)
             }
         }
         compose.waitUntil(15000) { compose.onAllNodesWithContentDescription("Pause").fetchSemanticsNodes().isNotEmpty() }
         // The time moves while it plays. The label is read every 250 ms, so a busy phone can show 0:02 without having
         // shown 0:01; either is past the start with the 3-second video still playing.
+        // Each look moves the test's clock on by that much, which otherwise falls behind the player's on a slow emulator.
         compose.waitUntil(20000) {
+            compose.mainClock.advanceTimeBy(250)
             listOf("0:01 / 0:03", "0:02 / 0:03").any { compose.onAllNodesWithText(it).fetchSemanticsNodes().isNotEmpty() } &&
                 compose.onAllNodesWithContentDescription("Pause").fetchSemanticsNodes().isNotEmpty()
         }
@@ -100,7 +103,7 @@ class RemMediaUiTest {
         var elsewhere = false
         compose.setContent {
             RaticodeTheme {
-                VideoPlayerDialog("broken.mp4", null, load = { done -> done("not a video".toByteArray()) }, onClose = {}, onOpenElsewhere = { elsewhere = true })
+                VideoPlayerDialog("broken.mp4", null, load = { done -> done(BytesSource("not a video".toByteArray())) }, onClose = {}, onOpenElsewhere = { elsewhere = true })
             }
         }
         compose.waitUntil(15000) { compose.onAllNodesWithText("This phone can't play this video.").fetchSemanticsNodes().isNotEmpty() }

@@ -100,7 +100,10 @@ def reset_at(text: str, now: datetime, local: ZoneInfo | None = None) -> datetim
     text = _scan(text)
     match = _EPOCH.search(text)
     if match:
-        found = datetime.fromtimestamp(int(match[1]), UTC)
+        try:
+            found = datetime.fromtimestamp(int(match[1]), UTC)
+        except (OverflowError, ValueError, OSError):
+            return None
         return found if found > now else None
     match = _TRY_IN.search(text)
     if match:
@@ -117,7 +120,11 @@ def reset_at(text: str, now: datetime, local: ZoneInfo | None = None) -> datetim
                 else 1
             )
             seconds += int(amount) * scale
-        return now + timedelta(seconds=seconds) if seconds else None
+        try:
+            return now + timedelta(seconds=seconds) if seconds else None
+        except OverflowError:
+            # A time no calendar holds says nothing about when the limit resets.
+            return None
     match = _CLOCK.search(text)
     if match:
         hour, minute = int(match[1]), int(match[2] or 0)

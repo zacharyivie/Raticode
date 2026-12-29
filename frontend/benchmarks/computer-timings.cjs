@@ -46,7 +46,7 @@ function createComputerTimings(now = () => performance.now()) {
     const control = createComputerControl({ ...options, overlay });
     const handle = control.handle;
     control.handle = (request, ...args) => {
-      const action = ["observe", "act", "point", "ask"].includes(request.action) ? request.action : "unknown";
+      const action = ["observe", "act", "point", "ask", "next", "queue"].includes(request.action) ? request.action : "unknown";
       const call = { action, start: now(), waits: [], outcome: "incomplete", bytes: 0, unchanged: false };
       calls.push(call);
       return current.run(call, async () => {

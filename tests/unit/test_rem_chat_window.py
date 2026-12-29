@@ -390,3 +390,42 @@ def test_an_empty_chat_has_nothing_earlier(home: RemHome, limit: int):
     assert snapshot["messages"] == [] and snapshot["earlier"] == 0
     assert home.store.tail(limit) == []
     assert home.store.latest_card_task({"anything"}) is None
+
+
+def test_partial_conversation_pages_reach_all_205_visible_replies(api):
+    request, service = api
+    store = service.store
+    path = "/api/rem/conversation-threads/plan"
+    with store.connect() as db:
+        store.message(db, "The plan", identity="plan", role="user")
+        for n in range(1, 206):
+            if n in (1, 6):
+                store.message(db, "Old", identity=f"old{n}", refers_to="plan", replaced_by=f"r{n}")
+            store.message(db, str(n), identity=f"r{n}", refers_to="plan", diagnostic="private")
+        store.message(db, "Other thread", identity="other")
+
+    window = request("GET", "/api/rem/conversation").json()
+    [thread] = window["conversation_threads"]
+    assert thread["replies"] == 205
+    held = window["reply_extras"] + window["messages"]
+    replies = [m for m in held if m.get("reply_root") == "plan"]
+    assert ids(replies) == [f"r{n}" for n in range(6, 206)]
+    assert replies[0]["previous_reply_seq"] > 0
+    page = request("GET", path + "?before=r6").json()
+    assert ids(page["messages"]) == ["plan", "r1", "r2", "r3", "r4", "r5"]
+    assert not page["has_more"]
+    assert page["messages"][-1]["reply_seq"] == replies[0]["previous_reply_seq"]
+    assert request("GET", path + "?before=other").status == 404
+
+    # Opening without any cached messages also walks only this thread in bounded pages.
+    seen: list[str] = []
+    while True:
+        page = request("GET", path + (f"?before={seen[0]}" if seen else "")).json()
+        assert page["messages"][0]["id"] == "plan"
+        assert 1 < len(page["messages"]) <= 51
+        assert all("diagnostic" not in m for m in page["messages"])
+        seen = ids(page["messages"][1:]) + seen
+        assert len(seen) <= 205
+        if not page["has_more"]:
+            break
+    assert seen == [f"r{n}" for n in range(1, 206)]

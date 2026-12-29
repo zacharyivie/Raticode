@@ -91,6 +91,21 @@ _PREFIX = re.compile(
     r"^(?:here(?:'s| is) the tidied (?:message|text)|tidied(?: message| text)?)\s*:\s*",
     re.IGNORECASE,
 )
+# Words that turn a request around. A tidy that adds or drops one says the opposite of what
+# was heard ("don't delete my saves" → "Delete my saves"), however close the rest stays.
+NEGATION = re.compile(
+    r"\b(?:no|not|never|none|nothing|nobody|nowhere|neither|nor|without|cannot"
+    r"|(?:do|does|did|is|are|was|were|wo|would|ca|could|should|have|has|had|must|need|ai|sha)n[’']?t)\b",
+    re.IGNORECASE,
+)
+# A "no" that says something isn't there ("there are no bugs"), unlike a false start's.
+_NONE_OF = re.compile(
+    r"\b(?:is|are|was|were|be|been|have|has|had|with|got|there[’']s)\s+no\s+\w", re.IGNORECASE
+)
+# What tidying a dictation may drop: one to three words said twice in a row, and the "no" or "never
+# mind" of a false start ("send it to Tom, no, to Ann").
+_REPEATED = re.compile(r"\b([\w'’]+(?:\s+[\w'’]+){0,2})(?:[\s,]+\1\b)+", re.IGNORECASE)
+_CORRECTION = re.compile(r"\bnever\s*mind\b", re.IGNORECASE)
 _NOTES = re.compile(r"^\s*(?:#{1,6}\s|[-*•]\s|\d+[.)]\s|uncertain\s*:|note\s*:)", re.I | re.M)
 
 
@@ -249,10 +264,19 @@ def check(heard: str, answer: str) -> tuple[str | None, str]:
     # Swearing stays as said: a tidy that masks more words than were heard censored some.
     if len(_MASKED.findall(text)) > len(_MASKED.findall(heard)):
         return None, "The tidied text hid words that were said."
+    if _negations(text) != _negations(heard):
+        return None, "The tidied text changed a don't, a not or a never."
     kept = set(_DIGITS.findall(text.replace(",", "")))
     if any(number not in kept for number in _DIGITS.findall(heard.replace(",", ""))):
         return None, "The tidied text changed a number."
     return text, ""
+
+
+def _negations(text: str) -> int:
+    """How often [text] says no, leaving out what a speaker correcting themselves says."""
+    said = _CORRECTION.sub(" ", _REPEATED.sub(r"\1", text))
+    counted = [word for word in NEGATION.findall(said) if word.lower() != "no"]
+    return len(counted) + len(_NONE_OF.findall(said))
 
 
 def prompt(heard: str, context: str, before: str = "") -> str:
@@ -285,12 +309,7 @@ def chat_context(rem: Any) -> str:
         with store.read() as db:
             config = store.setting(db, "config")
         names = [str(p.get("name") or "") for p in config.get("projects") or []]
-        tasks = sorted(
-            store.tasks(summary=True),
-            key=lambda t: str(t.get("updated_at") or t.get("created_at") or ""),
-            reverse=True,
-        )
-        names += [str(t.get("title") or "") for t in tasks[:12]]
+        names += store.recent_task_titles(12)
         names = [n for n in dict.fromkeys(n.strip() for n in names) if n]
         if names:
             lines.append("Names: " + "; ".join(names))
@@ -309,6 +328,26 @@ def chat_context(rem: Any) -> str:
     return text[-CONTEXT_CHARS:] if len(text) > CONTEXT_CHARS else text
 
 
+def tidy_for_chat(
+    heard: str,
+    rem: Any,
+    data_dir: Path,
+    *,
+    default: str | None = None,
+    before: str = "",
+) -> dict[str, Any]:
+    """Tidy words dictated to Rem, on this computer or a paired phone.
+
+    Resolves the saved choice and reads the chat's names first. The log line says how long
+    that took: the user waits for it as much as for the model.
+    """
+    started = time.monotonic()
+    chosen = current(default, rem)
+    context = chat_context(rem) if chosen.get("available") and chosen.get("context") else ""
+    prepared = int((time.monotonic() - started) * 1000)
+    return tidy(heard, chosen, data_dir, context=context, before=before, prepared_ms=prepared)
+
+
 def tidy(
     heard: str,
     chosen: dict[str, Any],
@@ -316,6 +355,7 @@ def tidy(
     *,
     context: str = "",
     before: str = "",
+    prepared_ms: int = 0,
     cancel: threading.Event | None = None,
     run: Callable[..., str] | None = None,
     clock: Callable[[], float] = time.monotonic,
@@ -325,6 +365,7 @@ def tidy(
     The answer always has "text": the tidied words, or the heard words when
     tidying didn't happen, with "reason" saying why. ``before`` is the end of the
     message already written, when ``heard`` continues it; only ``heard`` is tidied.
+    ``prepared_ms`` is what choosing the model and reading the context took, for the log.
     """
     heard = " ".join(str(heard or "").split())
     before = " ".join(str(before or "").split())[-BEFORE_CHARS:]
@@ -338,7 +379,7 @@ def tidy(
             "model": chosen.get("label") or "",
             "ms": int((clock() - started) * 1000),
         }
-        _log_outcome(result, heard, before)
+        _log_outcome(result, heard, before, prepared_ms)
         return result
 
     if not heard:
@@ -364,6 +405,7 @@ def tidy(
             data_dir,
             system_prompt=INSTRUCTIONS,
             timeout=TIME_LIMIT,
+            answer_early=True,
         )
     except InterruptedError:
         return plain("Tidying was stopped.")
@@ -381,14 +423,15 @@ def tidy(
         "model": chosen.get("label") or "",
         "ms": int((clock() - started) * 1000),
     }
-    _log_outcome(result, heard, before)
+    _log_outcome(result, heard, before, prepared_ms)
     return result
 
 
-def _log_outcome(result: dict[str, Any], heard: str, before: str) -> None:
+def _log_outcome(result: dict[str, Any], heard: str, before: str, prepared_ms: int) -> None:
     """One line per tidy call for diagnosing dictation quality, never with any words."""
     words = len(_WORD.findall(heard))
-    where = ", continuing the message" if before else ""
+    where = f" after {prepared_ms} ms preparing" if prepared_ms else ""
+    where += ", continuing the message" if before else ""
     if result["tidied"]:
         log.info(
             "Voice tidy: tidied %d words with %s in %d ms%s",

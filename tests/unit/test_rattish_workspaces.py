@@ -275,13 +275,13 @@ def test_registry_reads_reuse_one_parse_until_the_file_changes(
     registry = tmp_path / "app-data"
     create_registered_workflow(project, "Nightly", registry_dir=registry)
     loads: list[Path] = []
-    load = workspaces._load_registry
+    parse = workspaces._parse_registry
 
-    def counting(registry_dir: Path, path: Path) -> dict[str, object]:
+    def counting(path: Path) -> dict[str, object]:
         loads.append(path)
-        return load(registry_dir, path)
+        return parse(path)
 
-    monkeypatch.setattr(workspaces, "_load_registry", counting)
+    monkeypatch.setattr(workspaces, "_parse_registry", counting)
     monkeypatch.setattr(workspaces, "_registry_cache", {})
     # Run monitoring looks workflows up many times a second; one parse serves them.
     for _ in range(5):
@@ -300,10 +300,58 @@ def test_registry_reads_reuse_one_parse_until_the_file_changes(
         "weekly",
     }
     reads = len(loads)
-    # Unchanged files are read again after the cache window, so moves on disk show up.
+    # The window reads the list as often as the cache window ends; that isn't a new parse.
     monkeypatch.setattr(workspaces, "REGISTRY_CACHE_SECONDS", 0.0)
     list_registered_workflows(registry_dir=registry)
-    assert len(loads) == reads + 1
+    assert len(loads) == reads
+
+
+def test_a_workspace_moved_on_disk_is_noticed_while_the_registry_is_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gofer.rattish import workspaces
+
+    project = tmp_path / "project"
+    project.mkdir()
+    registry = tmp_path / "app-data"
+    create_registered_workflow(project, "Nightly", registry_dir=registry)
+    (project / ".raticode").rename(project / ".taskurotta")
+    path = registry / "radish" / "workspace-registry.json"
+    path.write_text(
+        path.read_text(encoding="utf-8").replace(".raticode", ".taskurotta"), encoding="utf-8"
+    )
+    before = workspaces._read_registry(registry)["workflows"][0]
+    assert ".taskurotta" in before["entrypoint"]
+
+    (project / ".taskurotta").rename(project / ".raticode")
+    monkeypatch.setattr(workspaces, "REGISTRY_CACHE_SECONDS", 0.0)
+
+    [moved] = list_registered_workflows(registry_dir=registry)
+    assert moved.entrypoint == project / ".raticode" / "nightly" / "workflow.rattish"
+    assert ".taskurotta" not in path.read_text(encoding="utf-8")
+
+
+def test_a_registry_saved_during_a_read_is_seen_by_the_next_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gofer.rattish import workspaces
+
+    project = tmp_path / "project"
+    project.mkdir()
+    registry = tmp_path / "app-data"
+    create_registered_workflow(project, "Nightly", registry_dir=registry)
+    monkeypatch.setattr(workspaces, "_registry_cache", {})
+    parse = workspaces._parse_registry
+
+    def overtaken(path: Path) -> dict[str, object]:
+        document = parse(path)
+        monkeypatch.setattr(workspaces, "_parse_registry", parse)
+        create_registered_workflow(project, "Weekly", registry_dir=registry)
+        return document
+
+    monkeypatch.setattr(workspaces, "_parse_registry", overtaken)
+    assert len(workspaces._read_registry(registry)["workflows"]) == 1
+    assert len(workspaces._read_registry(registry)["workflows"]) == 2
 
 
 def _registered_ids(registry: Path) -> list[str]:

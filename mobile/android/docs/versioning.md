@@ -47,10 +47,11 @@ A pushed tag publishes the release. It never builds anything: it makes public th
 | Job | What it runs |
 | --- | --- |
 | Version, scripts and protocol | `scripts/version.py check`, the script tests, and `scripts/check-contract.py` |
-| Build, unit tests and lint | `./gradlew assembleDebug testDebugUnitTest lintDebug assembleRelease lintRelease`, then checks that the debug APK carries the version from `version.properties` and runs `scripts/release-candidate.py check-apk --signing unsigned` on the release APK. Uploads the debug APK for 14 days, and test and lint reports when a step fails. |
+| Build, unit tests and lint | `./gradlew assembleDebug testDebugUnitTest lintDebug assembleRelease bundlePlay lintRelease`, then checks that the debug APK carries the version from `version.properties` and runs `scripts/release-candidate.py check-apk --signing unsigned` on the release APK and `check-bundle --signing unsigned` on the Play bundle. Uploads the debug APK for 14 days, and test and lint reports when a step fails. |
 | Instrumented tests (emulator) | `connectedDebugAndroidTest` on an API 36 emulator. Runs only when started by hand with **emulator-tests** ticked. Release candidates always run them. Tests that need the desktop fixture skip themselves. |
+| Emulator against this desktop code | A manual run with **desktop-fixture-test** checks the app against the desktop code in the same checkout. |
 
-The release APK in this workflow is unsigned. No signing key or secret reaches it, and it has read-only repository access. Actions are pinned to commit SHAs, and Dependabot proposes weekly updates for actions, Gradle and the protocol check's Python dependency.
+The release APK and Play bundle in this workflow are unsigned. No signing key or secret reaches it, and it has read-only repository access. Actions are pinned to commit SHAs, and Dependabot proposes weekly updates for actions, Gradle and the protocol check's Python dependency.
 
 To run the same checks locally:
 
@@ -59,5 +60,5 @@ python3 scripts/version.py check
 python3 -m unittest discover -s scripts -p 'test_*.py'
 .venv-contract/bin/python scripts/check-contract.py
 ./gradlew assembleDebug testDebugUnitTest lintDebug
-./scripts/build-release.sh unsigned   # assembleRelease lintRelease, then check-apk
+./scripts/build-release.sh unsigned   # assembleRelease bundlePlay lintRelease, then check-apk and check-bundle
 ```

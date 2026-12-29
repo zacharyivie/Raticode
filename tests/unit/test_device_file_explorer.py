@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from gofer.devices import desktop_control
 from gofer.devices import file_explorer as module
 from gofer.devices.desktop_control import Refused
 from tests.unit.test_device_application import application as application
@@ -269,12 +270,12 @@ def test_opening_a_file_offers_it_on_the_phones_file_channel(desk):
     assert state is None or state[0] in {"cancelled", "expired"}
 
 
-def test_files_over_the_phone_limit_are_refused_with_a_reason(desk, monkeypatch):
+def test_an_older_phone_app_is_told_to_update_for_large_files(desk, monkeypatch):
     _, _, send, roots, ids, _ = desk
-    monkeypatch.setattr(module, "MAX_FILE", 100)
+    monkeypatch.setattr(desktop_control, "MAX_FILE", 100)
     (roots["Notes"] / "clip.mp4").write_bytes(b"\0" * 101)
     result = send("desktop.action", "files.open", {"project_id": ids["Notes"], "path": "clip.mp4"})
-    assert result["code"] == "unavailable" and result["detail"] == module.TOO_LARGE
+    assert result["code"] == "unavailable" and result["detail"] == desktop_control.UPDATE_PHONE
 
 
 def test_listing_is_bounded_and_skips_names_that_could_mislead(tmp_path, monkeypatch):

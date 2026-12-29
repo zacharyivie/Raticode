@@ -362,6 +362,72 @@ def test_a_spoken_phrase_waits_for_the_reply_to_the_one_before_and_reads_early(
     assert home._promote_waiting() == ["phrase-1", "phrase-2"]
 
 
+def test_words_still_being_heard_are_read_for_before_the_phrase_ends(
+    home: RemHome, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live voice waits about two seconds of silence before a phrase counts as finished.
+    Rem uses that time for the reply's slow reads."""
+    from gofer.ui.rem_home_recall import RemRecall
+
+    session = "0f9b7c2e-4a51-4f7b-9a43-2b6c1d0e8f11"
+    asked: list[str] = []
+    gather = RemRecall.gather
+
+    def counted(self: RemRecall, request: Any, query: str, **kwargs: Any) -> Any:
+        asked.append(query)
+        return gather(self, request, query, **kwargs)
+
+    monkeypatch.setattr(RemRecall, "gather", counted)
+    home.generate = lambda *_: {"reply": "OK.", "tasks": [], "memories": []}
+
+    assert home.note_hearing(session, "open my mail") == {"ok": True, "reading": True}
+    early = home._early_voice
+    assert early is not None
+    early.reads.result(timeout=10)
+    # Nothing is said, stored or answered yet.
+    assert home.store.conversation()["messages"] == []
+    # The finished phrase may be written with other punctuation: the same reads serve it.
+    spoken(home, "phrase-1", "Open my mail.", session)
+    home._reply()
+    assert asked == ["open my mail"]
+
+    # Other words: the reply reads for what was said.
+    home.note_hearing(session, "close my")
+    early = home._early_voice
+    assert early is not None
+    early.reads.result(timeout=10)
+    spoken(home, "phrase-2", "close my browser", session)
+    home._reply()
+    assert asked == ["open my mail", "close my", "close my browser"]
+
+
+def test_reading_ahead_runs_once_at_a_time_and_not_behind_a_reply(
+    home: RemHome, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = "0f9b7c2e-4a51-4f7b-9a43-2b6c1d0e8f11"
+    go = threading.Event()
+
+    def context(query: str) -> dict[str, Any]:
+        go.wait(10)
+        return {}
+
+    monkeypatch.setattr(home, "context", context)
+    assert home.note_hearing(session, "go left")["reading"] is True
+    first = home._early_voice
+    assert first is not None
+    # The words changed while it still reads: no second one beside it.
+    assert home.note_hearing(session, "go left at the light")["reading"] is False
+    assert home._early_voice is first
+    go.set()
+    first.reads.result(timeout=10)
+    # Behind this session's own reply, the phrase gets its early reads once it waits.
+    home._voice_answering["phrase-0"] = session
+    assert home.note_hearing(session, "go right")["reading"] is False
+    assert home.note_hearing(session, "  ")["reading"] is False
+    with pytest.raises(ValueError):
+        home.note_hearing("not a session", "go right")
+
+
 def test_early_reads_carry_the_interruption_and_stop_drops_them(
     home: RemHome, monkeypatch: pytest.MonkeyPatch
 ) -> None:

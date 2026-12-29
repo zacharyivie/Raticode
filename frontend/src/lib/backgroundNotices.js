@@ -29,6 +29,14 @@ function linuxDesktop() {
   return /linux/i.test(`${nav?.userAgentData?.platform || ""} ${nav?.platform || ""} ${nav?.userAgent || ""}`) && !/android/i.test(nav?.userAgent || "");
 }
 
+// Electron on Linux also hands the body to the desktop as markup (electron/notice-text.cjs), so
+// a page's or task's own `<a href>` would be a link in it. A browser escapes the body itself.
+const ENTITIES = { "&": "&amp;", "<": "&lt;", ">": "&gt;" };
+function shownBody(body) {
+  const markup = linuxDesktop() && Boolean(globalThis.window?.goferDesktop);
+  return markup ? String(body).replace(/[&<>]/g, mark => ENTITIES[mark]) : body;
+}
+
 // One app-log line per notice shown, naming its kind only, so an audit can see which
 // source is noisy without the log holding what a thread or Rem said.
 function logNotice(kind) {
@@ -41,7 +49,7 @@ function logNotice(kind) {
 export function showBackgroundNotice({ title, body = "", tag = "", kind = "", open }) {
   if (!title || !backgroundNoticesAllowed() || (tag && shownTags.has(tag))) return null;
   try {
-    const shown = new globalThis.Notification(title, { body, tag: tag && !linuxDesktop() ? tag : undefined });
+    const shown = new globalThis.Notification(title, { body: shownBody(body), tag: tag && !linuxDesktop() ? tag : undefined });
     if (tag) {
       shownTags.add(tag);
       if (shownTags.size > REMEMBERED_TAGS) shownTags.delete(shownTags.values().next().value);

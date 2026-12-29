@@ -70,7 +70,7 @@ SCREEN_GONE = (
 )
 
 # Control and invisible formatting characters, which could hide text from the user's view.
-_HIDDEN = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
+HIDDEN = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
 
 
 def clean_screen(raw: Any) -> dict[str, str]:
@@ -80,10 +80,10 @@ def clean_screen(raw: Any) -> dict[str, str]:
     app, text = raw.get("app", ""), raw.get("text")
     if not isinstance(app, str) or not isinstance(text, str):
         raise ValueError("The shared screen isn't readable")
-    text = _HIDDEN.sub("", text).strip()
+    text = HIDDEN.sub("", text).strip()
     if not text or len(text) > MAX_TEXT:
         raise ValueError(f"Shared screen text must be 1 to {MAX_TEXT:,} characters")
-    return {"app": _HIDDEN.sub("", app).strip()[:MAX_APP] or "an app", "text": text}
+    return {"app": HIDDEN.sub("", app).strip()[:MAX_APP] or "an app", "text": text}
 
 
 def clean_screen_image(raw: Any) -> tuple[str, ChatImage]:
@@ -109,7 +109,7 @@ def clean_screen_image(raw: Any) -> tuple[str, ChatImage]:
     kind = image_kind(content[:16])
     if kind is None or kind[0] not in {"image/png", "image/jpeg"}:
         raise ValueError("The screenshot must be a PNG or JPEG image")
-    label = _HIDDEN.sub("", name).strip()[:MAX_APP] or "your screen"
+    label = HIDDEN.sub("", name).strip()[:MAX_APP] or "your screen"
     return label, ChatImage(f"Screen: {label}", kind[0], kind[1], content)
 
 
@@ -142,7 +142,7 @@ def acts(decision: Any) -> bool:
         or getattr(decision, "landing_changes", None)
         or getattr(decision, "plan", None)
         or getattr(decision, "computer_use", None)
-        or getattr(decision, "computer_use_order", "add") == "stop"
+        or getattr(decision, "computer_use_order", "add") in {"stop", "continue"}
         # Asking whether self-work is on, or for its report, changes nothing; the rest do.
         or (
             getattr(decision, "self_work", None)

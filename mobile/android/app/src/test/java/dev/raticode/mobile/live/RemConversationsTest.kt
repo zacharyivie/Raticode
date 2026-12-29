@@ -14,6 +14,44 @@ class RemConversationsTest {
     private fun message(id: String, root: String = "", replies: RemReplies? = null) =
         RemMessage(id, "rem", id, "2026-12-04T10:00:00Z", null, "", replyRoot = root, replies = replies)
 
+    @Test fun historyClearDropsPagesEvenWithReusedIdsAndConversationTicketsSurviveParsing() {
+        val old = DesktopViews.parse("rem.home", JSONObject().put("conversation_id", "first")
+            .put("messages", JSONArray().put(JSONObject().put("id", "same"))).put("earlier", 1)) as RemHome
+        val fresh = old.copy(historyId = "second")
+        assertEquals("first", old.historyId)
+        assertTrue(RemSearch.keepEarlier(listOf(message("old")), old, fresh).isEmpty())
+        val ticket = JSONObject().put("ticket_id", "t12").put("title", "Pairing guide").put("status", "done")
+        val page = DesktopViews.parse(RemSearch.HISTORY, JSONObject().put("tickets", JSONObject().put("REM-12", ticket))) as RemHistoryPage
+        assertEquals(RemTicket("t12", "REM-12", "Pairing guide", "done"), page.tickets["REM-12"])
+    }
+
+    @Test fun pagesJoinTheLatest200InOrderEvenWithOverlapAndAnOlderChatPage() {
+        val thread = RemConversationThread("plan", "Plan", replies = 205)
+        val root = message(thread.id, replies = RemReplies(200, (6..205).map { "r$it" }))
+        val replies = (1..205).map { message("r$it", root.id).copy(replySeq = it.toLong(), previousReplySeq = it - 1L) }
+        val held = RemConversations.messages(root.id, listOf(replies.first(), root) + replies.takeLast(200))
+        assertEquals("r6", RemConversations.before(thread, held))
+        val key = DesktopViews.key("rem.history", JSONObject().put("root_id", root.id).put("before", "r6"))
+        assertEquals(RemSearch.HISTORY, key)
+        assertEquals(RemSearch.HISTORY, DesktopViews.key("rem.history", JSONObject().put("before", "r6")))
+        val rows = JSONArray().put(JSONObject().put("id", root.id))
+        for (n in 1..6) rows.put(JSONObject().put("id", "r$n").put("reply_root", root.id)
+            .put("reply_seq", n).put("previous_reply_seq", n - 1))
+        val page = DesktopViews.parse(key, JSONObject().put("messages", rows)) as RemHistoryPage
+        assertFalse(page.messages.any { it.openQuestion })
+        val complete = RemConversations.messages(root.id, page.messages + held + replies.takeLast(80))
+        assertEquals(listOf(root.id) + replies.map { it.id }, complete.map { it.id })
+        assertNull(RemConversations.before(thread, complete))
+        assertEquals("", RemConversations.before(thread, emptyList()))
+    }
+
+    @Test
+    fun onlyRemsMessageCanBeAnOpenQuestion() {
+        fun row(role: String) = JSONObject().put("id", role).put("role", role).put("reply_root", "ask").put("open_question", true)
+        val page = DesktopViews.parse(RemSearch.HISTORY, JSONObject().put("messages", JSONArray().put(row("rem")).put(row("user")))) as RemHistoryPage
+        assertEquals(listOf(true, false), page.messages.map { it.openQuestion })
+    }
+
     @Test
     fun parsesTheDesktopsListAndNoneFromAnOlderDesktop() {
         val listed = RemConversations.parse(JSONArray().put(JSONObject().put("id", "u1").put("title", "Fix the login").put("unread", true)

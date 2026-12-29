@@ -55,7 +55,6 @@ import java.util.concurrent.TimeUnit
  */
 class GeckoBrowserTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
-    @get:Rule val keepControls = KeepBrowserControls()
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val app get() = instrumentation.targetContext.applicationContext as Application
 
@@ -111,7 +110,7 @@ class GeckoBrowserTest {
         return false
     }
 
-    @Test fun controlsFoldWhileReadingAndComeBack() {
+    @Test fun controlsStayFullSizeWhileReading() {
         val gecko = start()
         try {
             val online = load(gecko, "https://addons.mozilla.org/en-US/android/") { gecko.page.url.contains("addons.mozilla.org") && !gecko.page.loading }
@@ -124,33 +123,17 @@ class GeckoBrowserTest {
                 val x = origin[0] + bounds("geckoContent").center.x.toInt()
                 instrumentation.uiAutomation.executeShellCommand("input swipe $x ${origin[1] + fromY.toInt()} $x ${origin[1] + toY.toInt()} 400").close()
             }
-            fun middle() = bounds("geckoContent").center.y
-            // Each swipe is given time to finish coasting, and a retry in case the busy emulator dropped it.
-            fun swipeUntil(what: String, fromOffset: Float, toOffset: Float, condition: () -> Boolean) {
-                var done = false
-                repeat(4) {
-                    if (done) return@repeat
-                    SystemClock.sleep(1800)
-                    swipe(middle() + fromOffset, middle() + toOffset)
-                    done = runCatching { waitFor(what, 4000, condition) }.isSuccess
-                }
-                assertTrue(what, done)
-            }
-            swipeUntil("the strip", 300f, -300f) { shown("geckoControlsStrip") && !shown("geckoBack") }
-            assertTrue("Gecko's page got the room", bounds("geckoContent").height > tall)
+            val middle = bounds("geckoContent").center.y
+            val touch = with(compose.density) { 48.dp.toPx() }
+            // Reading: real swipes both ways, then nobody touches the page for longer than the controls once waited (5 s).
+            for ((from, to) in listOf(300f to -300f, 300f to -300f, -150f to 150f, 300f to -300f)) { swipe(middle + from, middle + to); SystemClock.sleep(1500) }
+            val until = SystemClock.uptimeMillis() + 7000
+            compose.waitUntil(9000) { SystemClock.uptimeMillis() > until }
+            assertEquals("The address bar kept its size", tall, bounds("geckoContent").height, 0.5f)
             assertEquals("The bar below hasn't moved", bounds("raticodeBar").top, bounds("geckoContent").bottom, 1f)
-            swipeUntil("the toolbar", -150f, 150f) { shown("geckoBack") && !shown("geckoControlsStrip") }
-            swipeUntil("the strip again", 300f, -300f) { shown("geckoControlsStrip") }
-            // A real tap, as a user makes it, on the same screen the real swipes went to.
-            // Compose's test clock runs the crossfade only while the test waits on it; a tap before it ends hits the outgoing row.
-            val settled = SystemClock.uptimeMillis() + 1000
-            compose.waitUntil(5000) { SystemClock.uptimeMillis() > settled }
-            val strip = bounds("geckoControlsStrip")
-            val origin = IntArray(2).also { compose.activity.window.decorView.getLocationOnScreen(it) }
-            instrumentation.uiAutomation.executeShellCommand("input tap ${origin[0] + strip.center.x.toInt()} ${origin[1] + strip.center.y.toInt()}").close()
-            waitFor("the toolbar after a tap", 5000) { shown("geckoBack") }
-            assertTrue("The toolbar stays while the page finishes coasting", runCatching { waitFor("folded", 1000) { !shown("geckoBack") } }.isFailure)
-            assertTrue("Still on the page", gecko.page.url.contains("addons.mozilla.org"))
+            for (tag in listOf("geckoReload", "geckoTabs", "geckoBack", "geckoMenu", "geckoAddress"))
+                assertTrue("$tag is on screen at full size", shown(tag) && bounds(tag).height >= touch - 1)
+            Screenshots.take("raticode-browser-bar-gecko.png")
         } finally { end() }
     }
 

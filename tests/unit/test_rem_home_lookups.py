@@ -537,11 +537,12 @@ def test_threads_lookup_finds_desktop_and_task_threads_the_prompt_leaves_out():
             "updated_at": None,
         },
     ]
-    config = {
-        "projects": [{"root": "/work/demo", "name": "demo"}],
-        "workspace_snapshot": {"threads": desktop},
-    }
-    found = RemLookups(config=config, tasks=lambda: [], linked_threads=lambda: linked)
+    found = RemLookups(
+        config={"projects": [{"root": "/work/demo", "name": "demo"}]},
+        tasks=lambda: [],
+        linked_threads=lambda: linked,
+        workspace_snapshot=lambda: {"threads": desktop},
+    )
     listed_ids = [t["id"] for t in desktop_listing({"threads": desktop})["threads"]]
     assert "d29" not in listed_ids
     [invoice] = found.run([Lookup(kind="threads", query="INVOICE")])

@@ -2,7 +2,7 @@
 // (GET /api/rem/conversation-threads/{id}), not by paging Rem's chat back to it.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { conversationThreadMessages, needsThreadLoad, threadPreviewMessage } from "./remConversations.js";
+import { beforeReply, conversationThreadMessages, needsThreadLoad, threadPreviewMessage } from "./remConversations.js";
 
 const at = "2026-11-01T09:00:00+00:00";
 const message = (id, extra = {}) => ({ id, role: "assistant", body: `Message ${id}`, created_at: at, ...extra });
@@ -242,4 +242,44 @@ test("while a thread loads, its first message shows as the list knows it", () =>
     { id: "m9", role: "assistant", rem_id: "scout", body: "Research done", pending: true, preview: true });
   // A renamed thread's title isn't its first line, so the preview leaves the text out.
   assert.equal(threadPreviewMessage({ id: "m3", title: "My name", renamed: true, started_by: "user" }).body, "");
+});
+
+test("a partial conversation fetches earlier replies once in order and keeps them across refreshes", async () => {
+  await withStore(async (store, backend) => {
+    const thread = { id: "plan", replies: 205, seq: 206 };
+    const replies = Array.from({ length: 205 }, (_, i) => message(`r${i + 1}`, {
+      reply_root: "plan", reply_seq: i + 2, previous_reply_seq: i ? i + 1 : 0,
+    }));
+    const root = message("plan", { replies: { ids: replies.slice(5).map(m => m.id) } });
+    const ids = messages => messages.map(m => m.id);
+    const read = () => {
+      const state = store.getState();
+      return conversationThreadMessages("plan", state.messages, state.replyExtras);
+    };
+    let loads = 0;
+    globalThis.fetch = async url => {
+      if (url === "/api/rem/conversation") return Response.json({
+        conversation: { id: "rem" }, messages: replies.slice(5), reply_extras: [root], conversation_threads: [thread],
+      });
+      if (url === "/api/rem/conversation-threads/plan?before=r6") {
+        loads++;
+        return Response.json({ messages: [root, ...replies.slice(0, 5)], has_more: false });
+      }
+      return backend.fetch(url);
+    };
+    await store.refreshRemHome();
+    assert.equal(read().length, 201);
+    assert.equal(loads, 0);
+    const cursor = beforeReply(thread, read().slice(1));
+    assert.equal(cursor, "r6");
+    // One older reply already in a chat page doesn't hide the gap.
+    assert.equal(beforeReply(thread, [replies[0], ...read().slice(1)]), cursor);
+    assert.equal(await store.loadConversationThread("plan", cursor), true);
+    assert.equal(beforeReply(thread, read().slice(1)), null);
+    assert.deepEqual(ids(read()), ["plan", ...ids(replies)]);
+    await store.refreshRemHome();
+    assert.deepEqual(ids(read()), ["plan", ...ids(replies)]);
+    assert.equal(loads, 1);
+    assert.equal(store.getState().messages.length, 200);
+  });
 });

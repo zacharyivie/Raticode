@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raticode.dev/protocol/v2/live.schema.json",
-  "title": "Live records: RT Computer Use state, controls, phone microphone audio and screen preview, never stored or replayed",
+  "title": "Live records for RT Computer Use and Rem phone tools, never stored or replayed",
   "oneOf": [
     {
       "type": "object",
@@ -64,6 +64,9 @@
         "session": {
           "type": "string",
           "maxLength": 128
+        },
+        "wake": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -187,6 +190,12 @@
                       "type": "string",
                       "maxLength": 40
                     }
+                  },
+                  "click": {
+                    "enum": [
+                      "allow",
+                      "any"
+                    ]
                   }
                 },
                 "required": [
@@ -250,6 +259,11 @@
             "reply": {
               "type": "string",
               "maxLength": 2000
+            },
+            "reply_number": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
             },
             "failed": {
               "type": "boolean"
@@ -358,6 +372,243 @@
         "width",
         "height",
         "jpeg"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 2
+        },
+        "type": {
+          "const": "live.phone.ready"
+        },
+        "turn": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "source": {
+          "enum": [
+            "voice",
+            "chat",
+            "microphone"
+          ]
+        }
+      },
+      "required": [
+        "version",
+        "type",
+        "turn",
+        "source"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 2
+        },
+        "type": {
+          "const": "live.phone.tool"
+        },
+        "turn": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "name": {
+          "enum": [
+            "contacts",
+            "call",
+            "text",
+            "navigate",
+            "browser"
+          ]
+        },
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "body": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "stream": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        }
+      },
+      "required": [
+        "version",
+        "type",
+        "turn",
+        "id",
+        "name",
+        "query"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "name": {
+                "enum": [
+                  "contacts",
+                  "call",
+                  "text"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "query": {
+                "maxLength": 60
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "name": {
+                "enum": [
+                  "navigate"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "query": {
+                "maxLength": 200
+              }
+            }
+          }
+        }
+      ],
+      "if": {
+        "properties": {
+          "name": {
+            "const": "text"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "body"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "body"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 2
+        },
+        "type": {
+          "const": "live.phone.result"
+        },
+        "turn": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "status": {
+          "enum": [
+            "approved",
+            "one",
+            "several",
+            "none",
+            "saved_only",
+            "declined",
+            "unavailable",
+            "failed",
+            "unknown",
+            "calling",
+            "sent",
+            "dialer",
+            "draft",
+            "navigation",
+            "browser"
+          ]
+        }
+      },
+      "required": [
+        "version",
+        "type",
+        "turn",
+        "id",
+        "status"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 2
+        },
+        "type": {
+          "const": "live.phone.cancel"
+        },
+        "turn": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        }
+      },
+      "required": [
+        "version",
+        "type",
+        "turn",
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 2
+        },
+        "type": {
+          "const": "live.phone.run"
+        },
+        "turn": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        }
+      },
+      "required": [
+        "version",
+        "type",
+        "turn",
+        "id"
       ],
       "additionalProperties": false
     }

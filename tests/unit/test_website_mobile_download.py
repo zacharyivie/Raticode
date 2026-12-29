@@ -29,6 +29,11 @@ _TYPESCRIPT_NODE = typescript_node(WEBSITE / "data" / "releases.ts")
 NODE = _TYPESCRIPT_NODE.path
 needs_node = _TYPESCRIPT_NODE.needed
 
+PLAIN_NODE = shutil.which("node")
+needs_plain_node = pytest.mark.skipif(
+    PLAIN_NODE is None, reason="needs Node for mobile-download.mjs"
+)
+
 API = "https://api.github.com/repos/zacharyivie/Raticode/releases"
 CHECKS_URL = "https://example.invalid/mobile-v0.33.0/apk-checks.json"
 
@@ -36,7 +41,7 @@ CHECKS_URL = "https://example.invalid/mobile-v0.33.0/apk-checks.json"
 def _check(
     mobile: dict[str, Any], responses: dict[str, Any], downloads: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    assert NODE is not None
+    assert PLAIN_NODE is not None
     module = (WEBSITE / "scripts" / "mobile-download.mjs").as_uri()
     code = (
         f"import {{ checkMobile }} from {json.dumps(module)};"
@@ -49,7 +54,13 @@ def _check(
         "console.log(JSON.stringify(await checkMobile(mobile, get, download)));"
     )
     result = subprocess.run(
-        [NODE, "--input-type=module", "-e", code, json.dumps([mobile, responses, downloads or {}])],
+        [
+            PLAIN_NODE,
+            "--input-type=module",
+            "-e",
+            code,
+            json.dumps([mobile, responses, downloads or {}]),
+        ],
         capture_output=True,
         text=True,
         check=True,
@@ -83,11 +94,18 @@ def _release(tag: str, assets: list[str], draft: bool = False) -> dict[str, Any]
 
 ASSETS = ["raticode-mobile-0.33.0.apk", "checksums-android.txt", "apk-checks.json"]
 GOOD = _release("mobile-v0.33.0", ASSETS)
-SIGNED = {"signed": True, "version": "0.33.0", "certificate_sha256": CERT_HEX}
+GOOD["assets"][0].update(digest="sha256:" + "ab" * 32, size=12345)
+SIGNED = {
+    "signed": True,
+    "version": "0.33.0",
+    "certificate_sha256": CERT_HEX,
+    "apk_sha256": "ab" * 32,
+    "apk_size": 12345,
+}
 
 
 @pytest.mark.parametrize("release", [None, {**GOOD, "draft": True}])
-@needs_node
+@needs_plain_node
 def test_an_unpublished_mobile_release_waits_instead_of_failing(
     release: dict[str, Any] | None,
 ) -> None:
@@ -99,7 +117,7 @@ def test_an_unpublished_mobile_release_waits_instead_of_failing(
     assert "mobile-v0.33.0 has no public release yet" in result["note"]
 
 
-@needs_node
+@needs_plain_node
 def test_a_public_release_with_the_signed_apk_passes() -> None:
     result = _check(
         _mobile(),
@@ -114,7 +132,20 @@ def test_a_public_release_with_the_signed_apk_passes() -> None:
     }
 
 
-@needs_node
+@needs_plain_node
+def test_the_download_must_match_the_apk_that_passed_signing_checks() -> None:
+    for change in ({"apk_sha256": "cd" * 32}, {"apk_size": 12346}, {"apk_sha256": None}):
+        result = _check(
+            _mobile(),
+            {f"{API}/tags/mobile-v0.33.0": GOOD, f"{API}?per_page=50": [GOOD]},
+            {CHECKS_URL: {**SIGNED, **change}},
+        )
+        assert result["problems"] == [
+            "mobile-v0.33.0: the APK size or SHA-256 differs from apk-checks.json"
+        ]
+
+
+@needs_plain_node
 def test_a_public_release_must_have_its_apk_checksums_and_checks() -> None:
     missing = _release("mobile-v0.33.0", ["checksums-android.txt"])
     result = _check(_mobile(), {f"{API}/tags/mobile-v0.33.0": missing})
@@ -138,12 +169,16 @@ def test_a_public_release_must_have_its_apk_checksums_and_checks() -> None:
             "mobile-v0.33.0: apk-checks.json doesn't record a signed APK",
         ),
         (
+            {**SIGNED, "signed": "false"},
+            "mobile-v0.33.0: apk-checks.json doesn't record a signed APK",
+        ),
+        (
             {**SIGNED, "version": "0.32.0"},
             "mobile-v0.33.0: apk-checks.json describes version 0.32.0",
         ),
     ],
 )
-@needs_node
+@needs_plain_node
 def test_the_shown_certificate_must_match_the_published_apk(
     checks: dict[str, Any], problem: str
 ) -> None:
@@ -155,7 +190,7 @@ def test_the_shown_certificate_must_match_the_published_apk(
     assert result["problems"] == [problem]
 
 
-@needs_node
+@needs_plain_node
 def test_a_malformed_certificate_in_the_manifest_is_a_problem_even_before_release() -> None:
     result = _check(_mobile("not-a-fingerprint"), {})
     assert result["problems"] == [
@@ -163,7 +198,7 @@ def test_a_malformed_certificate_in_the_manifest_is_a_problem_even_before_releas
     ]
 
 
-@needs_node
+@needs_plain_node
 def test_a_newer_published_mobile_release_is_reported() -> None:
     newer = _release("mobile-v0.34.0", [])
     result = _check(
@@ -376,6 +411,7 @@ const release = (tag, names) => ({
   tag_name: tag, draft: false, prerelease: false,
   assets: names.map((name) => ({
     name, browser_download_url: `https://downloads.invalid/${tag}/${name}`,
+    digest: 'sha256:' + 'ab'.repeat(32), size: 12345,
   })),
 })
 const desktop = scenario.desktop === 'public' ? release(desktopRelease.tag, desktopAssets) : null
@@ -390,6 +426,7 @@ const routes = {
   [`${api}?per_page=50`]: [mobile, desktop].filter(Boolean),
   [`https://downloads.invalid/${mobileRelease.tag}/apk-checks.json`]: {
     signed: true, version: mobileRelease.version, certificate_sha256: scenario.certificate,
+    apk_sha256: 'ab'.repeat(32), apk_size: 12345,
   },
 }
 globalThis.fetch = async (url, options = {}) => {

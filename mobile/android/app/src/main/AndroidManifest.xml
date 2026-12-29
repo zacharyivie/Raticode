@@ -8,10 +8,12 @@
   <uses-permission android:name="android.permission.USE_BIOMETRIC" />
   <uses-permission android:name="android.permission.RECORD_AUDIO" />
   <uses-feature android:name="android.hardware.camera" android:required="false" />
-  <!-- Voice mode's own commands only: "call Emily" rings and "text Emily …" sends after a short countdown the user can
+  <!-- Voice commands and phone actions confirmed here: "call Emily" rings and "text Emily …" sends after a short countdown the user can
        cancel, once the user allows them. Texts go directly only while Raticode is the phone's default assistant, as
-       Google Play's SMS policy requires; otherwise a draft opens. Raticode never reads texts, the call log or contacts.
+       Google Play's SMS policy requires; otherwise a draft opens. Raticode never reads texts or the call log.
        Phones without a radio can still install Raticode. -->
+  <!-- Optional name search, enabled by the user. The contact picker works without this. -->
+  <uses-permission android:name="android.permission.READ_CONTACTS" />
   <uses-permission android:name="android.permission.CALL_PHONE" />
   <uses-permission android:name="android.permission.SEND_SMS" />
   <uses-feature android:name="android.hardware.telephony" android:required="false" />
@@ -40,7 +42,11 @@
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
   <!-- A page playing sound in Raticode's browser keeps playing after Raticode leaves the screen, with a notification and Stop. -->
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
-  <!-- RT Computer Use: while the user talks to Rem through this phone, started only from a tap in the app. -->
+  <!-- RT Computer Use: while the user talks to Rem through this phone or it listens for the wake word, started only while
+       the app is on screen. The wake lock keeps the wake word's model running with the screen off, and the audio setting
+       opens a Bluetooth headset's microphone. -->
+  <uses-permission android:name="android.permission.WAKE_LOCK" />
+  <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
   <!-- A normal permission Android requires to ask the clock app for a timer or alarm. Only a tapped card asks; the clock app shows what it set. -->
   <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />

@@ -304,11 +304,9 @@ def test_conversation_search_reuses_names_and_activity_for_10000_threads(
         return store.search_conversations(query, mine=False, rem_id="", before=before)
 
     def history_reads() -> int:
-        return sum(
-            1
-            for sql in statements
-            if "GROUP BY root" in sql or "$.thread_title" in sql or "$.replaced_by" in sql
-        )
+        # Building the index groups all activity and reads every name. The bounded
+        # reads for matched threads also test VISIBLE, so $.replaced_by alone isn't one.
+        return sum(1 for sql in statements if "GROUP BY root" in sql or "$.thread_title" in sql)
 
     [oldest] = search("oldest")["conversation_threads"]
     assert oldest["id"] == "0" and oldest["renamed"]

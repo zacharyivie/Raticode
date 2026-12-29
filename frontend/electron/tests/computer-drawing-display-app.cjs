@@ -212,6 +212,22 @@ app.whenReady().then(async () => {
   await overlay.clearDrawings();
   await sleep(300);
   result.clearedPixel = rgb(await driver.capture(), ...insideBox);
+  // Two protected windows that touch, over the highlighted fields: nothing is painted there.
+  const half = Math.round(size.height / 2);
+  const shielded = [{ ...size, x: size.x - 10, y: size.y - 10, width: size.width + 20, height: half + 10 },
+    { ...size, x: size.x - 10, y: size.y + half, width: size.width + 20, height: size.height - half + 10 }];
+  await overlay.draw(plan.steps, { seconds: 30, keepClear: shielded });
+  const drawing = windows.find((window) => window !== bar);
+  await until(() => drawing.isVisible(), "the drawing beside protected windows");
+  await sleep(700);
+  const beside = await driver.capture();
+  save(beside, "drawing-beside-protected");
+  result.shielded = { boxEdges: [boxEdge, [boxEdge[0], size.y + half], [boxEdge[0], size.y + 12]].map((spot) => rgb(beside, ...spot)), arrowShaft: rgb(beside, ...shaft) };
+  // They moved away: the box shows again without a new drawing.
+  overlay.keepClear([]);
+  await sleep(500);
+  result.shielded.after = rgb(await driver.capture(), ...boxEdge);
+  await overlay.clearDrawings();
   overlay.close();
 
   // The same scenes where a compositor runs.

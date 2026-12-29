@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -38,7 +39,7 @@ import java.util.concurrent.TimeUnit
 /**
  * Raticode's own browser above Raticode's bottom bar (a stand-in here, as the real one needs a paired computer):
  * - Back, Tabs, Reload and the menu share one compact row with the address, and nothing sits between the page and the bar.
- * - The row folds to a strip while reading and comes back when the user scrolls up or taps the strip.
+ * - The row stays, full size, while the user reads and scrolls.
  * - Tabs open and switch from the tab button, and Back, Forward and Reload work from the top.
  * - A page playing sound keeps playing, and its timers keep running, while another Raticode page is shown, and the
  *   browser comes back with its tabs.
@@ -46,7 +47,6 @@ import java.util.concurrent.TimeUnit
  */
 class BrowserTopBarTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
-    @get:Rule val keepControls = KeepBrowserControls()
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val app get() = instrumentation.targetContext.applicationContext as Application
     private var onBrowser by mutableStateOf(true)
@@ -152,7 +152,7 @@ class BrowserTopBarTest {
         js(browser, "a.pause(); 'stopped'")
     }
 
-    @Test fun controlsFoldWhileReadingAndComeBack() {
+    @Test fun controlsStayFullSizeWhileReading() {
         lateinit var browser: BrowserRuntime
         compose.runOnUiThread {
             browser = BrowserRuntime.get(app)
@@ -160,7 +160,8 @@ class BrowserTopBarTest {
             browser.tabs.map { it.id }.forEach(browser::close)
             browser.notice = null
             val client = TestClients.make(app)
-            compose.activity.setContent { RaticodeTheme { BrowserPage(client, null) {} } }
+            // The same insets as the real app, so the bar sits below the status bar.
+            compose.activity.setContent { RaticodeTheme { Box(Modifier.fillMaxSize().safeDrawingPadding()) { BrowserPage(client, null) {} } } }
             browser.go("https://example.com/")
         }
         val online = runCatching { compose.waitUntil(20000) { browser.page.title.contains("Example", ignoreCase = true) && !browser.page.loading } }.isSuccess
@@ -169,47 +170,27 @@ class BrowserTopBarTest {
         val tall = bounds("browserContent").height
         js(browser, "document.body.style.height='8000px'; 'tall'")
 
-        // A real finger pushing the page up folds the controls and gives the page the room.
+        // Reading: real fingers push the page up, then nobody touches it for longer than the controls once waited (5 s).
         fun swipe(fromY: Float, toY: Float) {
             val origin = IntArray(2).also { compose.activity.window.decorView.getLocationOnScreen(it) }
             val x = origin[0] + bounds("browserContent").center.x.toInt()
             instrumentation.uiAutomation.executeShellCommand("input swipe $x ${origin[1] + fromY.toInt()} $x ${origin[1] + toY.toInt()} 350").close()
         }
-        fun middle() = bounds("browserContent").center.y
-        // Each swipe is given time to finish coasting, and a retry in case the busy emulator dropped it.
-        fun swipeUntil(fromOffset: Float, toOffset: Float, condition: () -> Boolean) {
-            var done = false
-            repeat(4) {
-                if (done) return@repeat
-                SystemClock.sleep(1800)
-                swipe(middle() + fromOffset, middle() + toOffset)
-                done = runCatching { compose.waitUntil(4000, condition) }.isSuccess
-            }
-            assertTrue("The controls changed after a real swipe", done)
+        val middle = bounds("browserContent").center.y
+        val touch = with(compose.density) { 48.dp.toPx() }
+        for (attempt in 1..4) {
+            swipe(middle + 300f, middle - 300f)
+            if (runCatching { compose.waitUntil(3000) { js(browser, "String(window.scrollY > 100)") == "true" } }.isSuccess) break
         }
-        swipeUntil(300f, -300f) { shown("browserControlsStrip") && !shown("browserBack") }
-        assertTrue("The page grew: ${bounds("browserContent").height} over $tall", bounds("browserContent").height > tall)
-        assertEquals("The tab is unchanged", "https://example.com/", browser.page.url)
-
-        // Scrolling back up returns them.
-        swipeUntil(-150f, 150f) { shown("browserBack") && !shown("browserControlsStrip") }
-
-        // So does a tap on the strip, even on a page that won't scroll.
-        SystemClock.sleep(600)
-        js(browser, "window.scrollTo(0, 3000); 'moved'")
-        compose.waitUntil(8000) { shown("browserControlsStrip") }
-        compose.onNodeWithTag("browserControlsStrip").performClick()
-        compose.waitUntil(5000) { shown("browserBack") }
-
-        // Left alone they fold by themselves, unless something needs them.
-        compose.onNodeWithTag("browserMenu").performClick()
-        compose.waitUntil(5000) { shown("browserMenuSheet") }
-        dev.raticode.mobile.browser.BrowserControlsMotion.idleMillis = 400
-        val until = SystemClock.uptimeMillis() + 1500
-        compose.waitUntil(5000) { SystemClock.uptimeMillis() > until }
-        assertTrue("Open while the menu is up", shown("browserBack"))
-        instrumentation.uiAutomation.executeShellCommand("input keyevent KEYCODE_BACK").close()
-        compose.waitUntil(8000) { shown("browserControlsStrip") }
+        assertEquals("The page scrolled", "true", js(browser, "String(window.scrollY > 100)"))
+        val until = SystemClock.uptimeMillis() + 7000
+        compose.waitUntil(9000) { SystemClock.uptimeMillis() > until }
+        assertEquals("The address bar kept its size", tall, bounds("browserContent").height, 0.5f)
+        for (tag in listOf("browserReload", "browserTabs", "browserBack", "browserMenu", "browserAddress"))
+            assertTrue("$tag is on screen at full size", shown(tag) && bounds(tag).height >= touch - 1)
+        Screenshots.take("raticode-browser-bar-chromium.png")
+        compose.onNodeWithTag("browserTabs").performClick()
+        compose.waitUntil(5000) { shown("browserTabsSheet") }
     }
 
     private companion object {

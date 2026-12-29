@@ -20,7 +20,7 @@ object ComputerLive {
     const val COMPUTER = "live.computer"
     const val RESULT = "live.result"
     const val PREVIEW = "live.preview"
-    val CONTROLS = setOf("answer", "resume", "stop", "voice_start", "voice_stop", "clear_queue", "wake_start", "wake_stop")
+    val CONTROLS = setOf("answer", "resume", "stop", "voice_start", "voice_stop", "clear_queue")
     private val CODES = setOf("invalid", "unavailable", "conflict", "unauthorized", "ended")
     const val SAMPLE_RATE = 16_000
     /** 100 ms of 16-bit mono sound at [SAMPLE_RATE]. */
@@ -33,6 +33,10 @@ object ComputerLive {
     const val SOURCE_WAIT_MS = 5000L
     /** The most sound (2 s) kept from the tap until the computer took this phone as its microphone. */
     const val EARLY_CHUNKS = 20
+    /** The most sound (10 s) kept after the wake word while the phone reaches the computer. */
+    const val WAKE_CHUNKS = 100
+    /** Kept sound past [EARLY_CHUNKS] goes out this many pieces at a time, within the computer's limit of 4 s of sound a second. */
+    private const val CATCH_UP_CHUNKS = 2
     private val APPROVAL_ID = Regex("a\\d{1,9}")
     private val UUID_FORM = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
     private val BASE64URL = Regex("[A-Za-z0-9_-]*")
@@ -49,6 +53,7 @@ object ComputerLive {
         val record = JSONObject().put("version", 2).put("type", CONTROL).put("id", id).put("control", control)
         params.optString("approval_id").takeIf { it.isNotEmpty() }?.let { require(APPROVAL_ID.matches(it)); record.put("approval_id", it) }
         params.optString("value").takeIf { it.isNotEmpty() }?.let { record.put("value", it.take(40)) }
+        if (params.optBoolean("wake")) { require(control == "voice_start"); record.put("wake", true) }
         session.take(128).takeIf { it.isNotEmpty() }?.let { record.put("session", it) }
         return record
     }
@@ -115,22 +120,20 @@ object ComputerLive {
     }
 
     /**
-     * Wake-word listening without sending the room's sound all day: chunks go out only while there is sound louder than
-     * the room's noise, with [leadChunks] from just before it (kept in memory only) and [tailChunks] after it ends, so the
-     * computer's speech model hears the pause that ends a phrase. [continuous] passes every chunk (live voice).
+     * Lets the wake word's model rest while nobody speaks: chunks pass only while there is sound louder than [ratio] times
+     * the room's noise and than [floor], with [leadChunks] from just before it, so a word's first sound isn't cut, and
+     * [tailChunks] after it ends, so the model can finish the word.
      */
-    internal class SoundGate(private val leadChunks: Int = 5, private val tailChunks: Int = 30) {
-        var continuous = false
+    internal class SoundGate(private val leadChunks: Int, private val tailChunks: Int, private val floor: Double, private val ratio: Double) {
         private val lead = ArrayDeque<ByteArray>()
         private var noise = 0.0
         private var quiet = Int.MAX_VALUE
         val open get() = quiet < tailChunks
 
         fun feed(chunk: ByteArray): List<ByteArray> {
-            if (continuous) { lead.clear(); return listOf(chunk) }
             val level = level(chunk)
             if (noise == 0.0) noise = level
-            val speech = level > maxOf(MIN_SPEECH_LEVEL, noise * 3)
+            val speech = level > maxOf(floor, noise * ratio)
             // The room's noise: follows quieter sound quickly and louder sound slowly, so speech doesn't become "noise".
             noise = if (level < noise) noise * 0.7 + level * 0.3 else noise * 0.98 + level * 0.02
             if (speech) {
@@ -146,14 +149,13 @@ object ComputerLive {
         }
 
         companion object {
-            /** RMS level of 16-bit little-endian samples, 0 to 1: the computer's wake word uses the same 0.02 floor. */
-            const val MIN_SPEECH_LEVEL = 0.02
-            fun level(pcm: ByteArray): Double {
-                val samples = pcm.size / 2
+            /** RMS level of 16-bit little-endian samples, 0 to 1, for [bytes] of [pcm] from [from]. */
+            fun level(pcm: ByteArray, from: Int = 0, bytes: Int = pcm.size - from): Double {
+                val samples = bytes / 2
                 if (samples == 0) return 0.0
                 var sum = 0.0
                 for (index in 0 until samples) {
-                    val value = ((pcm[index * 2 + 1].toInt() shl 8) or (pcm[index * 2].toInt() and 0xff)).toShort() / 32768.0
+                    val value = ((pcm[from + index * 2 + 1].toInt() shl 8) or (pcm[from + index * 2].toInt() and 0xff)).toShort() / 32768.0
                     sum += value * value
                 }
                 return sqrt(sum / samples)
@@ -162,47 +164,43 @@ object ComputerLive {
     }
 
     /**
-     * The stream this phone's microphone sends: its ID, the next chunk number and why it listens. Thread-safe.
+     * The live voice this phone's microphone sends: its ID and the next chunk number. Thread-safe.
      *
-     * [held]: the microphone records from the tap, but nothing leaves the phone until the computer took it as its
-     * microphone ([release]). What was said meanwhile waits in memory, at most [EARLY_CHUNKS], and goes out first, so
-     * words said right after the tap aren't lost. Records come only from [chunk], on the recorder's thread, so the held
-     * sound can't overtake or follow newer sound.
+     * [held]: the microphone records from the tap or the wake word, but nothing leaves the phone until the computer took it
+     * as its microphone ([release]). What was said meanwhile waits in memory, at most [keep] chunks starting with [said],
+     * and goes out first, so words said right after the tap or the wake word aren't lost. Records come only from [chunk], on
+     * the recorder's thread, so the held sound can't overtake or follow newer sound.
      */
-    internal class MicStream(purpose: String, held: Boolean = false) {
-        private val gate = SoundGate()
-        private var stream = UUID.randomUUID().toString()
+    internal class MicStream(held: Boolean = false, said: List<ByteArray> = emptyList(), private val keep: Int = EARLY_CHUNKS) {
+        val stream = UUID.randomUUID().toString()
         private var seq = 0L
         private var holding = held
-        private val early = ArrayDeque<ByteArray>()
-        var purpose = purpose; private set
+        private val waiting = ArrayDeque(said)
 
-        /** The records [pcm] makes now: none while held or while a wake stream hears nothing. */
+        /** Whether [record] is the first sound of this live voice. The phone tools are offered just ahead of it. */
+        fun startsVoice(record: JSONObject) = record.optString("type") == AUDIO && record.optLong("seq", -1) == 0L &&
+            !record.optBoolean("end") && record.optString("stream") == stream
+
+        /** The records [pcm] makes now, none while held. */
         @Synchronized fun chunk(pcm: ByteArray): List<JSONObject> {
+            waiting.addLast(pcm)
             if (holding) {
-                early.addLast(pcm)
-                while (early.size > EARLY_CHUNKS) early.removeFirst()
+                while (waiting.size > keep) waiting.removeFirst()
                 return emptyList()
             }
-            val pieces = if (early.isEmpty()) listOf(pcm) else (early.toList() + listOf(pcm)).also { early.clear() }
-            gate.continuous = purpose == "voice"
-            return pieces.flatMap { gate.feed(it) }.map { audio(stream, seq++, purpose, it) }
+            val count = minOf(waiting.size, if (seq == 0L) EARLY_CHUNKS + 1 else CATCH_UP_CHUNKS)
+            return List(count) { audio(stream, seq++, "voice", waiting.removeFirst()) }
         }
 
         /** The computer took this phone's sound: the next [chunk] sends what was held, then itself. */
         @Synchronized fun release() { holding = false }
 
-        /** Switches between wake listening and live voice: ends this stream and starts a new one. */
-        @Synchronized fun switchTo(next: String): List<JSONObject> {
-            if (next == purpose) return emptyList()
-            val ended = end()
-            purpose = next; stream = UUID.randomUUID().toString(); seq = 0
-            return listOfNotNull(ended)
-        }
+        /** What waits on this phone now, from the first word. */
+        @Synchronized fun held(): List<ByteArray> = waiting.toList()
 
         @Synchronized fun end(): JSONObject? {
-            early.clear()
-            return if (seq == 0L) null else audio(stream, seq++, purpose, ByteArray(0), end = true)
+            waiting.clear()
+            return if (seq == 0L) null else audio(stream, seq++, "voice", ByteArray(0), end = true)
         }
     }
 
@@ -211,7 +209,7 @@ object ComputerLive {
      * microphone and no longer does (live voice ended there), or when it never said so within [SOURCE_WAIT_MS].
      */
     internal class VoiceSourceWatch(private val startedAt: Long) {
-        private var seenPhone = false
+        var seenPhone = false; private set
         fun ended(view: ComputerRemote.View?, now: Long): Boolean {
             if (view?.phoneListening == true) { seenPhone = true; return false }
             return seenPhone || now - startedAt >= SOURCE_WAIT_MS

@@ -12,8 +12,6 @@ object RemAttachments {
     const val OP = "rem.attachment"
     const val KEY = "$OP:"
     const val STATE = "rem_attachment_files"
-    /** Copies fetched here may fill the phone's file space only this far, leaving room for uploads and Rem's files. */
-    const val BUDGET = 40L * 1024 * 1024
     const val COUNT = 90
     private const val REMEMBERED = 500
 
@@ -38,16 +36,17 @@ object RemAttachments {
     private fun oldest(map: JSONObject): String? = map.keys().asSequence().minByOrNull { map.getJSONObject(it).optLong("n") }
 
     /**
-     * The fetched copies to remove so [size] more bytes fit in [BUDGET] and [COUNT], oldest first; null when even
-     * removing all of them isn't enough. [first] are other cached downloads to remove before attachments, such as
-     * files opened in the file explorer. Only finished downloads that no queued request needs are removed.
+     * The fetched copies to remove so the downloads with [size] more bytes stay in [budget] (the user's storage limit) and
+     * [COUNT], oldest first. It never refuses a file: when other downloads take the space, the new one goes past the
+     * budget. [first] are other cached downloads to remove before attachments, such as files opened in the file explorer. Only finished downloads that no queued request needs are removed.
      */
-    fun evictions(state: JSONObject, size: Long, first: List<String> = emptyList()): List<String>? {
+    fun evictions(state: JSONObject, size: Long, budget: Long, first: List<String> = emptyList()): List<String> {
         val files = state.optJSONObject("files") ?: JSONObject()
-        val active = files.keys().asSequence().map { files.getJSONObject(it) }.filter { it.getString("state") !in setOf("failed", "cancelled") }.toList()
+        val active = files.keys().asSequence().map { files.getJSONObject(it) }
+            .filter { it.getString("direction") == "download" && it.getString("state") in setOf("receiving", "available") }.toList()
         var bytes = active.sumOf { it.getLong("size") } + size
         var count = active.size + 1
-        if (bytes <= BUDGET && count <= COUNT) return emptyList()
+        if (bytes <= budget && count <= COUNT) return emptyList()
         val map = state.optJSONObject(STATE) ?: JSONObject()
         val attachments = map.keys().asSequence().sortedBy { map.getJSONObject(it).optLong("n") }
             .map { map.getJSONObject(it).getString("file") }
@@ -56,10 +55,10 @@ object RemAttachments {
             .filter { !LiveJournal.referencesFile(state, it) }.toList()
         val chosen = mutableListOf<String>()
         for (id in removable) {
-            if (bytes <= BUDGET && count <= COUNT) break
+            if (bytes <= budget && count <= COUNT) break
             chosen += id; bytes -= files.getJSONObject(id).getLong("size"); count--
         }
-        return chosen.takeIf { bytes <= BUDGET && count <= COUNT }
+        return chosen
     }
 
     /** Forgets the copies in [removed], which the phone no longer has. */
@@ -87,20 +86,16 @@ object RemAttachments {
         data object Asking : Fetch
         /** The desktop no longer has it. */
         data object Gone : Fetch
-        /** There's no room for it on the phone, even after removing older fetched copies. */
-        data object NoRoom : Fetch
         data class Refused(val detail: String) : Fetch
     }
 
     /** What a tile for an attachment this phone doesn't hold says, and whether a tap can fetch it. */
     data class Remote(val meta: String, val note: String, val fetchable: Boolean)
 
-    fun remote(name: String, size: Long, fetch: Fetch?, supported: Boolean, connected: Boolean): Remote = when {
+    fun remote(name: String, size: Long, fetch: Fetch?, supported: Boolean, connected: Boolean, anySize: Boolean = false): Remote = when {
         fetch == Fetch.Gone -> Remote("Not on your computer", "$name is no longer on your computer, so it can't be shown here.", false)
         fetch is Fetch.Refused -> Remote("Couldn't download", fetch.detail, connected && supported)
-        fetch == Fetch.NoRoom -> Remote("Phone storage full", "Raticode's file space on this phone is full. Remove downloaded or " +
-            "sent files you no longer need, then tap $name again.", connected && supported)
-        size > FileTransfers.MAX_FILE -> Remote("Open on your computer", "$name is larger than the 10 MB the phone can hold. Open it on your computer.", false)
+        supported && size > FileTransfers.MAX_FILE && !anySize -> Remote("Update your computer", "Update Raticode on your computer to open files over 10 MB, such as $name, on this phone.", false)
         !supported -> Remote("Not on this phone", "This phone doesn't have a copy of $name. Update Raticode on your computer to " +
             "get files from Rem's chat on the phone, or open it on your computer.", false)
         !connected -> Remote("Not connected", "$name is on your computer. Connect to it to download the file here.", false)

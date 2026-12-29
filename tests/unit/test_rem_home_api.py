@@ -455,6 +455,11 @@ def test_rem_memory_api_adds_switches_modes_and_undoes_a_reply(api):
     assert undone.status == 200, undone.json()
     assert [m["text"] for m in undone.json()["memories"]] == ["Works in Eastern time"]
     assert request("POST", "/api/rem/messages/missing/undo-memory").status == 404
+    # Continue on a message without RT Computer Use's card, or without the user's token.
+    pressed = "/api/rem/messages/reply-1/continue-computer"
+    assert request("POST", pressed).status == 400
+    assert request("POST", pressed, authenticated=False).status == 401
+    assert request("POST", "/api/rem/messages/missing/continue-computer").status == 404
 
 
 def test_rem_polls_get_run_summaries_and_unchanged_answers(api):
@@ -887,3 +892,41 @@ def test_attention_matches_the_apps_needs_you_group():
         attention({"dependency": {"state": "held"}, "state": "paused", "last_run": failed})
         == "update"
     )
+
+
+def test_rem_command_claim_matches_one_live_question_and_needs_authentication(api):
+    from gofer.ui import rem_running_task
+    from tests.unit.test_rem_home import recipe
+
+    request, service = api
+    service.configure({"provider": "codex"})
+    task = service.create_task({"request_id": "new", **recipe()})["task"]
+    run = task["active_run"]
+    thread = run["thread_id"]
+    service.steering.begin(thread, "turn", "codex", "cli-default")
+    run = service._update(
+        run["id"],
+        state="executing",
+        active_role="execute",
+        active_thread_id=thread,
+        active_turn_id="turn",
+    )
+    command = "gh auth login"
+    sent = rem_running_task.send(
+        service, run, {"kind": "question", "text": "Can you sign in?", "command": command}
+    )
+    shown = request("GET", "/api/rem/conversation").json()["messages"][-1]
+    assert shown["id"] == sent["message_id"] and shown["running_task"]["command"] == command
+    path = "/api/rem/messages/" + shown["id"] + "/claim-command"
+    body = {"command": command}
+    assert request("POST", path, body=body, authenticated=False).status == 401
+    assert request("POST", path, body={"command": command + " --web"}).status == 409
+    assert request("POST", path, body=body).json() == {"claimed": True}
+    assert request("POST", path, body=body).status == 409
+    status = {
+        "request_id": "status",
+        "refers_to": shown["id"],
+        "body": "Command exited with code 0.",
+    }
+    assert request("POST", "/api/rem/messages", body=status).json()["thread_id"] == thread
+    assert service.steering.receipts(thread)[-1]["text"].endswith(status["body"])

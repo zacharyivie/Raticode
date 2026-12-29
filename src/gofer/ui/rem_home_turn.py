@@ -164,9 +164,17 @@ class TurnRunner:
 
     async def _managed_source(self, **options: Any) -> AsyncGenerator[dict[str, Any], None]:
         home, run, role = self.home, self.run, self.role
+        reply_until = 0.0
+
+        def asked(command: bool) -> None:
+            nonlocal reply_until
+            reply_until = time.monotonic() + (300 if command else 120)
+
         with (
             artifact_tools(home, run, role) as artifact,
-            sleeping.sleep_tools(home, run, role) as waiter,
+            sleeping.sleep_tools(
+                home, {**run, "active_turn_id": self.turn_id}, role, on_question=asked
+            ) as waiter,
             device_tools(home, run, role) as device,
         ):
             granted = [server for server in (artifact, waiter, device) if server]
@@ -183,6 +191,13 @@ class TurnRunner:
                 options["workflow"]["remResources"] = selected
             async with aclosing(home.source(**options)) as source:
                 async for event in source:
+                    # A provider can finish immediately after asking. Leave the turn open
+                    # for the remainder of the reply window. Steering or Stop wakes it.
+                    if event.get("type") == "final":
+                        while (
+                            time.monotonic() < reply_until and not options["cancel_event"].is_set()
+                        ):
+                            await asyncio.sleep(0.1)
                     yield event
 
     async def _execute(self, emit: Callable[[dict[str, Any]], None]) -> None:

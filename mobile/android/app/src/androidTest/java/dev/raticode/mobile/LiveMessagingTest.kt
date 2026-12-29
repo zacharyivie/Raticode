@@ -64,7 +64,8 @@ class LiveMessagingTest {
                 throw AssertionError("Fixture reply: ${client.status}; connected=${client.connected}; route=${client.route}; states=${client.messages.map { it.state }}", failure)
             }
             val original = client.threads.single().first
-            assertEquals("Completed", client.messages.first { it.thread == original }.state)
+            // The reply marks it "Completed"; the desktop's own "completed" status may follow before this looks.
+            assertEquals("completed", client.messages.first { it.thread == original }.state.lowercase())
             compose.runOnUiThread { reachable.set(false); client.disconnect(); client.connect() }
             compose.waitUntil(10000) { !client.connected && client.status.contains("Desktop address could not be reached over Wi-Fi") }
             compose.runOnUiThread { reachable.set(true); client.connect() }

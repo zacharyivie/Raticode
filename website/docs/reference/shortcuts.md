@@ -33,7 +33,7 @@ These are the default bindings. **Settings > Keybindings** shows your current as
 | Open the **Search** plugin and its search box, while Search is on in **Settings > Plugins**. Not listed in **Settings > Keybindings** | Mod+Shift+F |
 | [Find in terminal](../studio/terminal.md#find-in-a-terminal), with a terminal focused (from 0.6.2) | Ctrl+Shift+F; Command+F on macOS |
 | Open a link or file path in terminal output (from 0.6.2) | Mod+click ([details](../studio/terminal.md#open-links-in-output)) |
-| [Start RT Computer Use](../rem/computer-use.md#start-live-voice) in a background thread, with Rem and Computer enabled (Feature Preview, new in Raticode 0.8.0) | Ctrl+Alt+U in Raticode on Linux |
+| [Start RT Computer Use](../rem/computer-use.md#start-live-voice) in a background thread, with Rem and Computer enabled (Feature Preview, new in Raticode 0.8.0) | Ctrl+Alt+U in Raticode on Linux; Cmd+Option+U on macOS and Ctrl+Alt+U on Windows (*new in Raticode 0.8.1*, see [Use it on macOS](../rem/computer-use.md#use-it-on-macos) and [On Windows](../rem/computer-use.md#on-windows)) |
 | Dictate a message | Mod+Alt+V (press again to finish) |
 | Dictate to Rem from any app, once turned on in **Settings > Devices** (from 0.5.5) | Ctrl+Alt+Space, in every app ([details](../rem/attachments.md#dictate-from-any-app)) |
 | Ask Rem about your screen, once **Show Rem your screen** and **Dictate to Rem from any app** are on in **Settings > Devices** (from 0.5.5) | Ctrl+Alt+Shift+Space, in every app ([details](../rem/attachments.md#show-rem-your-screen)) |

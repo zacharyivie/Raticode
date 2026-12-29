@@ -35,8 +35,6 @@ object OpenTypes {
 
     val mimeTypes: List<String> = kinds.flatMap { it.mimeTypes }
 
-    /** The most Raticode reads from one file. Bigger files are refused with a message rather than read in part. */
-    const val MAX_BYTES = 50L * 1024 * 1024
     /** Text is shown up to this much; the rest is left out and the screen says so. */
     const val MAX_TEXT_BYTES = 2 * 1024 * 1024
     const val MAX_URL_LENGTH = 8192

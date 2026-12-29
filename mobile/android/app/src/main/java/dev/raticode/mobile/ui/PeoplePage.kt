@@ -35,10 +35,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import dev.raticode.mobile.live.PeopleStore
 import dev.raticode.mobile.live.PhonePeople
+import dev.raticode.mobile.live.PhoneContacts
 import dev.raticode.mobile.live.PickPhoneNumber
 import dev.raticode.mobile.live.PickedContact
 import dev.raticode.mobile.live.SavedPerson
@@ -57,9 +60,16 @@ internal fun PeoplePage(onBack: () -> Unit) {
     val context = LocalContext.current
     PeopleStore.load(context)
     val scope = rememberCoroutineScope()
+    var problem by remember { mutableStateOf<String?>(null) }
+    var search by remember { mutableStateOf(PhoneContacts.permitted(context)) }
+    val permission = rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) {
+        PhoneContacts.enable(context, it)
+        search = it
+        problem = if (it) null else "Contacts access is off. You can still pick people below."
+    }
     // The entry a pick is for, or NEW for someone new; kept across the trip to the contacts app.
     var target by rememberSaveable { mutableStateOf<String?>(null) }
-    var problem by remember { mutableStateOf<String?>(null) }
+
     var clearing by remember { mutableStateOf(false) }
     val picker = rememberLauncherForActivityResult(PickPhoneNumber()) { uri ->
         val id = target ?: return@rememberLauncherForActivityResult
@@ -82,19 +92,28 @@ internal fun PeoplePage(onBack: () -> Unit) {
         Header("People Rem can reach", "Kept on this phone only", onBack)
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp).testTag("peoplePage"),
             verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Note("When you ask Rem to call or text someone by name, such as “my brother”, the card finds them here. " +
-                "Rem only hears the words you said. Numbers and contact names never leave this phone, and you still press Call or Send yourself.")
+            Note("Save a number and the names you use, like “my brother”. Rem can check for a match. Names and numbers from your contacts stay on this phone.")
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Search Android contacts", style = MaterialTheme.typography.titleMedium)
+                    Note("Include people you haven’t saved here when you ask to call or text.")
+                }
+                androidx.compose.material3.Switch(checked = search, onCheckedChange = {
+                    if (it) permission.launch(android.Manifest.permission.READ_CONTACTS)
+                    else { PhoneContacts.enable(context, false); search = false }
+                }, modifier = Modifier.testTag("searchAndroidContacts").semantics { contentDescription = "Search Android contacts" })
+            }
             problem?.let { Text(it, Modifier.testTag("peopleProblem"), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
             Button(onClick = { pick(NEW) }, modifier = Modifier.testTag("peopleAdd")) { Text("Add someone from contacts") }
             val people = PeopleStore.people
-            if (people.isEmpty()) Note("No one yet. Add someone here, or choose a contact on a call or text card from Rem.")
+            if (people.isEmpty()) Note("No saved people yet. Pick a number to give someone a nickname.")
             people.forEach { person -> PersonRow(person, onChange = { pick(person.id) }) }
             if (people.isNotEmpty()) TextButton(onClick = { clearing = true }, modifier = Modifier.testTag("peopleClear")) { Text("Remove everyone") }
         }
     }
     if (clearing) AlertDialog(onDismissRequest = { clearing = false },
         title = { Text("Remove everyone?") },
-        text = { Text("Rem's cards will ask you to choose a contact again. Your phone's contacts aren't changed.") },
+        text = { Text("This removes the saved names and numbers. Your phone's contacts aren't changed.") },
         confirmButton = { TextButton(onClick = { clearing = false; PeopleStore.update(context) { emptyList() }; PeopleStore.chosen.clear() }) { Text("Remove") } },
         dismissButton = { TextButton(onClick = { clearing = false }) { Text("Cancel") } })
 }

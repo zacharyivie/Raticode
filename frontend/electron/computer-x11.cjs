@@ -9,10 +9,13 @@ const { readControls } = require("./computer-atspi.cjs");
 const XTEST = { KeyPress: 2, KeyRelease: 3, ButtonPress: 4, ButtonRelease: 5, Motion: 6 };
 const VIEWABLE = 2;
 const WINDOW_ATOM = 33;
+const ATOM_ATOM = 4;
 // At most 21 outstanding requests per scan: four windows with five detail
 // reads each, and the scan's one XRes request. Visibility comes first and the
 // legacy title is a fallback.
 const WINDOWS_PER_BATCH = 4;
+// Single reads, such as window attributes, in flight at once while looking for popups.
+const READS_PER_BATCH = 20;
 // XRes's BadRequest: a server older than XRes 1.2 has no QueryClientIds.
 const BAD_REQUEST = 1;
 // How long Rem's own input may take to come back as raw input through KWin (a few ms
@@ -136,10 +139,76 @@ async function readWindow(connection, id, { managed, active, activeWindow, notVi
   }
 }
 
+// Whether a window says it is a dialog, as Save and Open dialogs do. Other dialogs say so
+// too, and get the same rules for hidden files and folders.
+async function isDialog(connection, id) {
+  try {
+    const [types, dialog] = await Promise.all([
+      connection.atoms32(id, "_NET_WM_WINDOW_TYPE", ATOM_ATOM), connection.atom("_NET_WM_WINDOW_TYPE_DIALOG"),
+    ]);
+    return types.includes(dialog);
+  } catch {
+    return false; // It closed, or names no type.
+  }
+}
+
+async function inBatches(items, read) {
+  const results = [];
+  for (let start = 0; start < items.length; start += READS_PER_BATCH) {
+    results.push(...await Promise.all(items.slice(start, start + READS_PER_BATCH).map(read)));
+  }
+  return results;
+}
+
+// A window manager lists only the windows it manages. Menus, tooltips and other
+// override-redirect windows stay outside that list, usually above everything. Add each
+// visible one where X11 really stacks it, marked unmanaged: the root's children are
+// bottom first, and a managed window stands at the place of its top-level frame. The
+// window manager's own order is kept. When a managed window's place can't be found,
+// such as a window mapped during the reads, throw rather than guess what is on top, or
+// with guard put every popup on top: that caller only hides and refuses by it.
+async function withPopups(connection, windows, focus, guard) {
+  const { root } = connection;
+  const { children } = await connection.queryTree(root);
+  const listed = new Set(windows.map(({ id }) => id));
+  const others = children.filter((id) => !listed.has(id));
+  const attributes = await inBatches(others, (id) => connection.attributes(id).catch(() => null));
+  const ids = others.filter((id, index) => attributes[index]?.overrideRedirect && attributes[index].mapState === VIEWABLE);
+  if (!ids.length) return windows;
+  const reading = { ...focus, managed: false, pids: serverPids(connection, ids) };
+  const popups = (await inBatches(ids, (id) => readWindow(connection, id, reading)))
+    .filter(Boolean).map((window) => ({ ...window, popup: true, unmanaged: true }));
+  if (!popups.length) return windows;
+  const place = new Map(children.map((id, index) => [id, index]));
+  const places = await inBatches(windows, async ({ id }) => {
+    let window = id;
+    for (let depth = 0; depth < 16; depth += 1) {
+      if (place.has(window)) return place.get(window);
+      const tree = await connection.queryTree(window).catch(() => null);
+      if (!tree?.parent || tree.parent === root) return -1;
+      window = tree.parent;
+    }
+    return -1;
+  });
+  if (places.includes(-1) && guard) return [...windows, ...popups];
+  if (places.includes(-1)) throw new Error("X11 couldn't tell which window is on top of a menu or tooltip.");
+  // Each popup goes just above the highest listed window X11 stacks below it.
+  const above = new Map();
+  for (const popup of popups.sort((a, b) => place.get(a.id) - place.get(b.id))) {
+    let slot = 0;
+    places.forEach((at, index) => { if (at < place.get(popup.id)) slot = index + 1; });
+    above.set(slot, [...(above.get(slot) ?? []), popup]);
+  }
+  const stack = [...(above.get(0) ?? [])];
+  windows.forEach((window, index) => stack.push(window, ...(above.get(index + 1) ?? [])));
+  return stack;
+}
+
 // kind is driverSupport()'s answer for this session: "x11", or "xwayland" on a Wayland
 // desktop. display falls back to $DISPLAY in X11Client.
 function createX11Driver({ display, kind = "x11", kde = false, client = null, connectBus, wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {}) {
   let x11 = client;
+  let connecting = null;
   let watchedDisplay = null;
   let screenChanges = 0;
   let xtest = 0;
@@ -184,20 +253,31 @@ function createX11Driver({ display, kind = "x11", kde = false, client = null, co
     return true;
   }
 
-  async function connect() {
-    if (x11 && !x11.closed) return x11;
-    x11 = new X11Client({ display });
-    await x11.connect();
-    xtest = await x11.extension("XTEST");
+  // A session's first look and its input watch start together: both wait for one connection.
+  function connect() {
+    if (connecting) return connecting;
+    if (x11 && !x11.closed) return Promise.resolve(x11);
+    const opening = open();
+    connecting = opening;
+    const settled = () => { if (connecting === opening) connecting = null; };
+    opening.then(settled, settled);
+    return opening;
+  }
+
+  async function open() {
+    const connection = new X11Client({ display });
+    x11 = connection;
+    await connection.connect();
+    xtest = await connection.extension("XTEST");
     if (!xtest) {
-      x11.close();
+      connection.close();
       throw new Error("This X11 display has no XTEST extension, so Raticode can't send input to it.");
     }
     keymap = null;
     // The server let go of what the old connection held when it closed.
     held.keys = [];
     held.buttons.clear();
-    return x11;
+    return connection;
   }
 
   function keyDown(connection, keycode) {
@@ -250,12 +330,14 @@ function createX11Driver({ display, kind = "x11", kde = false, client = null, co
   // A failed release mustn't strand the remaining modifiers. Even a
   // cancellation between Shift and its character needs an acknowledgement.
   // hold, when given, runs once every key is down and acknowledged; the
-  // releases follow when it settles, fails or the grant ends.
-  async function pressKeys(connection, keys, active, hold) {
+  // releases follow when it settles, fails or the grant ends. confirmFocus, when
+  // given, checks focus before each press, after a modifier is down for later ones.
+  async function pressKeys(connection, keys, active, hold, confirmFocus) {
     let pressed = 0;
     let failure;
-    // XTEST has no reply. The server can reject a key event even when
-    // the subsequent sync succeeds, so check for errors as it drains.
+    // XTEST has no reply. The server can reject a key event even when the
+    // subsequent sync succeeds, and a focus check between presses can drain an
+    // earlier rejection, so listen through the chord and its releases.
     const failed = ({ major, code }) => {
       if (major === xtest) failure ??= new Error(`X11 rejected keyboard input (error ${code}).`);
     };
@@ -263,7 +345,8 @@ function createX11Driver({ display, kind = "x11", kde = false, client = null, co
     try {
       try {
         for (const keycode of keys) {
-          if (active && !active()) break;
+          if (confirmFocus && !await confirmFocus(pressed > 0)) break;
+          if (failure || (active && !active())) break;
           pressed++;
           keyDown(connection, keycode);
         }
@@ -278,13 +361,13 @@ function createX11Driver({ display, kind = "x11", kde = false, client = null, co
         try { keyUp(connection, keys[i]); }
         catch (error) { failure ??= error; }
       }
-      await connection.sync();
+      if (pressed) await connection.sync();
     } finally { connection.off?.("x11-error", failed); }
     if (failure) throw failure;
     return pressed === keys.length;
   }
 
-  async function tap(character, active, progress) {
+  async function tap(character, active, progress, confirmFocus) {
     const { codes, perKeycode } = await loadKeymap();
     if (!active()) return false;
     const symbol = keysymFor(character);
@@ -305,7 +388,7 @@ function createX11Driver({ display, kind = "x11", kde = false, client = null, co
       // Only the press and release can leave delivery uncertain. A failed
       // mapping reset mustn't erase an acknowledgement or the original error.
       progress.uncertain = true;
-      confirmed = await pressKeys(connection, shift ? [shift.keycode, keycode] : [keycode], active);
+      confirmed = await pressKeys(connection, shift ? [shift.keycode, keycode] : [keycode], active, undefined, confirmFocus);
       progress.uncertain = false;
       if (confirmed) progress.sent += character === "\r\n" ? 2 : 1;
     } catch (error) {
@@ -417,6 +500,7 @@ function createX11Driver({ display, kind = "x11", kde = false, client = null, co
     // intervening change can veto XTEST input without another window scan.
     // focusId: for a hover or scroll in a rectangular close-up, the window that had
     // keyboard focus, which can differ from the window under the pointer.
+    // Without exact, a keyboard watch: only focus and the window's identity count.
     watchPointerTarget(id, exact, focusId) {
       const connection = watchedDisplay;
       const { root, atoms } = connection;
@@ -426,6 +510,7 @@ function createX11Driver({ display, kind = "x11", kde = false, client = null, co
         exact,
         changed: false,
         moved: null,
+        sync: () => connection.sync(),
         stop() {
           connection.off("event", changed);
           connection.off("x11-error", failed);
@@ -438,7 +523,7 @@ function createX11Driver({ display, kind = "x11", kde = false, client = null, co
         if (type === EVENT.MotionNotify || type === EVENT.LeaveNotify) {
           const x = data.readInt16LE(20);
           const y = data.readInt16LE(22);
-          if (!sent && (x !== exact.x || y !== exact.y)) watch.moved = { x, y };
+          if (exact && !sent && (x !== exact.x || y !== exact.y)) watch.moved = { x, y };
         } else if (type === EVENT.PropertyNotify) {
           const atom = data.readUInt32LE(8);
           const names = data.readUInt32LE(4) === root
@@ -451,8 +536,9 @@ function createX11Driver({ display, kind = "x11", kde = false, client = null, co
       }
       // A desktop pixel has no window of its own. Keep watching the root
       // for pointer motion and windows appearing over that pixel.
-      const common = MASK.StructureNotify | MASK.PropertyChange | MASK.PointerMotion | MASK.LeaveWindow;
-      const subscriptions = new Set([connection.selectInput(root, common | MASK.SubstructureNotify)]);
+      const pointer = exact ? MASK.PointerMotion | MASK.LeaveWindow : 0;
+      const common = MASK.StructureNotify | MASK.PropertyChange | pointer;
+      const subscriptions = new Set([connection.selectInput(root, common | (exact ? MASK.SubstructureNotify : 0))]);
       for (const window of ids) subscriptions.add(connection.selectInput(window, common | MASK.FocusChange));
       // SelectInput has no success reply. The scan drains any rejection.
       function failed({ sequence }) {
@@ -506,8 +592,45 @@ function createX11Driver({ display, kind = "x11", kde = false, client = null, co
       return after === id ? window : { targetChanged: true };
     },
 
+    // Only the active batch can wait. Its initial scan has already interned
+    // these properties. The event is a hint, never proof of focus or a title.
+    watchWindowChanges(titleWindow, wake) {
+      const connection = x11;
+      if (!connection?.selectInput || !connection.off || connection.closed) return;
+      const { root, atoms } = connection;
+      const changed = ({ type, sent, data }) => {
+        if (sent || type !== EVENT.PropertyNotify) return;
+        const window = data.readUInt32LE(4);
+        const atom = data.readUInt32LE(8);
+        if (window === root && atom === atoms.get("_NET_ACTIVE_WINDOW")) wake();
+        if (window === titleWindow && (atom === atoms.get("_NET_WM_NAME") || atom === atoms.get("WM_NAME"))) wake();
+      };
+      const stop = () => {
+        connection.off("event", changed);
+        connection.off("closed", stop);
+        if (connection.closed) return;
+        try {
+          connection.selectInput(root, MASK.StructureNotify);
+          if (titleWindow) connection.selectInput(titleWindow, 0);
+        } catch { /* The connection closed. */ }
+      };
+      try {
+        // SelectInput replaces this client's mask. Keep resize detection enabled.
+        connection.selectInput(root, MASK.StructureNotify | MASK.PropertyChange);
+        if (titleWindow) connection.selectInput(titleWindow, MASK.PropertyChange);
+        connection.on("event", changed);
+        connection.once("closed", stop);
+        return stop;
+      } catch {
+        stop(); // Polling still works without notifications.
+      }
+    },
+
     // Top-level windows, bottom first, with what Raticode needs to tell apps apart.
-    async windows() {
+    // popups: also the visible menus and tooltips a window manager leaves out of its
+    // list (withPopups), for close-up hover and scroll, or "guard" for the ones Rem may
+    // not use. Without a window manager the root's children already include them.
+    async windows({ popups = false } = {}) {
       const connection = await connect();
       const root = connection.root;
       const [stacking, activeWindow] = await Promise.all([
@@ -537,7 +660,12 @@ function createX11Driver({ display, kind = "x11", kde = false, client = null, co
         const results = await Promise.all(batch.map((id) => readWindow(connection, id, focus)));
         windows.push(...results.filter(Boolean));
       }
-      return windows;
+      return popups && managed ? withPopups(connection, windows, focus, popups === "guard") : windows;
+    },
+
+    // Asked once for each key or text action, before it is sent; scans don't need it.
+    async isDialog(id) {
+      return isDialog(await connect(), id);
     },
 
     async move(x, y, active) {
@@ -663,7 +791,7 @@ function createX11Driver({ display, kind = "x11", kde = false, client = null, co
     // the combination names Shift itself. A key the layout lacks is refused before the
     // keymap changes: the spare keycode is only for typing. hold (optional) keeps every
     // key down until it settles, then the keys are released in reverse.
-    async keys(combo, active, hold) {
+    async keys(combo, active, hold, confirmFocus) {
       const symbols = parseCombo(combo);
       const keys = [];
       for (const symbol of symbols) {
@@ -676,7 +804,7 @@ function createX11Driver({ display, kind = "x11", kde = false, client = null, co
         }
         keys.push(key.keycode);
       }
-      return pressKeys(await connect(), keys, active, hold);
+      return pressKeys(await connect(), keys, active, hold, confirmFocus);
     },
 
     // One key down or up on its own, for held controls (computer-held.cjs), which change
@@ -704,13 +832,13 @@ function createX11Driver({ display, kind = "x11", kde = false, client = null, co
       return true;
     },
 
-    async type(text, signal, grantActive) {
+    async type(text, signal, grantActive, confirmFocus) {
       const active = () => !signal?.aborted && (!grantActive || grantActive());
       const progress = { sent: 0, uncertain: false };
       try {
         // Keep CRLF together for one acknowledgement. Otherwise take one Unicode code point.
         for (const [character] of String(text).matchAll(/\r\n|./gsu)) {
-          if (!active() || !await tap(character, active, progress)) break;
+          if (!active() || !await tap(character, active, progress, confirmFocus)) break;
         }
       } catch (cause) {
         if (cause instanceof KeyboardRefusal) throw cause;
@@ -727,6 +855,7 @@ function createX11Driver({ display, kind = "x11", kde = false, client = null, co
     close() {
       const connection = x11;
       x11 = null;
+      connecting = null;
       if (!connection || connection.closed || (!held.keys.length && !held.buttons.size)) {
         connection?.close();
         return;

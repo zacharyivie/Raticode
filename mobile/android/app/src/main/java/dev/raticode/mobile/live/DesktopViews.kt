@@ -13,7 +13,7 @@ object DesktopViews {
     const val MAX_PARTS = 48
     val READS = setOf("overview", "media.image", "media.preview", "rem.home", "rem.draft", "rem.memories", RemDecisions.READ, "rem.notices", "rem.task", "rem.thread", RemSearch.SEARCH, RemSearch.HISTORY, "settings.get", "usage.overview", DeveloperLog.OP, DesktopBrowser.TABS, ThreadAccounts.OP, Computers.READ, Computers.PLACEMENT, Rems.READ) + Kanban.READS + Workflows.READS + SourceControl.READS + FileExplorer.READS + Posts.READS + ComputerRemote.READS
     val ACTIONS = setOf("rem.message", "rem.instruct", RemTaskForm.CREATE, RemTaskForm.EDIT, "rem.task.run", "rem.task.pause", "rem.task.resume",
-        "rem.task.delete", "rem.run.cancel", "rem.run.acknowledge", RemHome.DISMISS_ALL, RemHome.CANCEL_REPLY, RemHome.READ_NOW, RemHome.TAKE_BACK, RemHome.SEND_TO, RemConversations.CHANGE, RemConversations.READ_ALL, Rems.CHANGE, RemTyping.OP, "rem.run.retry_review", RunPause.PAUSE, RunPause.RESUME, RemSleep.WAKE,
+        "rem.task.delete", "rem.run.cancel", "rem.run.acknowledge", RemHome.DISMISS_ALL, RemHome.CANCEL_REPLY, RemHome.READ_NOW, RemHome.TAKE_BACK, RemHome.SEND_TO, RemHome.COMPUTER_CONTINUE, RemConversations.CHANGE, RemConversations.READ_ALL, Rems.CHANGE, RemTyping.OP, "rem.run.retry_review", RunPause.PAUSE, RunPause.RESUME, RemSleep.WAKE,
         "rem.memory.add", "rem.memory.edit", "rem.memory.forget", "rem.memory.mode", "rem.memory.undo", RemDecisions.CHANGE, VoiceTidy.KEY, "settings.update", "files.link", FileExplorer.OPEN, RemAttachments.OP, DesktopBrowser.OPEN, ThreadAccounts.SIGN_IN, Computers.SET, Computers.PLACE, RunThere.OP) + Kanban.ACTIONS + Workflows.ACTIONS + Workflows.TEST_ACTIONS + Posts.ACTIONS + ComputerRemote.ACTIONS
     val OPERATIONS = READS + ACTIONS
 
@@ -88,7 +88,7 @@ object DesktopViews {
             json.optBoolean("draft_deltas"), json.optBoolean("review_retry"), json.optBoolean("memories"), json.optBoolean("thread_read"),
             json.optBoolean("rem_notices"), json.optBoolean("voice_tidy"), json.optBoolean("source_control"),
             json.optBoolean("source_control_history"), json.optBoolean("attachment_files"), json.optBoolean("developer_log"),
-            json.optBoolean("file_explorer"), browser = json.optBoolean("browser"), kanban = json.optBoolean("kanban"), kanbanParticipants = json.optBoolean("kanban_participants"),
+            json.optBoolean("file_explorer"), fileStreams = json.optBoolean("file_streams"), browser = json.optBoolean("browser"), kanban = json.optBoolean("kanban"), kanbanParticipants = json.optBoolean("kanban_participants"),
             kanbanComments = json.optBoolean("kanban_comments"),
             remNoticesFilter = json.optBoolean("rem_notices_filter"), remNoticesWorkflow = json.optBoolean("rem_notices_workflow"), wakeMac = json.opt(WakeOnLan.FIELD) as? String,
             runPause = json.optBoolean("run_pause"), threadPurge = json.optBoolean("thread_purge"),
@@ -104,7 +104,8 @@ object DesktopViews {
             runThere = json.optBoolean("run_there"), rems = json.optBoolean("rems"), remTaskEdit = json.optBoolean("rem_task_edit"),
             remConversationReads = json.optBoolean("rem_conversation_reads"),
             remConversationRenames = json.optBoolean("rem_conversation_renames"), computerUse = json.optBoolean("computer_use"),
-            computerLive = json.optBoolean("computer_live"))
+            phoneTools = json.optBoolean("phone_tools"), computerLive = json.optBoolean("computer_live"),
+            computerWake = json.optBoolean("computer_wake"))
         Kanban.BOARD -> Kanban.parseBoard(json)
         Computers.READ -> Computers.parse(json)
         Computers.PLACEMENT -> Computers.parsePlacement(json)
@@ -149,10 +150,11 @@ object DesktopViews {
             // Rem's replies to batches it read while its first reply ran, and the message that first one answers.
             otherReplies = Rems.parseOtherReplies(json.optJSONArray("other_replies")), answering = json.optString("answering").take(128),
             // The desktop takes Send to… under a routed message.
-            sendTo = json.optBoolean("send_to"),
+            sendTo = json.optBoolean("send_to"), fileStreams = json.optBoolean("file_streams"),
             // Each Rem's fallback standing in now, or why its self-work stopped; none from a desktop without them.
             providerFallbacks = RemFallbacks.parse(json.optJSONArray("provider_fallbacks")),
-            conversationSearch = json.optBoolean("conversation_search"))
+            conversationSearch = json.optBoolean("conversation_search"),
+            conversationPages = json.optBoolean("conversation_pages"), historyId = json.optString("conversation_id").take(128))
         Rems.READ -> Rems.parseSettings(json)
         RemDecisions.READ -> RemDecisions.parse(json)
         "rem.memories" -> RemMemories(json.optString("mode", "on"), json.objects("memories").map {
@@ -192,7 +194,8 @@ object DesktopViews {
             it.optString("state").take(40)) },
         m.optString("state"),
         m.objects("attachments").map { RemFile(it.optString("file_id"), it.optString("name"), it.optLong("size")) },
-        m.objects("files").map { RemFile(it.optString("file_id"), it.optString("name"), it.optLong("size")) },
+        m.objects("files").map { RemFile(it.optString("file_id"), it.optString("name"), it.optLong("size"),
+            it.optInt("position", -1).takeIf { at -> at >= 0 }?.let { at -> RemFile.Reply(m.optString("id"), at) }) },
         m.optString("details"), m.strings("suggestions").filter { it.isNotBlank() }.take(3),
         m.optJSONObject("meta")?.let { RemMeta(it.optString("provider"), it.optString("model"), it.optDoubleOrNull("seconds")) },
         m.optJSONObject("result")?.let(::remResult), m.optString("kind"), m.optJSONObject("memory")?.let(::remMemoryNote),
@@ -226,7 +229,13 @@ object DesktopViews {
         loadWebImages = m.optString("role") != "user" && m.opt("load_web_images") == true,
         // The first message of a self-work thread, with the name self-work gave the thread; only Rem starts one.
         selfWorkThread = if (m.optString("role") == "user") "" else m.optString("self_work_thread").take(128),
-        threadTitle = if (m.optString("role") == "user") "" else m.optString("thread_title").take(200))
+        threadTitle = if (m.optString("role") == "user") "" else m.optString("thread_title").take(200),
+        replySeq = m.optLong("reply_seq"), previousReplySeq = m.optLong("previous_reply_seq"),
+        openQuestion = m.optString("role") != "user" && m.optBoolean("open_question"),
+        // What RT Computer Use waits on the user for, on Rem's own lines only.
+        computerStep = if (m.optString("role") == "user") null else m.optJSONObject("computer_step")?.let {
+            RemComputerStep(it.optString("label").take(80), it.optString("step").take(600), it.optBoolean("open"), it.optString("note").take(200))
+        })
 
     /**
      * What a root message's replies hold: how many, which, the newest card of each task and the files, once each, each
@@ -423,6 +432,8 @@ data class DesktopOverview(val projects: List<Pair<String, String>>, val rem: Bo
                            val developerLog: Boolean = false,
                            /** The desktop answers `files.list` and `files.text` and takes `files.open`. */
                            val fileExplorer: Boolean = false,
+                           /** The desktop takes file streams ([FileStreams]). */
+                           val fileStreams: Boolean = false,
                            /** The desktop answers `browser.tabs` and takes `browser.open`. */
                            val browser: Boolean = false,
                            /** The desktop answers `kanban.board` and `selfwork.read` and takes their actions. */
@@ -475,7 +486,9 @@ data class DesktopOverview(val projects: List<Pair<String, String>>, val rem: Bo
                            /** RT Computer Use is on: the desktop answers `computer.status` and takes `computer.control`. */
                            val computerUse: Boolean = false,
                            /** The desktop takes RT Computer Use's live records ([ComputerLive]). */
-                           val computerLive: Boolean = false)
+                           val computerLive: Boolean = false, val phoneTools: Boolean = false,
+                           /** The desktop starts live voice from a phrase with the wake word this phone heard. */
+                           val computerWake: Boolean = false)
 /**
  * Rem's reply text added since the phone's last `rem.draft` read; [reset] means [text] is the whole draft. [attempt] numbers
  * Rem's model calls within a reply, so a later read can say which one the phone's text came from; an older desktop omits it.
@@ -499,7 +512,11 @@ data class RemWork(val taskId: String, val runId: String, val threadId: String, 
                    /** The run's state when the message was written; a finished one's update is a result (RemRich.taskResults). */
                    val state: String = "")
 /** A file on a Rem chat message: one the phone attached, or one the desktop offered to this phone. */
-data class RemFile(val id: String, val name: String, val size: Long)
+data class RemFile(val id: String, val name: String, val size: Long, /** Where a file Rem sent is read from, on a desktop with file streams. */
+                   val reply: Reply? = null) {
+    /** The [position]th file of the reply [message]. */
+    data class Reply(val message: String, val position: Int)
+}
 /**
  * A Rem chat message. [details], [suggestions], [meta] and [result] add to [body], which stays complete on its own:
  * the result card's report links are also in the body, so an older phone or desktop loses nothing.
@@ -551,7 +568,12 @@ data class RemMessage(val id: String, val role: String, val body: String, val cr
                        * On the first message of a self-work thread: its key, such as "objective:<id>", and the name self-work gave
                        * it ([threadTitle]). Blank on any other message or from an older desktop ([RemConversations.selfWorkLine]).
                        */
-                      val selfWorkThread: String = "", val threadTitle: String = "") {
+                      val selfWorkThread: String = "", val threadTitle: String = "",
+                      val replySeq: Long = 0, val previousReplySeq: Long = 0,
+                      /** Something waits on the user (an @You question or [computerStep]); it shows even while its group's replies are closed. */
+                      val openQuestion: Boolean = false,
+                      /** What only the user can do before RT Computer Use goes on; null on any other message or from an older desktop. */
+                      val computerStep: RemComputerStep? = null) {
     /** How the message's web images load (ChatMarkdown's images). */
     val imageMode get() = ChatImageMode.reply(loadWebImages)
 
@@ -633,6 +655,11 @@ data class RemMemories(val mode: String, val memories: List<RemMemory>, val time
 
     companion object { const val PAGE = "rem.memories:page" }
 }
+/**
+ * Under Rem's line about RT Computer Use's goal: [step], what only the user can do or what went wrong, named by [label].
+ * While [open], [RemHome.COMPUTER_CONTINUE] goes on with the same goal; afterwards [note] says what became of it.
+ */
+data class RemComputerStep(val label: String, val step: String, val open: Boolean, val note: String)
 /** The chat model and how long Rem took to reply. */
 data class RemMeta(val provider: String, val model: String, val seconds: Double?)
 data class RemChecks(val passed: Int, val failed: Int, val total: Int)
@@ -834,10 +861,16 @@ data class RemHome(val turnState: String, val provider: String, val model: Strin
                    val answering: String = "",
                    /** The desktop takes [SEND_TO], so the phone offers Send to… beside a routed message's note; an older one would refuse it. */
                    val sendTo: Boolean = false,
+                   /** The desktop takes file streams ([FileStreams]). */
+                   val fileStreams: Boolean = false,
                    /** Each Rem's fallback provider standing in now, or why its self-work stopped, for the banners above the chat. */
                    val providerFallbacks: List<RemFallbackItem> = emptyList(),
                    /** Name search and direct conversation reads, when the computer supports both. */
-                   val conversationSearch: Boolean = false) {
+                   val conversationSearch: Boolean = false,
+                   /** rem.history can read one conversation by its first message. */
+                   val conversationPages: Boolean = false,
+                   /** The desktop replaces this ID when it clears Rem's history. */
+                   val historyId: String = "") {
     /** Whether the user added Rems, so names and pictures show. */
     val severalRems get() = rems.size > 1
     /** Rem is reading and replying, or holding unread messages until you finish: either way its progress line shows. */
@@ -856,6 +889,8 @@ data class RemHome(val turnState: String, val provider: String, val model: Strin
         const val TAKE_BACK = "rem.take_back"
         /** Send to… beside a routed message's note, with the `message_id` and the `rem_id` that answers it instead. */
         const val SEND_TO = "rem.send_to"
+        /** Continue under what RT Computer Use waits for, with the `message_id`: its goal goes on where it stopped. */
+        const val COMPUTER_CONTINUE = "rem.computer_continue"
     }
 }
 /** One merged tool or thinking step from a worker's thoughts, as the desktop's thought list shows it. */

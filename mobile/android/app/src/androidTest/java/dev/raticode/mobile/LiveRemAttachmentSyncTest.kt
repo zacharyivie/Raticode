@@ -48,6 +48,9 @@ class LiveRemAttachmentSyncTest {
         hasAnyDescendant(hasContentDescription(name, substring = true) or hasText(name, substring = true))
     private fun scrollTo(name: String) = compose.onNodeWithTag("remMessages").performScrollToNode(tile(name))
 
+    private fun airplane(on: Boolean) = instrumentation.uiAutomation.executeShellCommand("cmd connectivity airplane-mode ${if (on) "enable" else "disable"}")
+        .use { android.os.ParcelFileDescriptor.AutoCloseInputStream(it).readBytes() }
+
     @Test fun attachmentsFromEitherDeviceShowOnThePhone() {
         val path = InstrumentationRegistry.getArguments().getString("attachmentSyncInvitationFile")
         assumeTrue("Requires a disposable fixture with --workspace --remote --desktop --desktop-attachments", path != null)
@@ -89,20 +92,18 @@ class LiveRemAttachmentSyncTest {
             compose.onNode(goneLine).assertTextContains("No longer available", substring = true)
             screenshot("desktop-files.png")
 
-            // 3. Offline, other files say to connect; a tap explains instead of failing.
+            // 3. Offline, files that were listed stay listed.
+            scrollTo("notes.txt")
+            waitFor("notes listed", client) { client.attachmentCopies[notes.id] != null }
             compose.runOnUiThread { client.disconnect() }
             waitFor("offline", client) { !client.connected }
             scrollTo("notes.txt")
-            compose.onNode(tile("notes.txt")).assert(hasAnyDescendant(hasText("Not connected")))
-            compose.onNode(hasClickAction() and hasContentDescription("notes.txt", substring = true)).performClick()
-            compose.onNode(hasText("Connect", substring = true) and hasText("notes.txt", substring = true)).assertExists()
-            compose.onNodeWithText("Close").performClick()
+            compose.onNode(tile("notes.txt")).assert(!hasAnyDescendant(hasText("Not connected")))
             compose.runOnUiThread { client.connect() }
             waitFor("online", client) { client.connected && client.attachmentFiles }
 
-            // 4. Online, a tap downloads the file and opens it.
+            // 4. Online, one tap opens it, with nothing to download first.
             scrollTo("notes.txt")
-            compose.onNode(tile("notes.txt")).assert(hasAnyDescendant(hasText("Tap to download")))
             compose.onNode(hasClickAction() and hasContentDescription("notes.txt", substring = true)).performClick()
             waitFor("text preview", client, 60_000) { compose.onAllNodesWithTag("textPreview").fetchSemanticsNodes().isNotEmpty() }
             waitFor("its words", client) { compose.onAllNodesWithText("Notes from the desktop window", substring = true).fetchSemanticsNodes().isNotEmpty() }
@@ -127,28 +128,36 @@ class LiveRemAttachmentSyncTest {
                 client.attachmentCopies[uploaded]?.let { id -> client.files.firstOrNull { it.id == id }?.state } == "available"
             }
             var fetched: ByteArray? = null
-            compose.runOnUiThread { client.readMedia(client.attachmentCopies[uploaded]!!) { fetched = it ?: ByteArray(0) } }
+            compose.runOnUiThread {
+                client.openMedia(client.attachmentCopies[uploaded]!!) { source ->
+                    Thread { fetched = source!!.use { ByteArray(it.size.toInt()).also { all -> var at = 0; while (at < all.size) at += it.readAt(at.toLong(), all, at, all.size - at) } } }.start()
+                }
+            }
             waitFor("read back", client) { fetched != null }
             assertEquals(FileMetadata.digest(bytes), FileMetadata.digest(fetched!!))
             assertEquals("phone-sent.txt", sent.attachments.single().name)
             waitFor("its preview", client) { compose.onAllNodesWithTag("textPreview").fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithContentDescription("Close").performClick()
 
-            // 6. The fetched copies survive a restart, so nothing is asked for again.
+            // 6. After a restart, what this phone has read shows again before the computer answers.
             val copies = client.attachmentCopies
+            airplane(true)
+            waitFor("cut off", client, 60_000) { !client.connected }
             compose.runOnUiThread { owners.clear() }
             compose.runOnUiThread { client = LiveClient(app); owners.put("sync", client); show(client) }
-            waitFor("copies restored", client) { client.attachmentCopies == copies && client.files.any { it.id == copies[picture.id] && it.state == "available" } }
-            compose.runOnUiThread { client.connect() }
-            waitFor("reconnected", client) { client.connected && client.desktopControl }
+            waitFor("desktop message again", client) { desk() != null }
             // The Rem page's strip of Rems also says "Rem"; this is the bottom bar's.
             compose.onAllNodes(hasContentDescription("Rem") and !hasTestTag("remStrip-rem")).onFirst().performClick()
-            waitFor("desktop message again", client) { desk() != null }
             scrollTo("desk.png")
-            waitFor("thumbnail again", client) { client.mediaPreviews[copies[picture.id]] is MediaPreview.Ready }
+            waitFor("thumbnail offline", client) { client.attachmentCopies[picture.id] == copies[picture.id] && client.mediaPreviews[copies[picture.id]] is MediaPreview.Ready }
+            assertFalse(client.connected)
+            airplane(false)
+            compose.runOnUiThread { client.connect() }
+            waitFor("reconnected", client) { client.connected && client.desktopControl }
             assertTrue(client.attachmentFetches[picture.id] == null)
             screenshot("after-restart.png")
         } finally {
+            airplane(false)
             CameraCaptures.cleanup(app.cacheDir, keepMillis = 0)
             compose.runOnUiThread { client.reset(); owners.clear() }
         }

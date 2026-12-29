@@ -1,8 +1,8 @@
 import { apiUrl } from "./api.js";
 import { ipcErrorMessage } from "./ipcError.js";
 import { spokenReply, voiceControl } from "./computerVoiceInstructions.js";
-import { muteCommands } from "./voiceMute.js";
-import { stripWakeWord } from "./wakeWord.js";
+import { spokenControls } from "./spokenControls.js";
+import { stripWakeWord, wakeWordLater } from "./wakeWord.js";
 
 // The desktop keeps the instruction queue (computer-instructions.cjs). Each
 // finished phrase becomes one queue update, sent in the order it was heard:
@@ -26,6 +26,8 @@ const STALE_MS = 120000;
 // [wakeWord]: the session was started by the wake word, and its audio starts with it.
 // It is taken off the front of the first phrase, so "Computer! Play some music" queues
 // "Play some music".
+// [checkWake]: the phone heard the wake word. A first phrase that has it only later ("my
+// computer is slow") wasn't said to Rem: live voice ends, or mutes again, and it goes nowhere.
 // [source] "phone": the paired phone's microphone feeds it; the bar says so.
 // [resume]: instructions left from a session that ended, queued again at the start.
 // [onEnd](message, cancelPending, unfinished, started): unfinished lists the instructions still
@@ -36,6 +38,9 @@ const STALE_MS = 120000;
 // only the wake word listener hears it. Phrases already on their way are dropped.
 // [spokenUnmute]() says whether "unmute" can be heard while muted (the wake word is on), for
 // the bar's hint.
+// [onHearing](words, interruption): talking to Rem, the words of a phrase that is probably
+// over, while the recognizer waits for the silence that ends it. Rem reads ahead for them;
+// nothing acts on them. Not for words the phone guard has yet to check.
 // [screen](words) → { allowed, detail }: checks each finished phrase before it reaches the
 // queue update or Rem (the phone guard's rules, for words heard from the phone). A phrase
 // it refuses ends live voice and goes nowhere.
@@ -50,13 +55,25 @@ const NOT_AN_ANSWER = {
   [PAUSED]: "Rem is paused. Say “continue” to give control back, or “Stop”.",
   [ASKING]: "Rem is waiting for your answer. Say “yes”, “no” or a choice, or answer on the bar.",
 };
+// The words stayed the same this long while still being heard: the phrase is probably over.
+// Shorter would read ahead for the start of a sentence at every breath.
+const READ_AHEAD_MS = 500;
 // Muted, "Computer" alone keeps listening this long for the phrase it starts.
 const WAKE_ONCE_MS = 8000;
 const NEEDS_CLICK = "This one needs a click on the bar. Say “no” to refuse it.";
+const CLICK_ONLY = "Choose on the bar how Rem asks for permission.";
+// The same for someone who talks through the phone and may not see either screen.
+const ON_PHONE = {
+  [PAUSED]: "Rem is paused. Say continue to give control back, or stop.",
+  [ASKING]: "Rem is waiting for your answer. Say yes, no or a choice.",
+  click: "Rem can't take a spoken yes for this one. Say no to refuse, or allow it on the phone's card or the computer.",
+  clickOnly: "This choice can't be made by voice. It needs a tap on the phone's card or a click on the computer.",
+};
 
 export function computerVoiceSession({
-  bridge, id, threadId, onChange, onUpdate, onMessage, onRem, onEnd, busy = () => false, wakeWord = "", source = "", screen = null,
+  bridge, id, threadId, onChange, onUpdate, onMessage, onRem, onEnd, busy = () => false, wakeWord = "", checkWake = false, source = "", screen = null,
   resume = [], talkToRem = false, onMute = () => {}, spokenUnmute = () => false,
+  onHearing = () => {},
 }) {
   let closed = false;
   // The desktop accepted the start: an ending after this stopped a session that ran.
@@ -80,6 +97,8 @@ export function computerVoiceSession({
   // Record-only guess: the partial words that stayed the same over one more decode, and
   // when. Nothing acts on it; the trace says whether the finished phrase matched it.
   let stableText = "";
+  // The words Rem was last told of while they were still being heard (onHearing).
+  let readFor = "";
   let stableAt = 0;
   // Talking to Rem: phrases sent and not yet answered, by marker, and the newest marker
   // whose reply reached the bar (an older reply never replaces a newer one).
@@ -188,7 +207,8 @@ export function computerVoiceSession({
 
   // [carry]: Continue on the ended session's banner may bring back what was left to do.
   // Not after a stop the queue couldn't apply or words the phone guard refused.
-  function end(message = "", cancelPending = false, carry = true) {
+  // [tellPhone]: false when the phone already knows the reason, because it's what left.
+  function end(message = "", cancelPending = false, carry = true, tellPhone = source === "phone") {
     if (closed) return;
     closed = true;
     clearTimeout(onceTimer);
@@ -196,7 +216,9 @@ export function computerVoiceSession({
     // An ending with a reason (the quiet timeout, an error) isn't the user's stop: Rem's goal
     // for RT Computer Use goes on without live voice. Stop, a stop word and words the phone
     // guard refused end it.
-    void update("stop", message && carry ? { lost: true } : undefined).catch(() => {});
+    // The phone gets the reason too: whoever talks through it may see neither screen.
+    const why = tellPhone && message ? { why: message, failed: !carry } : {};
+    void update("stop", message && (carry || tellPhone) ? { ...(carry ? { lost: true } : {}), ...why } : undefined).catch(() => {});
     onEnd(message, cancelPending, carry ? queue.instructions.map(item => item.text) : [], started);
   }
 
@@ -274,8 +296,10 @@ export function computerVoiceSession({
   // A phrase with a stop word Rem didn't get stops everything, as a failed queue update does.
   function askRem(words, stopWord, marker, trace) {
     let asked = false;
+    heardWords(words);
     // Takeovers and questions so far: Rem's early reads for these words carry it.
     const heardIn = interruption;
+    let phoneTurn;
     updates = updates.then(async () => {
       if (closed) return;
       if (screen) {
@@ -285,12 +309,13 @@ export function computerVoiceSession({
           stop(verdict?.detail || SCREEN_FAILED, false);
           return;
         }
+        phoneTurn = verdict.phone_turn;
       }
       // Started here, in order: Rem's chat sends its messages one at a time as called.
       asked = true;
       asking.set(marker, true);
       const sent = () => { trace.sent = now(); };
-      const reply = Promise.resolve().then(() => onRem?.(words, { onSent: sent, interruption: heardIn })).catch(() => false);
+      const reply = Promise.resolve().then(() => onRem?.(words, { onSent: sent, interruption: heardIn, ...(phoneTurn ? { phoneTurn } : {}) })).catch(() => false);
       answers = Promise.all([answers, reply.then(answer => answered(marker, answer, stopWord, words, trace))]);
     }).catch(error => end(ipcErrorMessage(error))).finally(() => {
       if (asked) return;
@@ -298,6 +323,11 @@ export function computerVoiceSession({
       showQueue();
     });
     return updates;
+  }
+
+  // The bar shows the newest phrase Rem has until Rem has answered every one.
+  function heardWords(words) {
+    if (words || !updating) report("heard", words);
   }
 
   // Rem's answer to the phrase [marker]: its reply, "" when none came in time, or false
@@ -331,6 +361,7 @@ export function computerVoiceSession({
       trace.reply = now();
       sendTrace(trace);
     }
+    heardWords("");
     showQueue();
     void wake();
   }
@@ -350,6 +381,7 @@ export function computerVoiceSession({
     // a turn that ends while they're still being checked must not quote them.
     if (!screen) heardSinceTurn.push(words);
     updating++;
+    heardWords(words);
     showQueue();
     updates = updates.then(async () => {
       if (closed) return;
@@ -397,6 +429,7 @@ export function computerVoiceSession({
       if (result && !result.instructions && result.reason) onChange({ missed: `Added as heard: ${result.reason}` });
     }).catch(error => end(ipcErrorMessage(error))).finally(() => {
       updating--;
+      heardWords("");
       showQueue();
       void wake();
     });
@@ -415,7 +448,9 @@ export function computerVoiceSession({
     const reply = spokenReply(words, { names });
     const state = await check("answer", { reply: reply || "", words });
     if (!state || state.answered) return;
-    onChange({ missed: state.needsClick ? NEEDS_CLICK : NOT_AN_ANSWER[asked] || NOT_AN_ANSWER[ASKING] });
+    onChange({ missed: state.clickOnly ? CLICK_ONLY : state.needsClick ? NEEDS_CLICK : NOT_AN_ANSWER[asked] || NOT_AN_ANSWER[ASKING] });
+    // This window's words reach nobody in another room: the phone's card shows them and says them.
+    if (source === "phone") report("failure", state.clickOnly ? ON_PHONE.clickOnly : state.needsClick ? ON_PHONE.click : ON_PHONE[asked] || ON_PHONE[ASKING]);
   }
 
   function workerMessage() {
@@ -494,17 +529,39 @@ export function computerVoiceSession({
     return true;
   }
 
-  // A phrase with "mute" or "unmute" in it: each part in the order it was said. Words said
-  // while muted go nowhere.
+  // A phrase with spoken controls in it (spokenControls.js): each part in the order it was
+  // said. Words said while muted go nowhere.
   function heardInOrder(parts, capturedAt) {
+    // Pausing and giving control back drop the words said before them on their way to the
+    // queue. The words around them in this phrase were said to be done, so they are sent
+    // once the desktop has done both: "Continue, then open Mail", "Open Mail. Pause."
+    const controlled = parts.some(part => part.pause || part.resume);
+    let landed = Promise.resolve();
+    const requests = [];
     let said = false;
     for (const part of parts) {
       if (closed) return;
       if (typeof part.muted === "boolean") setMuted(part.muted);
-      else if (!muted) {
+      else if (muted) continue;
+      else if (part.pause) {
+        const paused = pauseAloud();
+        landed = landed.then(() => paused);
+      } else if (part.resume) {
+        discardPhrase = false;
+        landed = landed.then(() => closed ? undefined : answerAloud("Resume"));
+      } else {
+        // "Yes, continue. Open Mail": the yes went with it.
+        if (controlled && spokenReply(part.words, { names })) continue;
         said = true;
-        act(part.words, part.words, part.words, true, capturedAt);
+        if (controlled) requests.push(part.words);
+        else act(part.words, part.words, part.words, true, capturedAt);
       }
+    }
+    if (requests.length) {
+      phraseOver();
+      void landed.then(() => {
+        for (const words of requests) if (!closed) void queueUpdate(words, Boolean(voiceControl(words, true, { names })?.stopWord));
+      });
     }
     if (!said && holding) release(holding);
     if (partial) {
@@ -513,15 +570,25 @@ export function computerVoiceSession({
     }
   }
 
-  function heard(text, phrase, capturedAt = revision, endpoint = false) {
+  // [pauses]: where the user paused in [phrase], as [offset, seconds] for each word said after
+  // a pause, or null when the recognizer gave no timings.
+  function heard(text, phrase, capturedAt = revision, endpoint = false, pauses = null) {
     if (closed) return;
     const final = Boolean(phrase || endpoint);
     const once = final && wakeOnce;
     if (once) wakeOnce = false;
     if (wakeWord) {
       const said = phrase;
+      if (checkWake && final && wakeWordLater(phrase || text, wakeWord)) {
+        if (!once) return end(`“${wakeWord}” was said in the middle of a sentence, so live voice stopped. Start with it to talk to Rem.`);
+        wakeWord = "";
+        partial = "";
+        onChange({ partial: "" });
+        return setMuted(true);
+      }
       text = stripWakeWord(text, wakeWord);
       phrase = phrase && stripWakeWord(phrase, wakeWord);
+      pauses = pauses && pauses.map(([offset, seconds]) => [offset - (said.length - phrase.length), seconds]).filter(([offset]) => offset > 0);
       if (final) wakeWord = "";
       // Only the wake word was said in that phrase: there's nothing to do yet.
       if (said && !phrase.trim()) {
@@ -537,31 +604,55 @@ export function computerVoiceSession({
       }
     }
     const words = (phrase || text).trim();
-    if (voiceControl(words, final, { names })?.stop || (phrase && text && voiceControl(text, false, { names })?.stop)) return stop();
-    const parts = final && words ? muteCommands(words, { names }) : null;
+    // "Stop" acts on the words still being spoken. What was said just before it in the same
+    // phrase isn't done, and the notice says so.
+    const control = voiceControl(words, final, { names, pauses });
+    if (control?.stop) return control.unsent ? stop(`Stopped. Rem didn't get ${quoted(control.unsent)}.`, false) : stop();
+    if (phrase && text && voiceControl(text, false, { names })?.stop) return stop();
+    const fresh = capturedAt === revision;
+    // "Continue" on its own answers the pause as any other answer does (act).
+    const resume = fresh && blocked === PAUSED && !spokenReply(words, { names });
+    const parts = final && words ? spokenControls(words, { names, pauses, pause: fresh && !blocked, resume }) : null;
     if (parts) heardInOrder(parts, capturedAt);
-    else if (!muted && final && !blocked && capturedAt === revision && voiceControl(words, true, { names })?.pause) pauseAloud();
-    else if (!muted) act(text, phrase, words, final, capturedAt);
+    else if (!muted) act(text, phrase, words, final, capturedAt, control);
     else if (partial) {
       partial = "";
       onChange({ partial: "" });
     }
-    // The wake word's one phrase is done and it didn't say "unmute": muted again.
-    if (once && !parts) setMuted(true);
+    // The wake word's one phrase is done and it didn't say "mute" or "unmute": muted again.
+    if (once && !parts?.some(part => "muted" in part)) setMuted(true);
   }
 
   // "Pause": Rem pauses, as with Pause on the bar, and the words go nowhere else. The desktop
   // pauses before the input held while it was said is let go.
   function pauseAloud() {
-    report("pause");
+    const paused = check("pause");
     partial = "";
     idleTurns = 0;
     onChange({ partial: "", missed: "" });
     if (holding) release(holding);
+    return paused;
   }
 
-  function act(text, phrase, words, final, capturedAt) {
-    const control = voiceControl(words, final, { names });
+  // Only words for Rem: "…, then mute" is told apart from them, as in the finished phrase.
+  function readAhead(text) {
+    readFor = text;
+    if (!talkToRem || screen) return;
+    const parts = spokenControls(text, { names }) || [{ words: text }];
+    const requests = parts.filter(part => part.words);
+    if (requests.length === 1) onHearing(requests[0].words, interruption);
+  }
+
+  // The phrase being heard is finished: the next words start a new one.
+  function phraseOver() {
+    heardAt = changedAt = stableAt = 0;
+    stableText = readFor = "";
+    partial = "";
+    idleTurns = 0;
+    phrases++;
+  }
+
+  function act(text, phrase, words, final, capturedAt, control = voiceControl(words, final, { names })) {
     // Only a boundary from the current capture period can clear the discard.
     const stale = capturedAt !== revision;
     // Words said after Rem started waiting on the user answer it; they never join the queue.
@@ -593,6 +684,7 @@ export function computerVoiceSession({
         stableText = text;
         stableAt = at;
       }
+      if (text && readFor !== text && at - changedAt >= READ_AHEAD_MS) readAhead(text);
       return;
     }
     if (!heardAt) heardAt = at;
@@ -608,11 +700,7 @@ export function computerVoiceSession({
       trace.guess = guessKey(stableText) === guessKey(words) ? "match" : "changed";
       trace.guessLead = Math.round(at - stableAt);
     } else trace.guess = "none";
-    heardAt = changedAt = stableAt = 0;
-    stableText = "";
-    partial = "";
-    idleTurns = 0;
-    phrases++;
+    phraseOver();
     if (holding && holdPhrase === phrases - 1) trace.hold = holdSoft ? "soft" : "hard";
     // The finished phrase has no control word left: a soft hold made for it is let go.
     if (holding && holdSoft && holdPhrase === phrases - 1 && !control) release(holding, "no-control-word");
@@ -719,7 +807,7 @@ export async function screenPhonePhrase(text) {
     });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) return { allowed: false, detail: SCREEN_FAILED };
-    return { allowed: payload.allowed === true, detail: typeof payload.detail === "string" ? payload.detail : "" };
+    return { allowed: payload.allowed === true, ...(typeof payload.phone_turn === "string" && payload.allowed === true ? { phone_turn: payload.phone_turn } : {}), detail: typeof payload.detail === "string" ? payload.detail : "" };
   } catch {
     return { allowed: false, detail: SCREEN_FAILED };
   }

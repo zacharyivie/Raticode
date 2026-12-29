@@ -11906,6 +11906,32 @@ test("on Linux a background notice passes no tag to the system, and a repeated t
   }
 });
 
+test("in the desktop app on Linux a background notice's body is escaped, so a page's title can't add a link to it", async () => {
+  const backgroundNotices = await viteServer.ssrLoadModule("/src/lib/backgroundNotices.js");
+  const dom = await mountReact(React.createElement("div"), createFetchMock([]));
+  const notices = fakeNotifications();
+  document.hasFocus = () => false;
+  const desktop = window.goferDesktop;
+  const linux = { userAgent: "Mozilla/5.0 (X11; Linux x86_64) Raticode Electron/45", platform: "Linux x86_64" };
+  const show = (userAgent, body = '<a href="https://evil.example">Sign in</a> & go') => {
+    Object.defineProperty(globalThis, "navigator", { configurable: true, writable: true, value: userAgent });
+    return backgroundNotices.showBackgroundNotice({ title: "Rem needs your approval", body, kind: "approval" }).options.body;
+  };
+  try {
+    backgroundNotices.setBackgroundNotices(true);
+    window.goferDesktop = {};
+    assert.equal(show(linux), "&lt;a href=\"https://evil.example\"&gt;Sign in&lt;/a&gt; &amp; go");
+    // Windows shows it as plain text, and a browser on Linux escapes it itself.
+    assert.equal(show({ userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", platform: "Win32" }, "a < b"), "a < b");
+    window.goferDesktop = undefined;
+    assert.equal(show(linux, "a < b"), "a < b");
+  } finally {
+    window.goferDesktop = desktop;
+    notices.restore();
+    await dom.unmount();
+  }
+});
+
 test("each background notice shown writes one app-log line naming its kind, never its title or body", async () => {
   const backgroundNotices = await viteServer.ssrLoadModule("/src/lib/backgroundNotices.js");
   const logged = [];
@@ -18251,6 +18277,85 @@ test("Stage all on three files sends one bridge call, not three", async () => {
   } finally { await dom.unmount(); }
 });
 
+// A project can hold thousands of changes, such as a folder of exports nobody committed.
+// Drawing the sidebar used to read all of them once per row, which froze the window.
+async function mountManyChanges(count) {
+  const reads = { paths: 0 };
+  const entries = Array.from({ length: count }, (_, index) => {
+    const name = index ? `exports/note-${String(index).padStart(5, "0")}.md` : "file-000.txt";
+    return { get path() { reads.paths += 1; return name; }, status: index ? "U" : "M", indexStatus: index ? "?" : " ", worktreeStatus: index ? "?" : "M", staged: false, unstaged: true };
+  });
+  const snapshot = { active: true, branch: "main", branches: ["main"], entries };
+  const workspace = {
+    trustProjectRoot: async () => {},
+    listDirectory: async () => ({ entries: [
+      { name: "exports", path: "/workspace/project/exports", isDirectory: true, isFile: false },
+      { name: "quiet", path: "/workspace/project/quiet", isDirectory: true, isFile: false },
+      ...Array.from({ length: 100 }, (_, index) => ({ name: `file-${String(index).padStart(3, "0")}.txt`, path: `/workspace/project/file-${String(index).padStart(3, "0")}.txt`, isDirectory: false, isFile: true })),
+    ] }),
+    gitStatus: async () => snapshot,
+    gitHistory: async () => ({ active: true, commits: [] }),
+    gitWorktrees: async () => ({ active: true, worktrees: [] }),
+  };
+  const dom = await mountReact(React.createElement(codeFileExplorerModule.default, { workflow: { projectRoot: "/workspace/project" } }), createFetchMock([]), { desktop: { workspace } });
+  await dom.flush();
+  return { dom, reads };
+}
+
+test("drawing the file tree again doesn't read every Git change for every row", async () => {
+  const { dom, reads } = await mountManyChanges(1000);
+  try {
+    const rows = () => allElements(dom.container).filter((node) => node.getAttribute?.("role") === "treeitem" && node.getAttribute("data-path") !== "/workspace/project");
+    assert.equal(rows().length, 102);
+    const mark = (name) => allElements(rows().find((node) => node.getAttribute("data-path").endsWith(`/${name}`))).map((node) => node.getAttribute?.("aria-label")).find(Boolean) || "";
+    assert.equal(mark("exports"), "exports contains source control changes");
+    assert.equal(mark("quiet"), "");
+    assert.equal(mark("file-000.txt"), "file-000.txt: Modified");
+    assert.equal(mark("file-001.txt"), "");
+    reads.paths = 0;
+    // Selecting a row draws the tree again.
+    await dom.click(rows().find((node) => node.getAttribute("data-path").endsWith("/file-050.txt")));
+    assert.ok(reads.paths <= 1000, `read ${reads.paths} change paths to select one row`);
+  } finally { await dom.unmount(); }
+});
+
+test("Changes draws only the rows near the visible part of a long list", async () => {
+  const observers = [];
+  const { dom } = await mountManyChanges(1000);
+  const scrollTo = (block, isIntersecting, height = 2400) => React.act(async () => {
+    const observer = observers.at(-1);
+    observer.callback([{ target: observer.targets[block], isIntersecting, boundingClientRect: { height } }]);
+  });
+  const row = (index) => allElements(dom.container).find((node) => node.getAttribute?.("aria-label") === `Stage exports/note-${String(index).padStart(5, "0")}.md`);
+  globalThis.IntersectionObserver = class {
+    constructor(callback, options) { this.callback = callback; this.options = options; this.targets = []; observers.push(this); }
+    observe(target) { this.targets.push(target); }
+    disconnect() {}
+  };
+  try {
+    await dom.click(dom.byLabel("Source control")); await showSourceChanges(dom);
+    await dom.flush();
+    const drawn = () => allElements(dom.container).filter((node) => String(node.getAttribute?.("class") || node.className || "").includes("scm-file")).length;
+    assert.ok(dom.byText("Unstaged · 1000"), "the heading counts every change");
+    assert.equal(drawn(), 100);
+    assert.equal(observers.at(-1).targets.length, 20, "every block of 50 is watched");
+    assert.equal(observers.at(-1).targets[19].style.height, "150rem", "a block not drawn keeps its rows' space");
+    assert.ok(!row(960));
+    await scrollTo(19, true);
+    assert.ok(row(960));
+    await scrollTo(0, false);
+    assert.equal(drawn(), 100);
+    await scrollTo(19, false, 0);
+    assert.ok(row(960), "hiding the panel keeps the rows it was showing");
+    await dom.focus(row(960));
+    await scrollTo(19, false);
+    assert.ok(row(960), "scrolling away from the focused button keeps it");
+    await dom.blur(row(960));
+    await scrollTo(19, false);
+    assert.ok(!row(960));
+  } finally { delete globalThis.IntersectionObserver; await dom.unmount(); }
+});
+
 test("project search finds literal matches and respects ignored files and symlinks", async () => {
   const { searchProject } = require("../../electron/project-search.cjs");
   const runGit = require("node:util").promisify(require("node:child_process").execFile);
@@ -23338,13 +23443,6 @@ test("explorer ancestry preserves POSIX case and accepts Windows variants", () =
   assert.deepEqual(codeFileExplorerModule.workspaceAncestorPaths("/", "/src/file.py"), ["/", "/src"]);
 });
 
-test("Git changes do not hide distinct POSIX filenames with different case", () => {
-  const entries = [{ name: "File.py", path: "/repo/File.py", isFile: true }];
-  const changes = [{ path: "file.py", status: "?" }];
-  assert.equal(codeFileExplorerModule.directoryEntriesWithGitChanges("/repo", "/repo", entries, changes).length, 2);
-  assert.equal(codeFileExplorerModule.directoryEntriesWithGitChanges("C:/repo", "C:/repo", entries, changes).length, 1);
-});
-
 test("Windows workflow sidebar renders discovered workflows for an equivalent selected root", () => {
   const workflow = workflowFixture({ id: "windows-sidebar", name: "Windows workflow" });
   workflow.projectRoot = "C:\\Users\\Alice\\repo";
@@ -23364,16 +23462,6 @@ test("project discovery exposes the backend-resolved root even without workflows
   assert.deepEqual(await appModule.discoverProjectWorkflows("C:/alias/../Repo", { onResolvedRoot: root => { resolved = root; } }), []);
   assert.equal(resolved, "C:\\Repo");
 });
-
-test("Git status decoration follows Windows identity and POSIX case", () => {
-  const statuses = [{ path: "Src/File.py", status: "M" }];
-  assert.equal(codeFileExplorerModule.sourceControlStatusForPath("C:/Repo", "c:\\repo\\src\\file.py", statuses), "M");
-  assert.equal(codeFileExplorerModule.sourceControlStatusForPath("/Repo", "/Repo/src/file.py", statuses), "");
-  assert.equal(codeFileExplorerModule.sourceControlStatusForPath("C:/Repo", "c:/repo/src", statuses, true), "changed");
-  const entries = codeFileExplorerModule.directoryEntriesWithGitChanges("C:/Repo", "c:\\repo\\src", [], statuses);
-  assert.equal(entries[0].name, "File.py");
-});
-
 
 test("active threads are clickable before Git resolves and metadata reads follow pagination", async () => {
   const all = Array.from({ length: 120 }, (_, i) => ({ id: `fast-${i}`, title: `Fast thread ${i}`, updatedAt: new Date(Date.now() - i * 1000).toISOString(), projectRoot: "/repo", projectBranch: "main" }));
@@ -24702,6 +24790,164 @@ test("muted live voice outlasts the wake word's microphone going away through a 
     assert.ok(mic.opened.every(id => id.exact === "kvm-mic"), JSON.stringify(mic.opened));
   } finally {
     delete window.AudioContext;
+    await dom.unmount();
+  }
+});
+
+// The relay's stop when the phone's connection drops says so. Before, it looked like the
+// user pressing Stop, which ended what Rem was asked to do.
+test("a phone whose connection drops ends its live voice but not Rem's work, and Stop on the phone still ends both", async () => {
+  const calls = [];
+  let voiceQueue, toWindow;
+  const desktop = {
+    features: { get: async () => ({ "computer-use": true }) },
+    computerVoice: {
+      async update(action, id, threadId, interruption, message) {
+        calls.push({ action, message });
+        if (action === "start") voiceQueue = fakeVoiceQueue();
+        return voiceQueue(action, id, message);
+      },
+      onState() { return () => {}; },
+      onPhone(fn) { toWindow = fn; return () => { toWindow = null; }; },
+      phoneReady: async () => {},
+    },
+  };
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/workflows", workflowsPayload([])),
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+    jsonResponse("/api/provider/capabilities", { providers: [
+      { id: "codex", displayName: "Codex", available: true, discoveryStatus: "ready", models: [{ id: "visual" }] },
+    ] }),
+    (url) => {
+      if (url === "/api/chat/transcribe/prepare") return { ok: true, json: async () => ({ ready: true, engine: "offline", loadMs: 0 }) };
+      if (url === "/api/chat/transcribe/start") return { ok: true, status: 201, json: async () => ({ sessionId: "s1" }) };
+      if (url === "/api/chat/transcribe/cancel") return { ok: true, json: async () => ({ cancelled: true }) };
+      return null;
+    },
+  ]);
+  const storage = { [settingsModule.SETTINGS_STORAGE_KEY]: JSON.stringify({
+    plugins: { enabled: EXPERIMENTAL_PLUGINS_ON }, layout: { assistantPaneContent: "rem" },
+    assistant: { provider: "codex", model: "visual", resources: { computer: true, shell: false, browser: true } },
+  }) };
+  const dom = await mountReact(React.createElement(appModule.default), fetchMock, { desktop, storage });
+  const until = async check => {
+    for (const end = Date.now() + 5000; !check() && Date.now() < end;) { await dom.wait(20); await dom.flush(); }
+    return check();
+  };
+  const stops = () => calls.filter(call => call.action === "stop").map(call => call.message);
+  try {
+    for (const [event, sent] of [[{ event: "stop", lost: true }, { lost: true }], [{ event: "stop" }, undefined]]) {
+      calls.length = 0;
+      assert.ok(await until(() => toWindow), "the window listens for the phone");
+      await React.act(async () => { toWindow({ event: "start" }); });
+      assert.ok(await until(() => calls.some(call => call.action === "start")), "live voice started");
+      await dom.wait(50); await dom.flush();
+      await React.act(async () => { toWindow(event); });
+      assert.ok(await until(() => stops().length), "live voice ended");
+      assert.deepEqual(stops(), [sent]);
+      assert.equal(/Your phone disconnected\./.test(dom.text()), Boolean(sent), dom.text().slice(0, 400));
+      await dom.wait(50); await dom.flush();
+    }
+  } finally {
+    await dom.unmount();
+  }
+});
+
+// The phone hears the wake word itself and streams the phrase from its start: the words after
+// the wake word are a message in Rem's chat, as when it's said at the computer.
+test("a wake word heard by the phone becomes a message in Rem's chat, and unmutes the phone's live voice for one phrase", async () => {
+  const remStore = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  remStore.resetRemHomeStore();
+  const calls = [], startBodies = [], ready = [];
+  let session = 0, listener, toWindow;
+  const livePhrases = ["Computer, open my email", "Computer, what's next?"];
+  const heardBy = new Map();
+  let voiceQueue = fakeVoiceQueue();
+  const desktop = {
+    features: { get: async () => ({ "computer-use": true }) },
+    computerVoice: {
+      async update(action, id, threadId, interruption, message) {
+        calls.push({ action, id, message });
+        if (action === "start") voiceQueue = fakeVoiceQueue();
+        return voiceQueue(action, id, message);
+      },
+      onState(fn) { listener = fn; return () => { listener = null; }; },
+      onPhone(fn) { toWindow = fn; return () => { toWindow = null; }; },
+      phoneReady: async state => { ready.push(state); },
+    },
+  };
+  const rem = fakeRemHandsOver({ session: () => calls.filter(call => call.action === "start").at(-1)?.id, queue: () => voiceQueue, notify: () => listener });
+  const screened = [];
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/workflows", workflowsPayload([])),
+    rem,
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+    jsonResponse("/api/provider/capabilities", { providers: [
+      { id: "codex", displayName: "Codex", available: true, discoveryStatus: "ready", models: [{ id: "visual" }] },
+    ] }),
+    (url, options) => {
+      if (url === "/api/computer/phone-phrase") {
+        screened.push(JSON.parse(options.body).text);
+        return { ok: true, json: async () => ({ allowed: true }) };
+      }
+      if (url === "/api/chat/transcribe/prepare") return { ok: true, json: async () => ({ ready: true, engine: "offline", loadMs: 0 }) };
+      if (url === "/api/chat/transcribe/start") {
+        startBodies.push(JSON.parse(options.body));
+        return { ok: true, status: 201, json: async () => ({ sessionId: `s${++session}` }) };
+      }
+      if (url === "/api/chat/transcribe/cancel") return { ok: true, json: async () => ({ cancelled: true }) };
+      if (url === "/api/chat/transcribe/chunk") {
+        const { sessionId } = JSON.parse(options.body);
+        // Each recognizer session hears its phrase once.
+        const phrase = heardBy.has(sessionId) ? "" : livePhrases.shift() || "";
+        heardBy.set(sessionId, phrase);
+        return { ok: true, json: async () => ({ text: "", phrase }) };
+      }
+      if (url !== "/api/chat/stream") return null;
+      return streamResponse([JSON.stringify({ type: "final", message: { body: "Done." } }) + "\n"])(url);
+    },
+  ]);
+  const storage = { [settingsModule.SETTINGS_STORAGE_KEY]: JSON.stringify({
+    plugins: { enabled: EXPERIMENTAL_PLUGINS_ON }, layout: { assistantPaneContent: "rem" },
+    assistant: { provider: "codex", model: "visual", computerWakeWordOn: true, computerWakeWord: "Computer",
+      resources: { computer: true, shell: false, browser: true } },
+  }) };
+  const dom = await mountReact(React.createElement(appModule.default), fetchMock, { desktop, storage });
+  const until = async check => {
+    for (const end = Date.now() + 5000; !check() && Date.now() < end;) { await dom.wait(20); await dom.flush(); }
+    return check();
+  };
+  const loud = Buffer.alloc(3200, Buffer.from([0, 64, 0, 192])).toString("base64url");
+  // The phone's sound comes in pieces of 100 ms until the recognizer heard its phrase.
+  const speak = async done => {
+    for (let piece = 0; piece < 40 && !done(); piece++) {
+      await React.act(async () => { toWindow({ event: "audio", stream: "p1", purpose: "voice", data: loud }); });
+      await dom.wait(20); await dom.flush();
+    }
+    return until(done);
+  };
+  try {
+    assert.ok(await until(() => ready.at(-1)?.canStart && ready.at(-1).wakeWord === "Computer"), JSON.stringify(ready.at(-1)));
+    await React.act(async () => { toWindow({ event: "start", wake: true }); });
+    assert.ok(await speak(() => rem.said.length === 1), "the phrase is in Rem's chat");
+    assert.equal(rem.said[0].body, "open my email");
+    assert.equal(rem.said[0].voice, true);
+    assert.deepEqual(screened, ["open my email"], "the phone guard checked it first");
+    assert.deepEqual(startBodies[0], { listenFor: ["Computer"] });
+    assert.equal(calls.find(call => call.action === "start").message.source, "phone");
+
+    // Muted by voice or on the bar: the phone stops sending and hears the wake word itself again.
+    const live = calls.find(call => call.action === "start").id;
+    await React.act(() => listener({ id: live, active: true, muteRequest: true }));
+    const mutes = () => calls.filter(call => call.action === "mute").map(call => call.message.muted);
+    assert.ok(await until(() => mutes().at(-1) === true));
+    assert.equal(calls.filter(call => call.action === "mute").at(-1).message.spoken, true, "the bar says “unmute” is heard");
+    await React.act(async () => { toWindow({ event: "start", wake: true }); });
+    assert.ok(await speak(() => rem.said.length === 2), "the next phrase came through");
+    assert.equal(rem.said[1].body, "what's next?");
+    assert.ok(await until(() => mutes().at(-1) === true), "and live voice is muted again");
+    assert.equal(calls.filter(call => call.action === "start").length, 1, "in the same live voice session");
+  } finally {
     await dom.unmount();
   }
 });
@@ -29459,6 +29705,7 @@ test("An added Rem's settings pane picks its provider, model and effort in the t
 });
 
 test("Settings › Rem folds into labeled groups with a short default view, keeps only settings for every Rem and points each Rem's own to the Rem plugin", async () => {
+  const changes = [];
   const rem = (id, name, fields = {}) => ({ id, name, picture: id === "rem" ? "rem" : "teal", default: id === "rem", instructions: "", projects: [], max_threads: 2,
     self_work: { enabled: false, auto_pull_backlog: false }, config: {}, running: 0, ...fields });
   const listing = { revision: 2, defaults: {}, projects: [{ root: "/work/app", name: "app", rems: ["Rem"] }], pictures: ["teal", "amber"], accounts: [], providers: [], former: {},
@@ -29470,7 +29717,7 @@ test("Settings › Rem folds into labeled groups with a short default view, keep
   ]);
   const dom = await mountReact(React.createElement(settingsPopoverModule.default, {
     open: true, initialCategory: "assistant", settings: settingsModule.normalizeAppSettings({ assistant: { commandSlotsEnabled: true } }),
-    onChange() {}, onClose() {}, onResetAll() {},
+    onChange(key, value) { changes.push([key, value]); }, onClose() {}, onResetAll() {},
   }), fetchMock);
   const all = () => allElements(dom.container);
   const isGroup = node => node.tagName === "SECTION" && Boolean(node.getAttribute?.("data-settings-group"));
@@ -29509,12 +29756,24 @@ test("Settings › Rem folds into labeled groups with a short default view, keep
     // Every setting Settings › Rem had is still here, in its group.
     const where = {
       models: ["provider", "chatProvider", "providerAccounts"],
-      chat: ["defaultScope", "resources", "autoHideThoughts", "avatar", "avatarAnimation"],
+      chat: ["defaultScope", "resources", "runningTaskUpdates", "autoHideThoughts", "avatar", "avatarAnimation"],
       advanced: ["commandSlots", "testSlots", "buildSlots", "browserSlots", "workerLimit"],
     };
     for (const [id, keys] of Object.entries(where)) for (const key of keys) assert.equal(groupOf(row(key)), id, `${key} is under ${id}`);
     for (const [label, id] of [["Tidy voice messages", "chat"], ["Commit message provider", "commits"], ["Auto commit changes", "commits"], ["Land finished work automatically", "commits"]]) {
       assert.equal(groupOf(labelled(label)[0]), id, `${label} is under ${id}`);
+    }
+    const frequency = row("runningTaskUpdates");
+    assert.match(textOf(frequency), /When should Rem update you on a running task\?/);
+    const select = allElements(frequency).find(node => node.tagName === "SELECT");
+    assert.deepEqual(allElements(select).filter(node => node.tagName === "OPTION").map(node => textOf(node)),
+      ["When something important happens", "Once per hour", "Only when stuck", "never"]);
+    assert.equal(reactProps(select).value, "important");
+    for (const value of ["hourly", "stuck", "never", "important"]) {
+      await dom.change(select, value);
+      assert.deepEqual(changes.at(-1), ["assistant.runningTaskUpdates", value]);
+      const saved = settingsModule.normalizeAppSettings({ assistant: { runningTaskUpdates: value } });
+      assert.equal(saved.assistant.runningTaskUpdates, value);
     }
     assert.equal(labelled("Pull backlog tickets").length, 0);
 
@@ -35902,6 +36161,51 @@ function withChatJumps(scrolled) {
   };
 }
 
+test("Rem shows a waiting clock in the conversation and its replies until the task starts", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  const at = new Date().toISOString();
+  const work = { task_id: "bell", title: "Add the notification bell", type: "develop", state: "waiting", run_id: "", thread_id: "" };
+  const messages = [
+    { id: "ask", role: "user", body: "Add a notification bell.", created_at: at, replies: { count: 1, ids: ["reply-ask"], tasks: [work] } },
+    { id: "reply-ask", role: "rem", body: "I'll take care of it.", created_at: at, reply_root: "ask", work },
+  ];
+  let task = { id: "bell", title: work.title, type: work.type, schedule: { kind: "once" }, dependency: { state: "waiting" } };
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/rem/conversation", { conversation: { id: "rem", turn_state: "idle" }, messages }),
+    url => url === "/api/rem/tasks" ? { ok: true, json: async () => ({ tasks: [task] }) } : null,
+  ]);
+  const dom = await mountReact(React.createElement(workspace.default), fetchMock);
+  try {
+    const log = () => dom.byLabel("Conversation with Rem");
+    const clocks = () => allElements(log()).filter(node => node.getAttribute("class")?.includes("lucide-clock-3"));
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    assert.equal(clocks().length, 1);
+    await dom.click(dom.ancestor(dom.byText("1 reply"), "BUTTON"));
+    await dom.flush();
+    assert.equal(clocks().length, 2);
+    assert.match(textOf(log()), /Add the notification bellDevelop · Waiting for another task/);
+    assert.doesNotMatch(textOf(log()), /Thread starting|Open thread/);
+
+    task = { ...task, dependency: { state: "held" } };
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    assert.equal(clocks().length, 0);
+    assert.match(textOf(log()), /Develop · On hold/);
+    task = { ...task, dependency: null, active_run: { id: "first", state: "executing", thread_id: "worker" } };
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    assert.match(textOf(log()), /Develop · WorkingOpen thread/);
+    assert.doesNotMatch(textOf(log()), /On hold|Waiting for another task/);
+  } finally {
+    await dom.unmount();
+    store.resetRemHomeStore();
+  }
+});
+
 test("Replies fold under the message they reply to, which shows its tasks and files and moves down when answered", async () => {
   const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
   const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
@@ -35993,6 +36297,243 @@ test("Replies fold under the message they reply to, which shows its tasks and fi
     await dom.unmount();
     store.resetRemHomeStore();
     restore();
+  }
+});
+
+test("Rem keeps drafts, files and quotes separate in the main chat and two conversations, restores only text and clears the right drafts", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+  const pane = await viteServer.ssrLoadModule("/src/components/RemConversations.jsx");
+  const composer = await viteServer.ssrLoadModule("/src/lib/remComposer.js");
+  const drafts = await viteServer.ssrLoadModule("/src/lib/chatDrafts.js");
+  const screens = await viteServer.ssrLoadModule("/src/lib/screenContext.js");
+  const server = remChatServer(5, 5);
+  for (const index of [0, 2]) {
+    const root = server.stored[index], reply = server.stored[index + 1];
+    root.replies = { count: 1, ids: [reply.id], tasks: [], files: [] };
+    reply.reply_root = root.id;
+  }
+  const fetchMock = createFetchMock([
+    (url) => url === "/api/rem/conversation" ? { ok: true, json: async () => ({
+      conversation: { id: server.conversationId, turn_state: "idle" }, messages: server.stored,
+      conversation_threads: [{ id: "m2", title: "Meeting", started_by: "user", replies: 1, updated_at: server.stored[3].created_at }],
+    }) } : null,
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+    jsonResponse("/api/rem/messages", { accepted: true }, { method: "POST" }),
+    jsonResponse("/api/rem/reset", { conversation: { id: "fresh", turn_state: "idle" }, removed_thread_ids: [] }, { method: "POST" }),
+  ]);
+  const key = "raticode.chatDrafts.v1";
+  const saved = () => { drafts.flushChatDrafts(); return window.localStorage.getItem(key); };
+  let dom;
+  const mount = async value => {
+    store.resetRemHomeStore();
+    composer.resetRemComposer();
+    store.setRemHomeContext(null);
+    dom = await mountReact(React.createElement(React.Fragment, null, React.createElement(workspace.default),
+      React.createElement(pane.default, { onShowThreads: () => {} })), fetchMock, { storage: { [key]: value } });
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+  };
+  const find = (parent, attribute, value) => allElements(parent).find(node => node.getAttribute?.(attribute) === value);
+  const open = id => dom.click(allElements(find(dom.container, "data-root", id)).find(node => node.tagName === "BUTTON" && textOf(node) === "Open conversation"));
+  const back = () => dom.click(dom.byLabel("Back to all conversations"));
+  const box = () => find(dom.container, "class", "rem-composer");
+  const input = () => allElements(box()).find(node => node.tagName === "TEXTAREA");
+  const write = async (name, message) => {
+    const row = find(dom.byLabel(name === "main" ? "Conversation with Rem" : "Messages in this conversation"), "data-message-id", message);
+    await dom.click(find(row, "aria-label", "Reply to this message"));
+    await dom.change(input(), `Draft for ${name}`);
+    await dom.pointer(find(dom.container, "class", "rem-convo"), "onDrop", { dataTransfer: { files: [new File(["notes"], `${name}.txt`)] } });
+    await React.act(() => composer.setRemScreen(screens.screenFromCapture({ name, data: new Uint8Array([1]) })));
+  };
+  const check = (name = "", quote = "") => {
+    assert.equal(input().value, name ? `Draft for ${name}` : "");
+    const labels = allElements(box()).map(node => node.getAttribute?.("aria-label")).filter(label => label?.startsWith("Remove "));
+    assert.deepEqual(labels.sort(), quote ? [`Remove Screen - ${name}.png`, `Remove ${name}.txt`] : []);
+    const preview = find(box(), "class", "rem-quote-text");
+    assert.equal(preview ? textOf(preview) : "", quote);
+  };
+  try {
+    await mount(JSON.stringify([["thread:m0", "Keep this thread"]]));
+    await write("main", "m4");
+    await open("m0");
+    check();
+    await write("first", "m1");
+    await back();
+    check("main", "Message 4");
+    await open("m2");
+    check();
+    await write("second", "m3");
+    await back();
+    await open("m0");
+    check("first", "Message 1");
+    await back();
+    await open("m2");
+    check("second", "Message 3");
+
+    // Read Meeting in the pane, then work in a different conversation. Both
+    // conversations and the main chat already have files, screenshots and quotes.
+    await back();
+    await dom.click(find(dom.byLabel("Conversations"), "title", "Meeting"));
+    await open("m0");
+    check("first", "Message 1");
+    await dom.click(find(dom.byLabel("Conversations"), "class", "rem-conversation-reply-all"));
+    check("second", "Message 2");
+    assert.equal(document.activeElement, input());
+    assert.ok(find(dom.byLabel("Messages in this conversation"), "data-message-id", "m2"));
+    await back();
+    check("main", "Message 4");
+    await dom.click(find(dom.byLabel("Conversations"), "aria-label", "Reply to Rem's message"));
+    check("second", "Message 3");
+    assert.equal(document.activeElement, input());
+    await back();
+    check("main", "Message 4");
+    await open("m0");
+    check("first", "Message 1");
+
+    const copy = saved();
+    assert.deepEqual(JSON.parse(copy).map(([, text]) => text), ["Keep this thread", "Draft for main", "Draft for first", "Draft for second"]);
+    await dom.unmount();
+    // A draft in a conversation we don't visit again must also go with history.
+    await mount(JSON.stringify([...JSON.parse(copy), ["rem:unopened", "Older reply"]]));
+    check("main");
+    await open("m0");
+    check("first");
+    // A personal edit too large to save must not bring back the sent reply.
+    const storage = window.localStorage;
+    const { setItem } = storage;
+    const limit = storage.getItem(key).length;
+    storage.setItem = (name, value) => {
+      if (name === key && value.length > limit) throw new DOMException("Storage full", "QuotaExceededError");
+      setItem(name, value);
+    };
+    drafts.setChatDraft("thread:m0", "x".repeat(20000));
+    await dom.click(dom.byLabel("Send"));
+    check();
+    await back();
+    check("main");
+    await open("m2");
+    check("second");
+    const post = JSON.parse(fetchMock.calls.find(call => call.url === "/api/rem/messages").options.body);
+    assert.equal(post.refers_to, "m0");
+    assert.equal(drafts.flushChatDrafts(), false);
+    const afterSend = storage.getItem(key);
+    assert.deepEqual(JSON.parse(afterSend).map(([, text]) => text), ["Keep this thread", "Draft for main", "Draft for second", "Older reply"]);
+    await dom.unmount();
+    await mount(afterSend);
+    check("main");
+    await open("m0");
+    check();
+    await back();
+    await open("m2");
+    check("second");
+
+    // A file can finish loading after Back. It still belongs to the second draft.
+    const file = createDeferred();
+    window.goferDesktop.textFiles = { readAttachment: () => file.promise };
+    const loading = composer.attachPathsToRemComposer(["/notes.txt"]);
+    await back();
+    file.resolve({ name: "notes.txt", type: "text/plain", data: "YQ==" });
+    await React.act(() => loading);
+    check("main");
+    await open("m2");
+    assert.ok(dom.byLabel("Remove notes.txt"));
+    await write("second", "m3");
+    await React.act(async () => { assert.equal(await store.clearRemHistory(), true); });
+    check();
+    assert.deepEqual(JSON.parse(saved()), [["thread:m0", "Keep this thread"]]);
+    server.conversationId = "fresh";
+    await React.act(() => store.refreshRemHome());
+    await open("m2");
+    check();
+
+    // The next poll can also report a clear from another window.
+    await write("second", "m3");
+    server.conversationId = "cleared-elsewhere";
+    await React.act(() => store.refreshRemHome());
+    check();
+    assert.deepEqual(JSON.parse(saved()), [["thread:m0", "Keep this thread"]]);
+  } finally {
+    await dom?.unmount();
+    store.resetRemHomeStore();
+    composer.resetRemComposer();
+  }
+});
+
+test("Clearing Rem from an open conversation moves edits to the fresh chat before local cleanup succeeds", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+  const composer = await viteServer.ssrLoadModule("/src/lib/remComposer.js");
+  const drafts = await viteServer.ssrLoadModule("/src/lib/chatDrafts.js");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  composer.resetRemComposer();
+  const server = remChatServer(4, 4);
+  server.stored[2].replies = { count: 1, ids: ["m3"], tasks: [], files: [] };
+  server.stored[3].reply_root = "m2";
+  const fetchMock = createFetchMock([
+    server.handler,
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+    url => {
+      if (url !== "/api/rem/reset") return null;
+      server.conversationId = "fresh";
+      server.stored = [];
+      return { ok: true, json: async () => ({ conversation: { id: "fresh", turn_state: "idle" }, removed_thread_ids: [] }) };
+    },
+  ]);
+  const dom = await mountReact(React.createElement(workspace.default), fetchMock);
+  const storage = window.localStorage;
+  const key = "raticode.chatDrafts.v1";
+  const { setItem } = storage;
+  const button = label => dom.ancestor(dom.byExactText(label), "BUTTON");
+  try {
+    await React.act(() => store.refreshRemHome());
+    const root = allElements(dom.container).find(node => node.getAttribute?.("data-root") === "m2");
+    await dom.click(allElements(root).find(node => node.tagName === "BUTTON" && textOf(node) === "Open conversation"));
+    assert.ok(dom.byLabel("Back to all conversations"));
+    drafts.setChatDraft("thread:mine", "personal");
+    await dom.change(dom.byLabel("Message this conversation"), "old reply");
+    assert.equal(drafts.flushChatDrafts(), true);
+    assert.equal(drafts.getChatDraft("rem:m2"), "old reply");
+    storage.setItem = (name, value) => {
+      if (name === key) throw new DOMException("Storage full", "QuotaExceededError");
+      setItem(name, value);
+    };
+    await dom.click(dom.byLabel("Rem options"));
+    await dom.click(button("Clear history and tasks…"));
+    await dom.click(button("Clear history and tasks"));
+    await dom.flush();
+    assert.equal(store.getState().conversation.id, "fresh");
+    assert.doesNotMatch(textOf(dom.container), /Keep history|Start fresh with Rem|Message 2|Message 3/);
+    assert.equal(dom.byLabel("Message Rem").value, "");
+    assert.ok(button("Retry cleanup"));
+
+    await dom.change(dom.byLabel("Message Rem"), "new message");
+    const chat = allElements(dom.container).find(node => node.getAttribute?.("class") === "rem-convo");
+    await dom.pointer(chat, "onDrop", { dataTransfer: { files: [new File(["notes"], "newfile.txt")] } });
+    await dom.click(button("Retry cleanup"));
+    assert.ok(dom.byLabel("Remove newfile.txt"));
+    assert.equal(dom.byLabel("Message Rem").value, "new message");
+    server.stored.push({ id: "new", role: "rem", body: "Fresh message", created_at: new Date().toISOString() });
+    await React.act(() => store.refreshRemHome());
+    assert.match(textOf(dom.container), /Fresh message/);
+    storage.setItem = setItem;
+    assert.equal(drafts.flushChatDrafts(), true);
+    await dom.click(button("Retry cleanup"));
+    await dom.flush();
+    assert.doesNotMatch(textOf(dom.container), /Retry cleanup|Keep history/);
+    assert.match(textOf(dom.container), /Fresh message/);
+    assert.equal(dom.byLabel("Message Rem").value, "new message");
+    assert.ok(dom.byLabel("Remove newfile.txt"));
+    assert.equal(drafts.getChatDraft("rem:m2"), "");
+    assert.deepEqual(JSON.parse(storage.getItem(key)), [["thread:mine", "personal"], ["rem", "new message"]]);
+    assert.equal(storage.getItem("gofer-flow-rem-reset-pending"), null);
+    assert.equal(fetchMock.calls.filter(call => call.url === "/api/rem/reset").length, 1);
+  } finally {
+    storage.setItem = setItem;
+    await dom.unmount();
+    store.resetRemHomeStore();
+    composer.resetRemComposer();
   }
 });
 
@@ -36660,6 +37201,7 @@ test("The Conversations pane lists conversation threads like Rem threads, and it
   const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
   const pane = await viteServer.ssrLoadModule("/src/components/RemConversations.jsx");
   const composer = await viteServer.ssrLoadModule("/src/lib/remComposer.js");
+  const { remComposerFor } = await viteServer.ssrLoadModule("/src/lib/remComposerState.js");
   store.resetRemHomeStore();
   composer.resetRemComposer();
   store.setRemHomeContext(null);
@@ -36739,11 +37281,12 @@ test("The Conversations pane lists conversation threads like Rem threads, and it
     // the thread's first message. Both bring the main chat to it.
     const update = allElements(thread).find(node => node.getAttribute?.("data-message-id") === "finished-login");
     await dom.click(allElements(update).find(node => node.getAttribute?.("aria-label") === "Reply to Rem's message"));
-    assert.equal(composer.getRemComposer().replyTo?.id, "finished-login");
+    assert.equal(remComposerFor("u-new").read().replyTo?.id, "finished-login");
+    assert.equal(composer.getRemComposer().replyTo, null);
     assert.equal(shownMessages.at(-1), "finished-login");
     assert.ok(store.getState().composerRequest, "the message box is asked to take focus");
     await dom.click(allElements(thread).find(node => node.tagName === "BUTTON" && node.getAttribute("class") === "rem-conversation-reply-all"));
-    assert.equal(composer.getRemComposer().replyTo?.id, "u-new");
+    assert.equal(remComposerFor("u-new").read().replyTo?.id, "u-new");
     // Back to the list: the thread opened last is marked there and has the focus.
     await dom.click(dom.byLabel("Back to conversations"));
     await dom.flush();
@@ -37477,8 +38020,12 @@ test("Clear and Edit still find their messages after earlier pages are loaded", 
     assert.equal(await store.sendRemMessage("Draft that fails"), false);
     const failed = store.getState().messages.at(-1);
     assert.equal(failed.failed, true);
+    const composer = await viteServer.ssrLoadModule("/src/lib/remComposer.js");
+    composer.resetRemComposer();
     store.editRemMessage(failed.id);
-    assert.equal(store.getState().composerRequest.text, "Draft that fails");
+    composer.applyRemComposerRequest(store.getState().composerRequest);
+    assert.equal(composer.getRemComposer().draft, "Draft that fails");
+    composer.resetRemComposer();
     assert.ok(!store.getState().messages.some(message => message.id === failed.id));
     assert.equal(store.getState().messages.length, 60);
 
@@ -39398,6 +39945,124 @@ test("Rem's waiting line shows no countdown while you type, and still offers Rea
   } finally { await dom.unmount(); store.setRemHomeContext(null); store.resetRemHomeStore(); }
 });
 
+// A Rem chat whose backend the test drives: the conversation answers from `server`, a sent
+// message waits for `sent` when the test gives one, and Read now is counted in `reads`.
+async function mountRemChatForReadNow(server, sent = null) {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+  const composer = await viteServer.ssrLoadModule("/src/lib/remComposer.js");
+  store.resetRemHomeStore();
+  composer.resetRemComposer();
+  store.setRemHomeContext(null);
+  const reads = [];
+  const posts = [];
+  const fetchMock = createFetchMock([
+    (url, options = {}) => {
+      if (url !== "/api/rem/read-now" || options.method !== "POST") return null;
+      reads.push(JSON.parse(options.body));
+      server.conversation = { id: "rem", turn_state: "replying", pending: server.waiting.at(-1)?.id, turn_label: "Reading your messages" };
+      server.messages.push(...server.waiting);
+      const read = server.waiting.map(message => message.id);
+      server.waiting = [];
+      return Response.json({ read });
+    },
+    (url, options = {}) => {
+      if (url !== "/api/rem/messages" || options.method !== "POST") return null;
+      const body = JSON.parse(options.body);
+      posts.push(body);
+      const accept = () => {
+        server.conversation = { id: "rem", turn_state: "waiting", turn_label: "Waiting for more messages", read_due_at: new Date(Date.now() + 9_000).toISOString() };
+        server.waiting.push({ id: body.request_id, request_id: body.request_id, role: "user", body: body.body, created_at: new Date().toISOString() });
+        return Response.json({ accepted: true });
+      };
+      return sent ? sent.promise.then(accept) : accept();
+    },
+    (url) => url === "/api/rem/conversation" ? Response.json({ conversation: server.conversation, messages: server.messages, waiting: server.waiting }) : null,
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+  ]);
+  const dom = await mountReact(React.createElement(workspace.default), fetchMock);
+  await React.act(() => store.refreshRemHome());
+  await dom.flush();
+  const cleanup = async () => { await dom.unmount(); store.setRemHomeContext(null); store.resetRemHomeStore(); composer.resetRemComposer(); };
+  const hint = () => allElements(dom.container).find(node => node.getAttribute?.("data-composer-hint") === "true");
+  const readNow = () => allElements(dom.container).find(node => node.getAttribute?.("class") === "rem-turn-read-now");
+  return { dom, store, reads, posts, cleanup, hint, readNow, box: () => dom.byLabel("Message Rem") };
+}
+
+test("Enter in Rem's empty message box presses Read now while it shows, and a typed message still sends", async () => {
+  const { READ_NOW_HINT } = await viteServer.ssrLoadModule("/src/lib/remRich.js");
+  const asked = { id: "enter-read-1", request_id: "enter-read-1", role: "user", body: "Look at the failing build", created_at: new Date().toISOString() };
+  const server = { conversation: { id: "rem", turn_state: "waiting", turn_label: "Waiting for more messages", read_due_at: new Date(Date.now() + 9_000).toISOString() }, messages: [], waiting: [asked] };
+  const { dom, store, reads, posts, cleanup, hint, readNow, box } = await mountRemChatForReadNow(server);
+  try {
+    assert.equal(textOf(readNow()), "Read now");
+    assert.match(readNow().getAttribute("title"), /Enter in the empty message box does the same/);
+    // The empty box says what Enter does now.
+    assert.ok(textOf(hint()).startsWith(READ_NOW_HINT), textOf(hint()));
+    // Shift+Enter, Ctrl+Enter and Enter mid-composition leave Rem waiting.
+    await dom.keyDown(box(), "Enter", { shiftKey: true });
+    await dom.keyDown(box(), "Enter", { ctrlKey: true });
+    await dom.keyDown(box(), "Enter", { isComposing: true });
+    await dom.flush();
+    assert.deepEqual(reads, []);
+    assert.equal(store.getState().conversation?.turn_state, "waiting");
+    // A follow-on message: Enter sends it, as always, and Rem keeps waiting.
+    await dom.change(box(), "Also check the Windows job");
+    assert.match(textOf(hint()), /^Enter to send · Shift\+Enter for a new line/);
+    await dom.keyDown(box(), "Enter");
+    for (let attempt = 0; attempt < 100 && server.waiting.length < 2; attempt++) { await dom.wait(5); await dom.flush(); }
+    assert.deepEqual(posts.map(post => post.body), ["Also check the Windows job"]);
+    assert.deepEqual(reads, [], "Sending a message doesn't read now");
+    assert.equal(box().value, "");
+    for (let attempt = 0; attempt < 100 && store.getState().messages.some(message => message.pending); attempt++) { await dom.wait(5); await dom.flush(); }
+    assert.equal(textOf(readNow()), "Read now");
+    // Enter again in the empty box: Read now, as the button does.
+    await dom.keyDown(box(), "Enter");
+    assert.equal(store.getState().conversation?.turn_state, "replying");
+    assert.equal(readNow(), undefined);
+    for (let attempt = 0; attempt < 100 && !reads.length; attempt++) { await dom.wait(5); await dom.flush(); }
+    assert.deepEqual(reads, [{}], "Enter asks the backend to read once");
+    assert.equal(posts.length, 1, "Enter in the empty box sends nothing");
+    // Not waiting any more: Enter in the empty box does nothing, and the hint is the usual one.
+    await dom.flush();
+    await dom.keyDown(box(), "Enter");
+    await dom.flush();
+    assert.equal(reads.length, 1);
+    assert.equal(posts.length, 1);
+    assert.match(textOf(hint()), /^Enter to send · Shift\+Enter for a new line/);
+  } finally { await cleanup(); }
+});
+
+for (const typed of [false, true]) {
+  test(`A quick double Enter ${typed ? "followed by typing leaves Rem waiting" : "sends the message, then reads it now"}`, async () => {
+    const server = { conversation: { id: "rem", turn_state: "idle" }, messages: [], waiting: [] };
+    const sent = {};
+    sent.promise = new Promise(resolve => { sent.resolve = resolve; });
+    const { dom, store, reads, posts, cleanup, readNow, box } = await mountRemChatForReadNow(server, sent);
+    try {
+      assert.equal(readNow(), undefined, "Rem isn't waiting yet");
+      await dom.change(box(), "Summarize today's commits");
+      await dom.keyDown(box(), "Enter");
+      // The second Enter comes before Rem has the message, so before Read now shows.
+      await dom.keyDown(box(), "Enter");
+      assert.equal(readNow(), undefined);
+      assert.deepEqual(reads, []);
+      if (typed) await dom.change(box(), "And yesterday's");
+      await React.act(async () => sent.resolve());
+      for (let attempt = 0; attempt < 100 && (typed ? !readNow() : !reads.length); attempt++) { await dom.wait(5); await dom.flush(); }
+      assert.deepEqual(posts.map(post => post.body), ["Summarize today's commits"]);
+      if (typed) {
+        assert.deepEqual(reads, [], "A follow-on message being typed keeps Rem waiting");
+        assert.equal(textOf(readNow()), "Read now");
+        assert.equal(box().value, "And yesterday's");
+      } else {
+        assert.deepEqual(reads, [{}], "Read now is pressed once it shows");
+        assert.equal(store.getState().conversation?.turn_state, "replying");
+      }
+    } finally { await cleanup(); }
+  });
+}
+
 test("your messages to Rem show one check until Rem reads them and two once it has", async () => {
   const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
   const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
@@ -39455,6 +40120,153 @@ test("your messages to Rem show one check until Rem reads them and two once it h
     assert.match(textOf(row(sending.id)), /Didn’t send\./);
     assert.equal(mark(sending.id), undefined);
   } finally { await dom.unmount(); store.setRemHomeContext(null); store.resetRemHomeStore(); }
+});
+
+test("Answer task keeps an unrelated edit out of the reply and restores it afterwards", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+  const composer = await viteServer.ssrLoadModule("/src/lib/remComposer.js");
+  store.resetRemHomeStore();
+  composer.resetRemComposer();
+  store.setRemHomeContext(null);
+  const at = new Date().toISOString();
+  const question = { id: "task-question-live", role: "rem", body: "@You · Check the build\nWhich branch?", created_at: at, running_task: { question: true, open: true } };
+  const file = { id: "f1", name: "notes.txt", size: 3, type: "text/plain", storageName: `${"0".repeat(32)}-notes.txt` };
+  const other = { id: "other", request_id: "other", role: "user", body: "Review my notes", created_at: at, attachments: [file] };
+  const posts = [];
+  const dom = await mountReact(React.createElement(workspace.default), createFetchMock([
+    (url, options) => {
+      if (url !== "/api/rem/messages" || options?.method !== "POST") return null;
+      posts.push(JSON.parse(options.body));
+      return { ok: true, status: 200, json: async () => ({ accepted: true, request_id: posts[0].request_id, thread_id: "worker" }) };
+    },
+    jsonResponse("/api/rem/conversation", { conversation: { id: "rem", turn_state: "waiting" }, messages: [question], waiting: [other] }),
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+  ]));
+  const button = name => allElements(dom.container).find(node => node.tagName === "BUTTON" && textOf(node) === name);
+  try {
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    await dom.click(button("Edit"));
+    await dom.change(dom.byLabel("Message Rem"), "Review the revised notes");
+    const edit = composer.getRemComposer();
+    assert.equal(edit.replaces, "other");
+    assert.equal(edit.attachments.length, 1);
+    for (const cancel of [true, false]) {
+      await dom.click(button("Answer task"));
+      const answer = composer.getRemComposer();
+      assert.equal(answer.replyTo.id, question.id);
+      assert.equal(answer.replaces, null);
+      assert.equal(answer.unreadEdit, false);
+      assert.equal(answer.draft, "");
+      assert.deepEqual(answer.attachments, []);
+      await dom.change(dom.byLabel("Message Rem"), "Use dev.");
+      await dom.click(dom.byLabel(cancel ? "Don't reply to this message" : "Send"));
+      assert.deepEqual(composer.getRemComposer(), edit);
+    }
+    await dom.flush();
+    assert.equal(posts.length, 1);
+    assert.deepEqual(posts[0], { request_id: posts[0].request_id, body: "Use dev.", refers_to: question.id });
+  } finally { await dom.unmount(); store.resetRemHomeStore(); composer.resetRemComposer(); }
+});
+
+test("@You messages fold into the conversation their task came from, except a question still waiting for you", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+  const composer = await viteServer.ssrLoadModule("/src/lib/remComposer.js");
+  store.resetRemHomeStore();
+  composer.resetRemComposer();
+  store.setRemHomeContext(null);
+  const at = new Date().toISOString();
+  const you = (id, body, running) => ({ id, role: "rem", body: `@You · Fix the login\n${body}`, created_at: at, reply_root: "ask", running_task: { thread_id: "worker", ...running } });
+  const update = you("update", "The login builds.", { question: false });
+  const asked = you("task-question-1", "Which branch?", { question: true, open: true });
+  const messages = [
+    { id: "ask", role: "user", body: "Fix the login", created_at: at, read_at: at, replies: { count: 2, ids: ["update", asked.id], tasks: [], files: [] } },
+    update, asked, { id: "other", role: "rem", body: "Something else.", created_at: at },
+  ];
+  const dom = await mountReact(React.createElement(workspace.default), createFetchMock([
+    (url) => url === "/api/rem/conversation" ? { ok: true, json: async () => ({ conversation: { id: "rem", turn_state: "idle" }, messages: structuredClone(messages) }) } : null,
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+  ]));
+  const button = name => allElements(dom.container).find(node => node.tagName === "BUTTON" && textOf(node) === name);
+  const group = () => allElements(dom.container).find(node => node.getAttribute?.("data-root") === "ask");
+  try {
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    // Closed, the conversation keeps the update for later but shows the question, with its button.
+    assert.ok(button("2 replies"));
+    assert.match(textOf(group()), /Which branch\?/);
+    assert.doesNotMatch(textOf(dom.container), /The login builds/);
+    await dom.click(button("Answer task"));
+    assert.equal(composer.getRemComposer().replyTo.id, asked.id);
+    // Open, each shows once, in order.
+    await dom.click(button("2 replies"));
+    assert.match(textOf(group()), /The login builds\..*Which branch\?/s);
+    assert.equal(textOf(group()).split("Which branch?").length, 2);
+    await dom.click(button("Hide replies"));
+    // Once it closes, it folds away with the rest.
+    asked.running_task = { ...asked.running_task, open: false, answered: true };
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    assert.doesNotMatch(textOf(dom.container), /Which branch\?.*Answered/s);
+    assert.equal(button("Answer task"), undefined);
+  } finally { await dom.unmount(); store.resetRemHomeStore(); composer.resetRemComposer(); }
+});
+
+test("Rem says what RT Computer Use needs you to do, and Continue goes on with the same goal", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  const at = new Date().toISOString();
+  const step = "Sign in to Steam [here](https://example.com).";
+  const card = { label: "What you need to do", step, open: true, note: "" };
+  const line = { id: "goal-line", role: "rem", body: "RT Computer Use needs you to take a step.", created_at: at, reply_root: "ask", computer_step: card };
+  const messages = [
+    { id: "ask", role: "user", body: "Update my game", created_at: at, read_at: at, replies: { count: 2, ids: ["started", line.id], tasks: [], files: [] } },
+    { id: "started", role: "rem", body: "Asking RT Computer Use.", created_at: at, reply_root: "ask" },
+    line, { id: "other", role: "rem", body: "Something else.", created_at: at },
+  ];
+  const posts = [];
+  let refuse = true;
+  const dom = await mountReact(React.createElement(workspace.default), createFetchMock([
+    (url) => url === "/api/rem/conversation" ? { ok: true, json: async () => ({ conversation: { id: "rem", turn_state: "idle" }, messages: structuredClone(messages) }) } : null,
+    (url, options) => {
+      if (url !== `/api/rem/messages/${line.id}/continue-computer`) return null;
+      posts.push(options?.method);
+      if (refuse) return { ok: false, status: 409, json: async () => ({ detail: "RT Computer Use is turned off." }) };
+      line.computer_step = { ...card, open: false, note: "RT Computer Use went on." };
+      return { ok: true, json: async () => ({ ok: true }) };
+    },
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+  ]));
+  const button = name => allElements(dom.container).find(node => node.tagName === "BUTTON" && textOf(node) === name);
+  const shown = () => allElements(dom.container).find(node => node.getAttribute?.("class") === "rem-computer-step");
+  try {
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    // The replies are closed, and the step shows with them closed, as plain words with no link.
+    assert.ok(button("2 replies"));
+    assert.match(textOf(dom.container), /RT Computer Use needs you to take a step/);
+    assert.ok(textOf(shown()).includes(step));
+    assert.equal(allElements(shown()).some(node => node.tagName === "A"), false);
+    // A press that can't go on says why, and Continue stays.
+    await dom.click(button("Continue"));
+    await dom.flush();
+    assert.match(textOf(shown()), /RT Computer Use is turned off\./);
+    assert.ok(button("Continue"));
+    refuse = false;
+    await dom.click(button("Continue"));
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    assert.deepEqual(posts, ["POST", "POST"]);
+    assert.equal(button("Continue"), undefined);
+    // Once it went on, the line folds away with the other replies and says so there.
+    assert.equal(shown(), undefined);
+    await dom.click(button("2 replies"));
+    assert.match(textOf(shown()), /RT Computer Use went on\./);
+  } finally { await dom.unmount(); store.resetRemHomeStore(); }
 });
 
 test("Edit and Take back show under a message Rem hasn't read, and neither under one it has", async () => {
@@ -39937,8 +40749,12 @@ test("Rem keeps working when its context is rejected and keeps unsent messages a
     await store.refreshRemHome();
     const unsent = store.getState().messages.at(-1);
     assert.equal(unsent.failed, true, "Try again must survive the next poll");
+    const composer = await viteServer.ssrLoadModule("/src/lib/remComposer.js");
+    composer.resetRemComposer();
     store.editRemMessage(unsent.id);
-    assert.equal(store.getState().composerRequest.text, "Still there?");
+    composer.applyRemComposerRequest(store.getState().composerRequest);
+    assert.equal(composer.getRemComposer().draft, "Still there?");
+    composer.resetRemComposer();
     assert.equal(store.getState().messages.length, 1);
   } finally { store.setRemHomeContext(null); store.resetRemHomeStore(); await dom.unmount(); }
 });
@@ -40041,7 +40857,7 @@ test("Rem polls that find nothing new download, store and re-render nothing", as
     if (!url.startsWith("/api/rem/")) return null;
     const known = options.headers?.["X-Gofer-Known"] ?? null;
     urls.push(known ? `${url} known=${known}` : url);
-    const path = url;
+    const path = url.split("?")[0];
     const answer = (version, payload, keep = {}) => ({ ok: true, json: async () => known === version ? { unchanged: true, version, ...keep } : { ...payload, version } });
     if (path === "/api/rem/conversation") return answer(`c${messages.length}`, { conversation: { id: "rem", turn_state: "idle" }, messages: structuredClone(messages), context_ready: true }, { context_ready: true });
     if (path === "/api/rem/tasks") return answer(`t-${phase}`, { tasks: [{ id: "task", active_run: { id: "run", thread_id: "worker", state: "executing", phase_label: phase } }] });
@@ -40063,8 +40879,9 @@ test("Rem polls that find nothing new download, store and re-render nothing", as
     emitted = 0;
     urls.length = 0;
     await store.refreshRemHome();
-    // The version travels in a header, so each poll's address stays the same.
-    assert.deepEqual(urls.sort(), ["/api/rem/conversation known=c1", "/api/rem/decisions known=d1", "/api/rem/tasks known=t-Working", "/api/rem/threads/worker known=w1"]);
+    // The version travels in a header, so each poll's address stays the same. The task list is
+    // asked for its changes once the window holds one.
+    assert.deepEqual(urls.sort(), ["/api/rem/conversation known=c1", "/api/rem/decisions known=d1", "/api/rem/tasks?changes=1 known=t-Working", "/api/rem/threads/worker known=w1"]);
     assert.equal(emitted, 0, "An unchanged poll doesn't re-render Rem");
     assert.equal(store.getState(), first);
     assert.equal(synced.length, 1, "An unchanged thread isn't announced again");
@@ -47308,6 +48125,8 @@ test("RT Computer Use's thread for Rem's typed instruction goes back to work whe
     assert.deepEqual(requests.map(request => request.conversationId), [threadId, threadId]);
     assert.equal(requests[0].messages.at(-1).body, "Beat Baldur's Gate");
     assert.equal(requests[1].messages.at(-1).body, "Rem checked your last reply: keep going.");
+    // Rem's record of what RT Computer Use did says this work came from Rem.
+    assert.deepEqual(requests.map(request => request.workflow.remComputerGoal), [true, true]);
     assert.deepEqual(ended, [
       { threadId, reply: "I saved near the grove. The game is still in Act 1.", how: {} },
       { threadId, reply: "I beat the game.", how: {} },

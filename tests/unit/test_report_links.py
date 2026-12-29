@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -14,6 +15,7 @@ from gofer.ui.report_links import (
     MISSING,
     OUTSIDE,
     TEMPORARY,
+    RealPaths,
     check_link,
     rewrite_links,
 )
@@ -212,3 +214,48 @@ def test_repairing_one_dead_link_rewrites_html_attributes(tmp_path: Path, vault:
         assert not [item for item in link_issues(library) if item["docId"] == issue["docId"]]
     finally:
         library.close()
+
+
+def test_real_paths_matches_realpath_and_resolves_each_folder_once(tmp_path, monkeypatch):
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    (tmp_path / "a" / "b" / "file.md").write_text("x", encoding="utf-8")
+    (tmp_path / "alias").symlink_to(tmp_path / "a", target_is_directory=True)
+    (tmp_path / "a" / "note.md").symlink_to(tmp_path / "a" / "b" / "file.md")
+    (tmp_path / "loop").symlink_to(tmp_path / "loop")
+    (tmp_path / "broken").symlink_to(tmp_path / "nowhere")
+    monkeypatch.chdir(tmp_path)
+    paths = [
+        f"{tmp_path}/{name}"
+        for name in (
+            "a/b/file.md",
+            "alias/b/file.md",
+            "alias/note.md",
+            "alias/../alias/b/../note.md",
+            "a/b/",
+            "a/b/..",
+            "a/./b/.",
+            "gone/deep/file.md",
+            "a/b/file.md/under-a-file",
+            "loop/x",
+            "loop",
+            "broken",
+            "broken/x",
+        )
+    ]
+    paths += ["/", "", "a/note.md", "alias/b/file.md", "note.md", "//tmp/x"]
+    real = RealPaths()
+    assert [real(path) for path in paths] == [os.path.realpath(path) for path in paths]
+
+    looks: list[str] = []
+    resolve = os.path.realpath
+
+    def counted(path: Any) -> str:
+        looks.append(str(path))
+        return str(resolve(path))
+
+    monkeypatch.setattr(os.path, "realpath", counted)
+    many = RealPaths()
+    for index in range(50):
+        many(f"{tmp_path}/alias/b/{index}.md")
+    if os.name != "nt":
+        assert looks == [f"{tmp_path}/alias/b"]

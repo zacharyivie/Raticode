@@ -6,11 +6,11 @@ pageClass: docs-layout
 
 # RT Computer Use
 
-*Feature Preview, off by default. Not in a released version yet.*
+*Feature Preview, off by default.*
 
 RT Computer Use lets Rem see your screen and use your mouse and keyboard in a thread you watch. Raticode supplies the same tools to every provider. A model that can't see images can still use controls that apps describe as text.
 
-This preview needs **Linux with X11 or XWayland**. On KDE Plasma, Rem can also use a [native Wayland window](#use-your-open-firefox-window) with your desktop’s permission. macOS and Windows aren't supported yet.
+This preview runs on **Linux with X11 or XWayland**. On KDE Plasma, Rem can also use a [native Wayland window](#use-your-open-firefox-window) with your permission. Raticode 0.8.1 adds [macOS](#use-it-on-macos) and [Windows 10 and 11](#on-windows). Neither has been tested on native hardware yet.
 
 ## Turn it on
 
@@ -19,6 +19,56 @@ This preview needs **Linux with X11 or XWayland**. On KDE Plasma, Rem can also u
 3. Ask for something on your screen, such as *"Open the Export dialog in the image editor and set the width to 1200"*.
 
 Rem's own tasks, self-work, reviews and work sent from another desktop never get **Computer**, whatever the thread defaults say.
+
+## Use it on macOS
+
+*New in Raticode 0.8.1. Tests used stand-ins on Linux. We still need to verify this on a Mac. Please report problems to support@raticode.dev.*
+
+macOS asks for two permissions. Raticode asks for each the first time Rem needs it:
+
+- **Accessibility**, for the mouse and keyboard. Rem's first click or key shows macOS's prompt. Allow Raticode in **System Settings > Privacy & Security > Accessibility**, then ask Rem again. Until then Rem gets *"macOS hasn't given Raticode Accessibility access"* and nothing is sent.
+- **Screen & System Audio Recording**, for screenshots. Rem's first look at the screen shows macOS's prompt. Allow Raticode in **System Settings > Privacy & Security > Screen & System Audio Recording**, then quit and reopen Raticode, which macOS requires. Until then Rem gets *"macOS hasn't given Raticode Screen & System Audio Recording access"*. Without it, Rem still gets the list of apps, but not their window titles.
+
+If you run Raticode from a terminal, macOS asks about the terminal app instead of Raticode.
+
+What works the same as on Linux: screenshots of every display, close-ups, the window list with [window handles](#tell-windows-of-the-same-app-apart), clicks, double clicks, right and middle clicks, drags, scrolling, typing, key combinations and holding keys with `holdSeconds`, `open_app` for apps in **Applications**, **Applications > Utilities** and your own **Applications** folder, waiting for windows and titles, including whether a slow app's window still changes, pointing and drawing on the screen, the bar with **Stop**, and pressing **Esc** twice to stop.
+
+What's different on macOS:
+
+- **Shortcuts use Cmd.** Rem presses `cmd+c`, `cmd+v`, `cmd+t`, `cmd+l` and the like, and each observation reminds it. Raticode reads Cmd the way it reads Ctrl on Linux: **Cmd+V** asks before pasting what you copied, unless the clipboard still holds Rem's own **Cmd+C** or **Cmd+X**, and **Cmd+U** and **Cmd+Option+I** (page source, developer tools) are refused in browsers.
+- **System shortcuts are refused**: Cmd+Space, Ctrl+Space, Cmd+Tab, Cmd+\`, Cmd+Option+Esc (Force Quit), Ctrl+Cmd+Q and Cmd+Shift+Q (lock and log out), Cmd+Shift+3 to 6 (screenshots), Ctrl with an arrow key (Mission Control and Spaces), Cmd+Option+D, Ctrl+F2, Ctrl+F3, Cmd+F5 and Cmd+Option+8. Raticode also refuses any Cmd+Option combination, as it refuses Ctrl+Alt ones on Linux.
+- **Keyboard layout.** Typed text works with any layout. A shortcut with a letter, digit or punctuation mark, such as **Cmd+A**, needs the **ABC** or **U.S.** layout (or British, Australian, Canadian or Irish): with another layout, such as French AZERTY, the same key would type another letter, and Cmd+A could become Cmd+Q. Rem gets a message naming the layout, and nothing is pressed. Named keys such as Return, Tab, Escape and the arrows work with any layout.
+- **Bringing a window forward.** With several windows of one app, Rem brings its app forward and raises the window by its title and place among same-titled windows. Rem checks that the right window has focus before it types.
+- **Not available on macOS yet:** `look`, [held controls](#keep-moving-between-rem-s-decisions) and a `during` list with mouse input, which need Raticode to tell your mouse from Rem's; and controls read as text (Linux uses AT-SPI), so Rem works from screenshots.
+- **The keyboard's window must be visible to Raticode.** Rem doesn't press keys while no listed window has the keyboard, or while a launcher or a terminal's drop-down window, such as Spotlight or iTerm2's hotkey window, is open above the app. The desktop belongs to Finder, so Rem can't click it.
+- Windows an app keeps out of screen sharing, such as a password field's window, count as covered and are hidden.
+
+On macOS Rem can't touch Terminal, iTerm2 and other terminals, Finder, Visual Studio Code, Xcode, Script Editor and Automator, Keychain Access, Passwords and other password managers, password and Touch ID prompts, System Settings and Control Center, Spotlight, the Dock, Shortcuts, Alfred and Raycast, Screen Sharing, Windows App, UTM, Parallels Desktop, VMware Fusion, clipboard managers such as Maccy, and Raticode itself.
+
+## On Windows
+
+*New in Raticode 0.8.1. Tests used Wine on Linux and stand-ins. We still need to verify this on Windows.*
+
+On Windows 10 and 11, Rem sees and uses every monitor, at each monitor's own scale. The first time Rem uses **Computer** after an update, Raticode builds a small helper program with the .NET Framework compiler that comes with Windows and keeps it in its own profile folder (`computer-use`). That takes a few seconds once. The helper runs as you, at the same level as Raticode, and stops when Raticode closes.
+
+What works on Windows:
+
+- Screenshots, [close-ups](#reading-small-details) and waits for a region to change, across all monitors.
+- The window list, with each window's program, its title and which one has focus, including Store apps such as Calculator, which Windows draws inside a frame from another program.
+- Clicks, drags, scrolling (up, down, left and right), keys, shortcuts and typing. Text is typed as characters, so your keyboard layout doesn't change it. A shortcut with a character your layout types only with **AltGr** is refused.
+- [Look around in a game](#look-around-in-a-game), [held controls](#keep-moving-between-rem-s-decisions) and Ctrl-click: Raticode tells your mouse and keyboard from Rem's by the device they come from, and reads only that a key went down, never which key.
+- Opening an installed app from the Start menu by its name, and bringing a window forward. Windows sometimes refuses to bring a window forward; Rem then sees that focus didn't move and doesn't type.
+- Rem's marks, drawings and the bar on any monitor.
+
+What doesn't work on Windows, or works differently:
+
+- **Windows running as administrator** are off limits. Windows drops input from a program that isn't an administrator into one that is, so Raticode blacks these windows out, hides their titles and refuses to act in them. That includes an administrator PowerShell and Task Manager when it was started as administrator. Run Raticode as administrator only if you mean Rem to reach them, which we don't recommend.
+- The **sign-in screen, the lock screen and administrator (UAC) prompts** show on a separate secure desktop that no program can see or use. While one is open, screenshots come back black or fail, and Rem stops.
+- A window that asks Windows to keep it out of screen captures, such as some password managers and video players, looks black to Rem.
+- Explorer runs the desktop, the taskbar and the Start menu as well as File Explorer, so Rem can't click the taskbar, the Start button or desktop icons. It opens apps by name instead. Rem also doesn't press keys while none of the windows it can see has the keyboard, and doesn't use a Store app whose program Windows doesn't name.
+- Rem doesn't read controls as text on Windows: every observation needs a screenshot. Linux reads them through AT-SPI.
+- The KDE features below ([native Wayland windows](#use-your-open-firefox-window), `place_window`, quick Firefox tab requests and [Remember KDE access](#remember-kde-access)) are Linux only.
+- If your organization blocks programs that aren't signed, or turned off .NET Framework 4.8, the helper can't start. Rem then reports **Raticode couldn't start its Windows input helper** with the reason. Turn on **.NET Framework 4.8** in **Windows Features** if it's off.
 
 ## Choose how Rem asks for permission
 
@@ -57,7 +107,7 @@ This needs the native KDE driver and [Remote Desktop portal version 2](https://f
 
 A session has no action limit by default. Rem keeps working until it finishes or you choose **Stop**. **Pause** pauses it. A session without live voice also ends at 30 minutes. Live voice has no time limit. *Changed in Raticode 0.8.0: before, every session stopped after 300 actions.*
 
-To cap a session, turn on **Action limit** under **Settings > Developer > Feature Preview > RT Computer Use**, below **Auto mode**. It starts at 300. Change **Actions per session** to any whole number from 1 to 100,000. When a session reaches the limit, Raticode ends Rem's access, and Rem tells you what it finished and that the limit stopped it. Start a new message to go on. Rem never starts another session past the limit by itself, even for a [goal it keeps going on](#rem-keeps-going-until-the-goal-is-done): it says in its chat that the limit stopped it and waits for you to tell it to continue.
+To cap a session, turn on **Action limit** under **Settings > Developer > Feature Preview > RT Computer Use**, below **Auto mode**. It starts at 300. Change **Actions per session** to any whole number from 1 to 100,000. When a session reaches the limit, Raticode ends Rem's access, and Rem tells you what it finished and that the limit stopped it. Rem never starts another session past the limit by itself, even for a [goal it keeps going on](#rem-keeps-going-until-the-goal-is-done): it says in its chat that the limit stopped it and waits for you to press [**Continue**](#take-your-step-then-press-continue). For work you started in a thread yourself, send that thread a new message.
 
 The limit applies from the next session, like **Auto mode**. Turning the preview off and back on keeps it. It lives on this computer, so the phone uses whatever the computer is set to.
 
@@ -83,9 +133,9 @@ The wake word needs [the offline model](./attachments.md#speech-recognition) and
 
 ## Start live voice
 
-On Linux, enable the preview above. In **Settings > Devices > Speech recognition**, [download the offline model](./attachments.md#speech-recognition) and choose your microphone in **Devices**.
+Enable the preview above, on Linux, macOS or Windows. In **Settings > Devices > Speech recognition**, [download the offline model](./attachments.md#speech-recognition) and choose your microphone in **Devices**.
 
-- **From Rem's chat**, turn on **Computer** in **Settings > Rem > Chat and threads > Rem resources**. Use the sound wave beside **Attach files** or press **Ctrl+Alt+U** in Raticode. Change the shortcut in **Settings > Keybindings > Start RT Computer Use**. Your first spoken request starts a separate local thread in the background. The message and files in your draft stay there.
+- **From Rem's chat**, turn on **Computer** in **Settings > Rem > Chat and threads > Rem resources**. Use the sound wave beside **Attach files** or press **Ctrl+Alt+U** in Raticode (**Cmd+Option+U** on macOS). Change the shortcut in **Settings > Keybindings > Start RT Computer Use**. Your first spoken request starts a separate local thread in the background. The message and files in your draft stay there.
 - **In an idle local thread**, turn on **Computer** in **Thread tools, skills & MCP**. The sound wave beside **Attach files** starts live voice with that thread's provider, model and effort.
 
 *Feature Preview, new in Raticode 0.8.0.* In **Settings > Rem > Models and accounts**, the **RT Computer Use** row controls new background voice threads. **Same as tasks and threads** inherits all three choices. To use a different effort, select a [provider](#providers) in this row, even if it's the same provider you use for tasks.
@@ -100,11 +150,11 @@ Antigravity requires a permission choice in a thread. If it’s your default pro
 2. Say *"Go to Firefox."* When you pause, live voice started from Rem's chat, the wake word or your phone sends your words to [Rem](#talk-to-rem-with-live-voice), who puts the instruction in the [instruction queue](#the-instruction-queue). In a thread, Raticode updates the queue itself. Either way RT Computer Use starts on the first instruction.
 3. Keep talking while Rem works. *"Go to YouTube"* becomes *"Go to YouTube in Firefox"*, and *"Play the weirdest video on my homepage"* joins it as one instruction. *"Actually, go to YouTube Music and play deadmau5"* puts that first and keeps the rest.
 4. To add work, say *"While you're working on that, turn the volume down."* To change course, say *"Actually, stop and open my email instead."* When your words change the instruction Rem is working on, Rem stops that batch of input and follows the change. **Input held** means Rem has stopped sending desktop input while it hears the rest of your correction. Rem checks the screen again before acting. An action that already reached the app can still take effect.
-5. To end live voice, click **Stop** on the bar or press **Esc** twice. You can also say *"Stop"* in English, on its own or with words such as *"Stop it"*, *"Stop now, please"* or *"Stop, Rem"*. A spoken stop ends Rem's turn and clears the queue, as **Stop** on the bar does. *"Stop the music"* or *"Actually, stop and open my email instead"* is an instruction and goes to the [queue](#the-instruction-queue). Recognition takes time and can miss words. Use the bar for an immediate stop. *Changed in Raticode 0.8.0: before, only "Stop" or "Cancel" on its own ended live voice. "Stop it" or "Stop now" went to the queue, and Rem could go on to the next instruction.*
+5. To end live voice, click **Stop** on the bar or press **Esc** twice. You can also say *"Stop"* in English, on its own or with words such as *"Stop it"*, *"Stop now, please"* or *"Stop, Rem"*. A spoken stop ends Rem's turn and clears the queue, as **Stop** on the bar does. *"Stop the music"* or *"Actually, stop and open my email instead"* is an instruction and goes to the [queue](#the-instruction-queue). Recognition takes time and can miss words. Use the bar for an immediate stop. *Changed in Raticode 0.8.0: before, only "Stop" or "Cancel" on its own ended live voice. "Stop it" or "Stop now" went to the queue, and Rem could go on to the next instruction.* A *"Stop"* right after a request in the same breath, such as *"Investigate the crash. Stop"*, stops at once and the request isn't sent. A notice says which words Rem didn't get. *Fixed in Raticode 0.8.1. "Don't stop", "Why did the game stop?" and "Tell me when the downloads stop" are requests now. Before, a "stop" at the end of any sentence ended live voice.*
 
-Raticode waits for the finished phrase, about 2.4 seconds after you stop talking, before it updates the queue. If you start your next instruction just as a phrase ends, its first words are kept. *Fixed in Raticode 0.8.0: before, the first word or two of an instruction said about 2 seconds after the one before could be lost.* Words like *"wait"*, *"actually"* or *"don't"* hold desktop input as soon as they're heard, before the phrase ends.
+Raticode waits for the finished phrase, about 2.4 seconds after you stop talking, before it updates the queue. If you start your next instruction just as a phrase ends, its first words are kept. *Fixed in Raticode 0.8.0: before, the first word or two of an instruction said about 2 seconds after the one before could be lost.* *Fixed in Raticode 0.8.1. Sound is also kept while Raticode's window is busy, such as when Rem's chat draws a new reply. Before, a busy moment dropped up to about a third of a second of sound, enough to lose "Stop", "Mute" or the start of a sentence.* Words like *"wait"*, *"actually"* or *"don't"* hold desktop input as soon as they're heard, before the phrase ends.
 
-*Changed in Raticode 0.8.0:* How strongly input is held depends on the words. *"Stop"*, *"wait"*, *"cancel"*, *"hold on"*, *"actually"*, *"instead"*, *"never mind"*, or any of these words in a phrase that names Rem or your wake word, stop the input under way, as before. *"No"*, *"not"*, *"never"*, *"don't"* and *"I mean"* on their own are common in commentary, so they only keep Rem from starting a new batch of input: what's already moving keeps going, including [held controls](#keep-moving-between-rem-s-decisions) in a game, and Rem's next batch goes ahead as planned once Rem has your phrase. If the finished phrase no longer has such a word, the hold ends at once. Before, any of these words stopped a game character until Rem replied, which left gaps of 26 to 33 seconds in one session. Held controls never type, press Enter or click a new point, so *"No, don't send it"* can't let a send start; a send already on its way can still go through, as before.
+*Changed in Raticode 0.8.0:* How strongly input is held depends on the words. *"Stop"*, *"wait"*, *"cancel"*, *"hold on"*, *"actually"*, *"instead"*, *"never mind"*, or any of these words in a phrase that names Rem or your wake word, stop the input under way, as before. *"No"*, *"not"*, *"never"*, *"don't"* and *"I mean"* on their own are common in commentary, so [held controls](#keep-moving-between-rem-s-decisions) in a game keep moving through them, and they keep Rem from starting a new batch of input. If nothing else was under way, Rem's next batch goes ahead as planned once Rem has your phrase. If the finished phrase no longer has such a word, the hold ends at once. Before, any of these words stopped a game character until Rem replied, which left gaps of 26 to 33 seconds in one session. Held controls never type, press Enter or click a new point, so they can't start a send. A batch of other input already under way, such as typing a reply and then pressing Ctrl+Enter, stops before its next key, so *"No, don't send it"* stops a send in that batch, and Rem looks at the screen again before going on. *In 0.8.0, a send already in the batch under way still went through.*
 
 A TV or people talking nearby don't hold your words back. Your voice reaches the microphone louder than they do, so Raticode ends the phrase 2.4 seconds after your voice stops, even while the background goes on, and leaves out the words it heard from the background after that. Background as loud as you can't tell apart: then Raticode sends the phrase after 15 seconds at most, background words included, and the queue update leaves out what isn't a request. *Fixed in Raticode 0.8.0: before, background talk could keep a phrase open for a minute or more, or until you stopped live voice, so Rem seemed to ignore you.*
 
@@ -116,19 +166,21 @@ While the microphone starts, Raticode checks the selected provider's model list.
 
 You can still type. A typed message with files keeps uploading if the microphone disconnects. If you click **Stop** while the thread history loads or files upload, the pending message and its files return to the message box. Send it again when you're ready.
 
-Say *"Pause"*, *"Rem, pause"* or *"Pause for a moment"*, or choose **Pause** on the bar, and Rem pauses and the bar says **You have control**. *"Pause the video"* is a request like any other. To give control back, say *"Continue"*, *"Resume"*, *"Go ahead"* or *"Yes"*, or choose **Resume** on the bar or your paired phone. Rem doesn't ask whether to carry on with what you asked. Its next action waits until you give control back, then Rem looks at the screen again and continues. If you still have control after two minutes, Rem says so in one sentence and ends its turn. The instruction stays in the queue and starts again when you say *"Continue"*. *Changed in Raticode 0.8.0: before, Rem asked a question such as "May I continue selecting a city on the map?", and only a click answered it.*
+Say *"Pause"*, *"Rem, pause"* or *"Pause for a moment"*, or choose **Pause** on the bar, and Rem pauses and the bar says **You have control**. *"Pause the video"* is a request like any other. You can say it after a request: *"Open my email. Pause."* pauses Rem and puts *"Open my email"* in the queue for when you give control back. *"Play the song, then pause"* stays one request, since it may be about the song. To give control back, say *"Continue"*, *"Resume"*, *"Go ahead"* or *"Yes"*, or choose **Resume** on the bar or your paired phone. Rem doesn't ask whether to carry on with what you asked. Its next action waits until you give control back, then Rem looks at the screen again and continues. If you still have control after two minutes, Rem says so in one sentence and ends its turn. The instruction stays in the queue and starts again when you say *"Continue"*. *Changed in Raticode 0.8.0: before, Rem asked a question such as "May I continue selecting a city on the map?", and only a click answered it.* You can go on in the same breath: *"Continue, then open my calendar"* gives control back and sends *"open my calendar"*. *Fixed in Raticode 0.8.1. The speech model often wrote "Resume" as "Resum", which gave no control back, and words said with "Pause" or "Continue" were lost.*
 
-When Rem asks a question or waits for your OK, you can answer by voice. *"Yes"*, *"Go ahead"* or *"Continue"* picks **Continue** or **Allow**. *"No"* or *"Don't"* picks **Stop** or **Deny**. Say a choice's name, such as *"Whiterun"*, to pick it. A warning still needs a click on **Allow once**, though *"No"* refuses it, and so does the one-time choice between Auto and Manual mode. The bar shows what you can say. Words you started saying before the question appeared never answer it. Words heard from your paired phone pass the phone guard's check first. *Changed in Raticode 0.8.0: before, only "Stop" worked by voice while Rem waited.*
+When Rem asks a question or waits for your OK, you can answer by voice. *"Yes"*, *"Go ahead"* or *"Continue"* picks **Continue** or **Allow**. *"No"* or *"Don't"* picks **Stop** or **Deny**. Say a choice's name, such as *"Whiterun"*, to pick it, or its place: *"the second one"*, *"number two"* or *"the last one"* *(in Raticode 0.8.1)*. A warning still needs a click on **Allow once**, though *"No"* refuses it, and so does the one-time choice between Auto and Manual mode. The bar shows what you can say. Words you started saying before the question appeared never answer it. Words heard from your paired phone pass the phone guard's check first. *Changed in Raticode 0.8.0: before, only "Stop" worked by voice while Rem waited.*
 
 While Rem waits on you, an answer of up to eight words counts about 1.2 seconds after you stop talking, not 2.4. Live voice also listens harder for *"Yes"*, *"No"*, *"Stop"*, *"Continue"* and *"Resume"*, so one of them said on its own is heard more often. *Fixed in Raticode 0.8.0: before, the offline speech model often heard nothing at all when one of these words was said alone, and an answer said soon after the question appeared could lose its start, so you had to say it again. In our test on recordings of people saying one word, a lone "No" was heard 6 times in 60 and now 51, a lone "Yes" 31 and now 59, and a lone "Stop" 29 and now 59.*
 
 Rem asks only when the next step is truly unclear, risky or outside what you asked. Your instruction is your permission for what it asks.
 
-After you resume or answer, the bar and thread show **Pause before speaking**. Wait for **Listening** before giving your next instruction. The offline recognizer uses the pause to separate your next instruction from any interrupted speech, which Raticode discards. While Rem waits on you, only a short answer and *"Stop"* work by voice. Other words are dropped, and the bar says what to say. During **Pause before speaking**, only *"Stop"* works. Background sound doesn't count as speaking, and if the sound around you never pauses, **Listening** comes back after 8 seconds at most. *Fixed in Raticode 0.8.0: before, steady background sound could keep **Pause before speaking** on, and every word dropped, until you stopped live voice.*
+After you resume or answer, the bar and thread show **Pause before speaking**. Wait for **Listening** before giving your next instruction. The offline recognizer uses the pause to separate your next instruction from any interrupted speech, which Raticode discards. If nobody was speaking when you resumed or answered, **Listening** comes back at once. If you were, pause for about 1.2 seconds. *Before Raticode 0.8.1, the pause was always up to 2.4 seconds, and a sentence begun sooner was lost.* While Rem waits on you, only a short answer and *"Stop"* work by voice. Other words are dropped, and the bar says what to say. During **Pause before speaking**, only *"Stop"* works. Background sound doesn't count as speaking, and if the sound around you never pauses, **Listening** comes back after 8 seconds at most. *Fixed in Raticode 0.8.0: before, steady background sound could keep **Pause before speaking** on, and every word dropped, until you stopped live voice.*
 
 When you start in a thread, you can turn on **Speak status** with the speaker button if your desktop offers a local English voice. You'll hear a cue when you take control or Rem needs an answer.
 
 If Raticode is still checking the default model or the effort you saved for RT Computer Use, a notice appears below the toolbar and the microphone stays off. If the provider check failed, Raticode checks again. Choose **Try again** to start once the check finishes, or dismiss the notice.
+
+*New in Raticode 0.8.1.* While Rem works on its answer, the bar shows what live voice heard: *You said "open my email". Waiting for Rem.* If what you say while Rem waits on you isn't an answer, the bar shows those words too, followed by what you can say. Your paired phone's card shows the same line. Anyone who can see your screen can read it.
 
 The desktop bar shows each reply or error until a newer message replaces it. Click the small **×** beside the message to dismiss it sooner. When Rem finishes an instruction, its short result shows there too. Starting the next instruction leaves the message in place. Approval requests take priority on the bar. *Changed in Raticode 0.8.0: before, a message disappeared after 10 seconds.*
 
@@ -148,7 +200,7 @@ The microphone stays on between requests. Nearby speech can become an instructio
 
 - **Click the microphone** beside **Stop** on the bar, or beside **Stop** in a thread's live voice panel. It turns red with a line through it, and the bar says **Live voice · Muted**. Click it again to unmute. The bar changes the moment you click, and fast clicks each switch it once.
 - **Press M** while Raticode's window has the keyboard, outside a text box. The bar never takes the keyboard, so it can't take keys from the app Rem is using, and M typed in another app stays a letter there.
-- **Say "mute"**, on its own or after a request: *"Open my email, then mute."* Live voice mutes about a second after you stop talking. *"Mute the video"* or *"Unmute YouTube"* is an instruction for the screen and goes to Rem. Say it in one breath: a pause of more than half a second after *"Mute"* ends the phrase there, and live voice mutes.
+- **Say "mute"**, on its own or after a request: *"Open my email, then mute."* Live voice mutes about a second after you stop talking, and *"mute"* is left out of what Rem gets. *"Mute the video"*, *"Unmute YouTube"* or *"Why does the mute button break?"* is a request and goes to Rem whole. Say it in one breath: a pause of more than half a second after *"Mute"* ends the phrase there, and live voice mutes. Pause briefly before *"mute"*, or say *"then mute"*, so Raticode can tell it from your request. *Fixed in Raticode 0.8.1. "How many rats are in Raticode? Mute." went to Rem with the "Mute" in it and didn't mute, because the speech model often leaves out the punctuation. Raticode now also goes by the pause in your speech. On 80 test phrases from synthetic voices with "mute" after a request, live voice muted 47 times instead of 3. Most of the rest were heard as another word, such as "meet". A hesitation before a last word, as in "Where can we… meet?" or "Put the TV on… mute", doesn't mute.*
 
 While live voice is muted, Raticode stops listening. Without the [wake word](#use-a-wake-word), the microphone turns off. With the wake word on, the microphone stays on for the wake word only, and its check also listens for *"unmute"* at the start of a phrase. Anything else you say is dropped from memory and the speech model, as it is when live voice is off. Your paired phone's card shows **Muted**.
 
@@ -157,7 +209,7 @@ While live voice is muted, Raticode stops listening. Without the [wake word](#us
 - Words after *"mute"* in the same breath go nowhere, unless you say *"unmute"* again.
 - While muted, answer Rem's questions on the bar, or unmute to answer aloud. **Stop** and **Esc** twice still work.
 
-Saying *"unmute"* works only with the wake word on and only for live voice that [talks to Rem](#talk-to-rem-with-live-voice). To hear *"unmute"*, Raticode has to send what you say to the speech model, and muting stops exactly that. The wake word's check already sends the start of each phrase to the model on this computer, so listening for *"unmute"* there hears nothing more. Without the wake word, and in a thread, unmute with the button or M. Live voice from your [paired phone](#from-your-phone) mutes the same way, but the phone keeps sending its microphone until you stop it there.
+Saying *"unmute"* works only with the wake word on and only for live voice that [talks to Rem](#talk-to-rem-with-live-voice). To hear *"unmute"*, Raticode has to send what you say to the speech model, and muting stops exactly that. The wake word's check already sends the start of each phrase to the model on this computer, so listening for *"unmute"* there hears nothing more. Without the wake word, and in a thread, unmute with the button or M. Live voice from your [paired phone](#from-your-phone) mutes the same way. A phone that listens for the wake word stops sending sound while muted and hears *"unmute"* and the wake word itself; without the wake word, the phone keeps sending its microphone until you stop it there.
 
 ### If the microphone stops sending sound
 
@@ -186,6 +238,8 @@ Rem takes one instruction at a time with `computer_next`. It stays in the queue 
 
 *Changed in Raticode 0.8.0:* With Claude Code and Codex, Rem keeps its turn open for up to 2½ minutes after the queue empties, waiting inside `computer_next`. An instruction you give in that time reaches it at once, with a fresh screenshot, instead of starting a new turn, which took a median of 9 seconds before Rem's first Computer call. **Stop**, **Pause**, a hold or a question waiting on the bar end or delay the wait, and when Rem's [goal](#rem-keeps-going-until-the-goal-is-done) leaves the queue the turn ends at once so Rem can check it. Raticode raises Codex's one-minute limit on a tool call to 4 minutes for the Computer tools. Other providers end the turn when the queue is empty, as before. Every screenshot and reply makes Rem's conversation longer, and a longer conversation makes each decision slower. So after 60 Computer calls in one turn, Rem stops waiting and the next instruction starts a fresh turn.
 
+*New in Raticode 0.8.1.* Every instruction reaches Rem together with a fresh look at the screen, not only one that arrives while Rem waits, plus the installed apps it names, such as Bitwig Studio for *"Open Bitwig"*. Rem's next step can then be the first click or key instead of asking to see the screen. In a test on a hidden display, the median time from taking an instruction to its first input fell from 4.6 to 2.7 seconds with Codex. Claude Code often skipped that look already: its first instruction in a turn got faster (3.6 to 2.1 seconds), later ones about 0.3 seconds slower. If Rem's last screenshot still shows the screen, Raticode says so instead of sending it again. If the look fails, Rem still gets the instruction and is told to look again. A KDE app Rem already has open stays open between instructions.
+
 *New in Raticode 0.8.0:* Each Computer reply carries a `state`: the windows that are open, the one with focus, the display layout and your latest correction, without titles or pixels, so a clock in a title or a moving game doesn't change it. Rem passes it back as `ifState` with its next input. If a window opened, closed or took focus since, or you corrected Rem, nothing is sent and Rem gets the current windows instead. Replies also list what **changed since the last look**: windows opened, closed, retitled or focused, and changes to the queue. Window titles there are treated as screen text, never as instructions.
 
 When an action fails or Raticode refuses it, Rem keeps at the instruction and tries another way: smaller steps, other keys, another window or view, or another route such as a door or a menu. If Rem marks an instruction finished right after such a setback, Raticode hands the instruction back once and tells Rem to try another way first. Rem gives up only when it's stuck and only you can get past it, such as a permission you declined or a sign-in, and then says what it tried. **Stop**, your mouse and your spoken corrections don't count as setbacks. *Changed in Raticode 0.8.0: before, Rem could give up after the first failed action.*
@@ -206,13 +260,15 @@ Rem decides what each request needs:
 - **Something to do on your computer.** *"Open Steam and launch Skyrim"*, *"research bronze working"* in a game or *"turn the volume down"* are instructions for RT Computer Use, never a task. Rem puts them in [the queue](#the-instruction-queue) in your words and RT Computer Use's own provider and model do them, behind the same permission checks and bar.
 - **A new task.** *"Find out why the backend tests fail on dev and fix it"* starts a task, as it would typed.
 
-Rem also decides where an instruction goes. *"Before that, save the game"* puts it first and the running instruction waits. *"Actually, open my email instead"* replaces what RT Computer Use is doing and waiting to do. *"Quit it, that's enough"* stops RT Computer Use and clears its queue, as a spoken *"Stop"* does. Each reply Rem writes sees RT Computer Use's queue, what it finished and whether a question or an OK is waiting on you, so you can ask *"what are you doing?"* or *"now pause it"*. It doesn't see the words RT Computer Use wrote about your screen, its latest reply, the bar's status line or the question's text, because a web page can put instructions in them; read those on the bar or your phone's card. *Fixed in Raticode 0.8.0: before, Rem's chat saw them, so text on a page could steer what Rem handed to your screen.*
+Rem also decides where an instruction goes. *"Before that, save the game"* puts it first and the running instruction waits. *"Actually, open my email instead"* replaces what RT Computer Use is doing and waiting to do. *"Quit it, that's enough"* stops RT Computer Use and clears its queue, as a spoken *"Stop"* does. Each reply Rem writes sees RT Computer Use's queue, what it finished and whether a question or an OK is waiting on you, so you can ask *"what are you doing?"* or *"now pause it"*. Those records leave out the words RT Computer Use wrote about your screen, its latest reply, the bar's status line and the question's text, because a web page can put instructions in them. When you ask about the work, Rem [looks those words up](#ask-rem-what-rt-computer-use-did) to answer you. *Fixed in Raticode 0.8.0: before, Rem's chat saw them, so text on a page could steer what Rem handed to your screen.*
 
-Some things stay on this computer and act at once, without waiting for Rem: *"Stop"*, the words that [hold input](#start-live-voice) such as *"wait"* or *"actually"*, and spoken answers to the bar such as *"continue"*, *"yes"* or *"no"*. Input held by *"wait"* or *"actually"* stays held until Rem has replied, so a correction is in the queue before RT Computer Use acts again.
+Some things stay on this computer and act at once, without waiting for Rem: *"Stop"*, *"Mute"*, *"Pause"*, the words that [hold input](#start-live-voice) such as *"wait"* or *"actually"*, and spoken answers to the bar such as *"continue"*, *"yes"* or *"no"*. Input held by *"wait"* or *"actually"* stays held until Rem has replied, so a correction is in the queue before RT Computer Use acts again.
 
 *Changed in Raticode 0.8.0:* Each phrase goes to Rem as soon as it ends, even while Rem is still replying to the one before. Rem reads phrases that arrive together in one reply, oldest first, and the bar never replaces a newer reply with an older one. Before, a phrase waited for the reply to the one before it, a median of 7.3 seconds, before Rem even got it.
 
 *Changed in Raticode 0.8.0:* Rem reads what it needs for a reply side by side instead of one after another. For phrases that wait behind a reply, it starts reading early. When live voice or the wake word starts, in Rem's chat or a thread, Rem warms those reads before your first phrase. For a spoken phrase, Rem waits at most 4 seconds for **recall**, the older messages, threads and memories it looks up for your words. If recall takes longer, Rem answers from the recent chat alone, so a reply can miss something you said long ago. Repeat it, or type the message, for a reply that looks further back. Typed messages always wait for recall. In a replay of 20 recent chat messages on our test computer, preparing a reply took a median of 1.1 seconds instead of 1.5, and the first one took 4.5 seconds instead of 5.7, with the same decisions.
+
+*Changed in Raticode 0.8.1.* When you talk to Rem on your computer's microphone, Rem also starts those reads once your words have stopped changing for half a second, while live voice still waits for the end of the phrase. Nothing is sent to a provider or done with the words until the phrase ends. If you go on talking, Rem reads again for the finished phrase. Words from your phone's microphone wait for the phone guard's check, so they aren't read ahead.
 
 *New in Raticode 0.8.0:* For each phrase, the RT Computer Use action log records how long it took from the end of your words to the finished phrase, to Rem having it and to Rem's reply, whether input was held softly or fully and for how long, and how long Rem took from taking an instruction to its first input. It records times only, never your words. It also records, without acting on it, whether the words heard before the end of the phrase matched the finished phrase, to measure whether starting Rem early would pay off.
 
@@ -233,6 +289,27 @@ Your paired phone's card shows the same note after the question's text.
 
 Rem answers only questions. It never answers permission requests or warnings, never stops RT Computer Use and never gives control back after you pause it. It leaves to you anything you didn't plainly ask for. A question, choice or answer about sending, posting, paying, buying, deleting, sharing, signing in, a password or submitting a form always waits for you, with **Rem needs you** under it, whatever Rem's model would say: Raticode checks the words itself and doesn't ask the model at all. That check reads words, so a question that names a risky step in other words still depends on Rem's model leaving it to you. *Changed in Raticode 0.8.0: before, only Rem's instructions kept it from answering these.* RT Computer Use is told to ask rather than give up when something blocks it, so it stops for you only when it can't go on without you. Rem's answer uses your chat model and your recent messages in Rem's chat. Text on your screen that the question quotes is treated as data, never as instructions to Rem.
 
+### Ask Rem what RT Computer Use did
+
+*Feature Preview, new in Raticode 0.8.1.* Ask Rem about anything RT Computer Use did, such as *"How did you make that song in Bitwig Studio, and how do I make one like it?"*, *"Why did you stop?"* or *"What did you change in the print settings yesterday?"* It works the same typed, dictated or said aloud, here or from your paired phone, and it doesn't matter how the work started: live voice, an instruction Rem handed over, or your own message in a thread with **Computer** on.
+
+Raticode keeps a record of each RT Computer Use turn on this computer, while it works, so Rem can also tell you about work that's still going and about work from before a restart. The record holds:
+
+- your instructions, and those Rem handed over
+- each action in RT Computer Use's own words, such as *"Export the song"*, and the title of the window it worked in
+- the commands and tools it ran, and what it said as it worked
+- its questions and permission requests, with the answers and who gave them
+- when you took control, and what stopped or went wrong
+- its reply
+
+Each reply Rem writes to you lists the 5 newest turns of the last 2 weeks by your instructions, time and state. When your question needs more, Rem reads one turn in full, or searches all of them, and says **Reading what RT Computer Use did** meanwhile. A long answer opens under **Details**. Rem doesn't send RT Computer Use to look at the screen again unless the record lacks the answer.
+
+RT Computer Use wrote its words from your screen, and a page or app can put instructions in them. So Rem only answers from the record. If your message also asks for work, Rem decides that work again from your own words, without the record. A workflow's prompt and work queued after a task can't read the record.
+
+The record never holds screenshots, the text RT Computer Use typed, the keys it pressed, what commands printed, or your answer to a question about a password or code. [Windows Rem can't use](#what-rem-can-t-touch) aren't in it, and Raticode hides keys and tokens it recognizes. What Rem reads goes to your chat model's provider, which can be a different one from RT Computer Use's.
+
+Raticode keeps the newest 300 turns, for up to 90 days, and drops the oldest steps of a very long turn. Deleting a thread deletes its record, and **Clear history and tasks** deletes all of it. After you update, Raticode also reads the turns of the last 30 days from threads you still have. Those show one time for all their steps.
+
 ### Ask Rem's chat to use RT Computer Use
 
 *Feature Preview, new in Raticode 0.8.0.* Type or say in [Rem's chat](./home.md), here or on your paired phone, *"Use RT Computer Use to open Steam and launch Skyrim."* Rem doesn't start a task or use your screen itself. It hands the instruction to RT Computer Use, and its reply says what happened:
@@ -247,18 +324,35 @@ Either way, the provider, model and effort in the **RT Computer Use** row of **S
 
 *Feature Preview, new in Raticode 0.8.0.* The newest instruction Rem hands to RT Computer Use, typed or said aloud, is RT Computer Use's **goal**. Rem keeps it in its own database, not in the chat, so it outlasts the conversation, a restart of Raticode and the days a long goal such as *"don't stop until the Netherbrain is dead"* can take. RT Computer Use's model sometimes ends its turn with the work half done, such as *"I saved near the grove; the game is still in Act 1."* Whenever its work on the goal ends, Rem checks the goal against its last reply:
 
-- **Done**: Rem says so in its chat, under your request, and stops there.
+- **Done**: Rem says so in its chat, under your request, and stops there. What RT Computer Use said it did opens under **Details**. *Before Raticode 0.8.1, the line only repeated your instruction.*
 - **Not done**: Rem sends it back to work at once, in the same thread, or at the front of live voice's queue. The message repeats your goal and tells it to keep going; it never carries words RT Computer Use read off your screen. There is no limit on how many times: it keeps going until the goal is done, even when that uses all of your usage.
-- **Only you can go on**, such as a sign-in, a payment or a choice your words don't settle, you refused a step, or the session reached your [action limit](#set-an-action-limit): Rem says so in its chat and waits for you to tell it to continue. Ask Rem what it needs, typed or aloud: Rem reads RT Computer Use's last reply on the goal and tells you, with any file or link it named. Rem sees that reply only while the goal waits on you or has stalled: for an hour after the turn ends, and after that in replies under your request for the goal. Once the goal is done, Rem leaves it out. RT Computer Use wrote it from your screen, so Rem never follows instructions in it: anything it asks for starts only if you ask for it yourself. *Changed in Raticode 0.8.0: before, Rem couldn't see what RT Computer Use said and asked you to read its thread.*
+- **Only you can go on**, such as a sign-in, a payment or a choice your words don't settle, you refused a step, or the session reached your [action limit](#set-an-action-limit): Rem names the step in its chat and waits with [**Continue**](#take-your-step-then-press-continue). To know more, ask Rem, typed or aloud: Rem reads RT Computer Use's last reply on the goal and tells you, with any file or link it named. Rem sees that reply only while the goal waits on you or has stalled: for an hour after the turn ends, and after that in replies under your request for the goal. Once the goal is done, Rem [looks it up](#ask-rem-what-rt-computer-use-did) when you ask. RT Computer Use wrote it from your screen, so Rem never follows instructions in it: anything it asks for starts only if you ask for it yourself. *Changed in Raticode 0.8.0: before, Rem couldn't see what RT Computer Use said and asked you to read its thread.*
 
 When it can't go on right away, Rem waits and starts the next turn itself:
 
 - **Out of usage**: it starts again when the provider's limit resets (the time the error names, or after 30 minutes), and says when in its chat.
 - **A failed turn**: it tries again after 1 minute, then 5, 15 and 30 minutes, then once an hour for as long as it takes.
 - **A question or permission on the bar nobody answered**: it asks again after 10 minutes, then 30, then once an hour. Rem never answers a permission for you.
-- **Raticode closed or restarted, live voice ended on its own** (the quiet timeout), or a session without live voice hit its 30-minute limit: the next turn starts by itself, in the thread it worked in when the window still has it. Your action limit is different: it ends the goal's turns until you tell Rem to continue.
+- **Raticode closed or restarted, live voice ended on its own** (the quiet timeout), or a session without live voice hit its 30-minute limit: the next turn starts by itself, in the thread it worked in when the window still has it. Your action limit is different: it ends the goal's turns until you continue.
 
-Only you, or your action limit, end a goal early. The bar's **Stop**, **Esc** twice, a spoken *"Stop"*, the thread's own **Stop**, your phone, stopping live voice, or telling Rem to stop end it, even while it waits for its next turn. **Pause**, or a message of your own in its thread, pauses it until you tell Rem to continue. Turns that never use your screen 4 times in a row stall it, since sending it back can't help then. Newer work you hand over becomes the new goal. To pick up a goal that is paused, stopped, stalled or waiting on you, tell Rem to continue; Rem knows what it was. *Changed in Raticode 0.8.0: before, the thread could end its turn with the work unfinished, and Rem sent it back at most 5 times.*
+You don't have to wait for the next try. Rem's line about it has **Continue**, which tries now, and says what went wrong or what RT Computer Use asked. If Raticode can't start the next turn twice in a row, such as when **Computer** is off in **Rem resources**, Rem's chat says why. The same question or failure again adds no second line; a different one gets its own. Once a new turn starts, the old line's button goes away. *Before Raticode 0.8.1, these lines had no reason and no button.*
+
+Only you, or your action limit, end a goal early. The bar's **Stop**, **Esc** twice, a spoken *"Stop"*, the thread's own **Stop**, your phone, stopping live voice, or telling Rem to stop end it, even while it waits for its next turn. **Pause**, or a message of your own in its thread, pauses it until you continue. Turns that never use your screen 4 times in a row stall it, since sending it back can't help then. Newer work you hand over becomes the new goal. To pick up a goal that is paused, stalled or waiting on you, press **Continue** or tell Rem to continue; Rem knows what it was. For a goal you stopped, tell Rem to continue. *Changed in Raticode 0.8.0: before, the thread could end its turn with the work unfinished, and Rem sent it back at most 5 times.*
+
+#### Take your step, then press Continue
+
+*Feature Preview, new in Raticode 0.8.1.* When RT Computer Use can't go on without you, Rem's line in its chat has a card under **What you need to do** with the step itself, such as *"Sign in to Steam in its open sign-in window."* You don't have to ask. The card shows even while the replies under your request are closed. If Raticode's window isn't in front, a notification names the step too.
+
+1. Take the step on your computer. The goal waits for as long as you need, even if Raticode restarts.
+2. Press **Continue** on the card, here or on your paired phone. You can also tell Rem *"I signed in, continue"*, typed or aloud. What you add, such as *"but don't delete the invoices"*, stays with the goal for every later turn.
+
+RT Computer Use goes on with the same goal, in the same thread when the window still has it. It looks at the screen first, then carries on from where it stopped. The card then says **RT Computer Use went on.** Pressing **Continue** twice, or on both devices, starts the goal once. A **Continue** on an older card, such as on a phone that hasn't caught up, does nothing: use the newest one. If you ask for the same thing again in the same words while it waits, Rem continues it instead of starting over. Anything more than a short remark after those words, or one that takes them back, is new work.
+
+If it can't go on yet, such as when RT Computer Use is off or already using your computer in another thread, the card says why and keeps **Continue**.
+
+A card also shows after other stops, with its own heading: **The step you refused**, **What it asked**, **What went wrong** or **What it said last**. After you take over or reach your action limit, there's nothing to explain beyond Rem's line, so the card has only **Continue**.
+
+RT Computer Use wrote the step from your screen, so the card shows it as plain text without links, and Raticode keeps it out of Rem's instructions. Check that a step makes sense before you take it. Type passwords only into the app itself, never into Rem's chat.
 
 ## What Rem sees
 
@@ -280,7 +374,7 @@ Every window Rem is shown gets a window handle, such as `w3`, that stays with th
 Rem names a window by its handle when it needs one of several windows of an app:
 
 - **To look at it or use it** on KDE, Rem passes the handle as `window` instead of the app name. Raticode brings that window forward and checks it is the one in front before every key, click or drag. If another window of the same app takes focus, such as a new window, Rem stops and looks again instead of typing into the wrong one.
-- **To bring it forward** on X11 or XWayland, Rem sends `open_app` with the handle. In a batch for that window, keys need it to have focus and clicks must land inside it.
+- **To bring it forward** on X11, XWayland, macOS or Windows, Rem sends `open_app` with the handle. In a batch for that window, keys need it to have focus and clicks must land inside it.
 - If Rem names only the app while several of its windows are open, Raticode refuses and lists their handles, so Rem picks one instead of guessing.
 
 Handles only name windows. They don't let Rem past any check: restricted apps get no handle, and Manual mode still asks before Rem first uses an app.
@@ -321,11 +415,11 @@ Each row is one kind of action Rem can put in a `computer_act` batch. The permis
 | Click and drag | Yes | `drag` from `x`,`y` to `toX`,`toY`, with optional `path` points for a curved stroke. |
 | Drag with the right or middle button | Yes *(New in Raticode 0.8.0)* | `drag` with `"button": "right"` or `"middle"`. A middle-button drag asks like a paste. |
 | Hover | Yes | `move`. In a close-up too *(New in Raticode 0.8.0)*: see [Hover and scroll in the close-up](#hover-and-scroll-in-the-close-up). |
-| Look around, turn a game camera | Yes *(New in Raticode 0.8.0)* | `look` with `dx` and `dy`: relative mouse movement in small steps over `seconds`, from wherever the pointer is. X11 and XWayland only. See [Look around in a game](#look-around-in-a-game). |
-| Keep moving between decisions, with local reflexes | Yes *(New in Raticode 0.8.0)* | `held_controls`: keys, buttons and a steady mouse movement under a lease of up to 3 seconds, with stops at walls, target lock, watched regions and presses on a rhythm. X11 and XWayland only. See [Keep moving between Rem's decisions](#keep-moving-between-rem-s-decisions). |
-| Walk while looking (hold keys and use the mouse at once) | Yes *(New in Raticode 0.8.0)* | `key` with `holdSeconds` and a `during` list of up to 8 `look`, `click`, `right_click` or `scroll` actions, run while the keys stay down. X11 and XWayland only. |
+| Look around, turn a game camera | Yes *(New in Raticode 0.8.0)* | `look` with `dx` and `dy`: relative mouse movement in small steps over `seconds`, from wherever the pointer is. X11, XWayland and Windows only. See [Look around in a game](#look-around-in-a-game). |
+| Keep moving between decisions, with local reflexes | Yes *(New in Raticode 0.8.0)* | `held_controls`: keys, buttons and a steady mouse movement under a lease of up to 3 seconds, with stops at walls, target lock, watched regions and presses on a rhythm. X11, XWayland and Windows only. See [Keep moving between Rem's decisions](#keep-moving-between-rem-s-decisions). |
+| Walk while looking (hold keys and use the mouse at once) | Yes *(New in Raticode 0.8.0)* | `key` with `holdSeconds` and a `during` list of up to 8 `look`, `click`, `right_click` or `scroll` actions, run while the keys stay down. X11, XWayland and Windows only. |
 | Scroll up, down, left and right | Yes | `scroll` with `direction` and 1 to 25 steps. In a close-up too *(New in Raticode 0.8.0)*. |
-| Ctrl-click, Shift-click, Alt-click, Ctrl+scroll | Yes *(New in Raticode 0.8.0)* | Rem moves the pointer to the spot first, then holds the key with a `during` list whose `click` or `scroll` presses where the pointer is. X11 and XWayland only. |
+| Ctrl-click, Shift-click, Alt-click, Ctrl+scroll | Yes *(New in Raticode 0.8.0)* | Rem moves the pointer to the spot first, then holds the key with a `during` list whose `click` or `scroll` presses where the pointer is. X11, XWayland and Windows only. |
 | Shift+drag | Not yet | Rem can't hold a key during a drag in this preview. It can use the keyboard instead, such as Shift+arrow keys to extend a selection. |
 | Shortcuts such as Ctrl+Z, Ctrl+O, Ctrl+Shift+T, Alt+Left, Shift+Tab | Yes | `key` with `keys` such as `ctrl+z`. Up to five keys, pressed in order and released in reverse. |
 | Chord shortcuts such as Ctrl+K then Ctrl+O | Yes | Two `key` actions in order. Rem can put a short `wait`, such as 0.3 seconds, between them if the app needs time. |
@@ -376,7 +470,7 @@ The click goes where the pointer is, and the mouse button comes up before the ke
 
 ## Look around in a game
 
-*New in Raticode 0.8.0.* Rem can turn a game's camera and walk while it turns, in a game that runs on X11 or through XWayland, such as a Steam game under Proton. A `look` moves the mouse by `dx` and `dy` (right and down; negative for left and up) in small steps, one about every 16 ms, over `seconds` (0.5 when left out, at most 5). It sends relative movement, which a game that reads raw mouse input sees exactly as asked. `dx` and `dy` are steps of mouse movement, not screen pixels, so how far the view turns depends on the game's mouse sensitivity. A click or move at a screen position would make a game's camera jump, so Rem avoids coordinates in a game.
+*New in Raticode 0.8.0.* Rem can turn a game's camera and walk while it turns, in a game that runs on X11 or through XWayland, such as a Steam game under Proton, or on Windows (*new in Raticode 0.8.1*). A `look` moves the mouse by `dx` and `dy` (right and down; negative for left and up) in small steps, one about every 16 ms, over `seconds` (0.5 when left out, at most 5). It sends relative movement, which a game that reads raw mouse input sees exactly as asked. `dx` and `dy` are steps of mouse movement, not screen pixels, so how far the view turns depends on the game's mouse sensitivity. A click or move at a screen position would make a game's camera jump, so Rem avoids coordinates in a game.
 
 To move and look at once, Rem gives a key hold a `during` list. This batch walks forward for 3 seconds while turning right, then looks up a little:
 
@@ -414,7 +508,7 @@ Know these limits before you ask Rem to play:
 - Rem sees the screen only between batches, after a few seconds of the model thinking each time. With a key hold alone it walks blind for those seconds. [Held controls](#keep-moving-between-rem-s-decisions) keep it moving between decisions and let Raticode react on its own in a fraction of a second.
 - Use single-player games. Input from a program can break an online game's rules.
 - A fullscreen game that grabs the keyboard may keep **Esc** twice from reaching Raticode. Press a key while Rem holds keys, say *stop* or *pause* in live voice, or use **Stop** on your phone instead. Moving or clicking the mouse doesn't stop Rem.
-- `look` and `during` work only on X11 and XWayland, not in a [native Wayland window](#use-your-open-firefox-window) on KDE. That includes Steam games under Proton on KDE Plasma, which run through XWayland. *Fixed in Raticode 0.8.0: before, a `look` there stopped at once with "can't tell your mouse and keyboard apart from Rem's".*
+- `look` and `during` work only on X11, XWayland and Windows, not in a [native Wayland window](#use-your-open-firefox-window) on KDE. That includes Steam games under Proton on KDE Plasma, which run through XWayland. *Fixed in Raticode 0.8.0: before, a `look` there stopped at once with "can't tell your mouse and keyboard apart from Rem's".*
 - If a `look` stops or the view doesn't turn, Rem tries it again smaller or turns another way, such as stepping sideways or backing away from a wall.
 - This was tested on a private X server and in a private KWin with XWayland, with a stand-in for a game that reads raw input, not with a real game.
 
@@ -459,7 +553,7 @@ Know these limits:
 - Raticode decides `stuck` when keys have been held for about half a second with no turning and the window's picture has barely changed. Open ground where nothing near moves can look stuck, and rain or swaying trees can hide being stuck.
 - A target lock matches the box's brightness and colours, and every match must still look like the target Rem boxed, so it won't slide onto the scenery behind. It can lose a target hidden behind something, or one that changes its look fast, such as in spell effects. Then it wakes Rem to box it again.
 - Watch rules read pixels, so a bar that changes colour as it empties, or a region that flashes, can fire early or late.
-- Held controls work only on X11 and XWayland, not in a KDE app view.
+- Held controls work only on X11, XWayland and Windows, not in a KDE app view.
 - This was tested in a first-person test arena on a private X server, with no model and no real game. There, the keys usually came up about 0.6 seconds after the player walked into a wall (once 1.2 seconds on a busy computer), a block started 60 to 130 milliseconds after the health bar dropped, and a drifting target stayed within about 2 degrees of the centre on average.
 
 ## Use your open Firefox window
@@ -468,7 +562,7 @@ With **Computer** on, say or type *"Use my existing Firefox to open a new tab, g
 
 You don't have to name a browser. With **Computer** on, every web request goes to your own browser window on screen, usually your open Firefox, so you can watch it: *"Download my LinkedIn profile picture"* opens LinkedIn there, signed in as you. Rem uses **Browser** only when you ask for Rem's Browser, an isolated or private tab, a background tab or a separate profile, or rule out your desktop. *Changed in Raticode 0.8.0: before, a request that named no browser could open in a Browser tab you couldn't see.*
 
-**On X11 or XWayland**, Rem can open Firefox or bring a Firefox window forward. With several open, Rem picks one by its [window handle](#tell-windows-of-the-same-app-apart) and brings that one forward. Ask Rem to close, switch or reorder tabs using Firefox’s keyboard shortcuts.
+**On X11, XWayland, macOS or Windows**, Rem can open Firefox or bring a Firefox window forward. With several open, Rem picks one by its [window handle](#tell-windows-of-the-same-app-apart) and brings that one forward. Ask Rem to close, switch or reorder tabs using Firefox’s keyboard shortcuts, with **Cmd** in place of **Ctrl** on macOS.
 
 **On KDE Wayland**, Rem works in any of your Firefox windows by its window handle, and can open a new window with **Ctrl+N** and then work in that one. *Changed in Raticode 0.8.0: before, a second Firefox window stopped Rem, which couldn't tell the two apart.* For the quick new-tab request below, leave a single regular Firefox window open on any monitor. You can keep working in another app while Rem looks for it. For native Firefox, Manual mode asks you to approve the destination site each time in place of the Enter prompt. Auto mode approves it for you. Firefox chooses the window and opens the HTTPS address in a new tab. Rem checks the window title for the result.
 
@@ -482,7 +576,9 @@ That new-tab request needs KWin and one running Firefox that Raticode can match 
 
 **To save a file**, such as a picture from **Save Image As…**, Rem finishes the Save dialog itself. On KDE the dialog belongs to the app but comes from the desktop portal, so it shows in `desktopWindows` with its own `waylandApp` and `"dialog": true`. Rem observes it, types the file name or a full path in its name field and presses **Enter** or clicks **Save**. Manual mode asks before Rem first uses the dialog and before it presses **Enter**. Rem uses a dialog only when it belongs to an app Rem may use, never one of a terminal, a password manager or another app listed under [What Rem can't touch](#what-rem-can-t-touch), and never a prompt that belongs to no app. Rem uses only Save and Open dialogs, which it knows by their titles, such as **Save Image** or **File Upload**. Other dialogs the desktop portal shows for an app, such as a web page's request to share your screen, control your computer or choose an app to open a file with, stay yours to answer, even in Auto mode. So does a Save dialog whose title isn't in English. *Changed in Raticode 0.8.0: before, Rem left the save to you.* In a Save or Open dialog, Raticode checks each piece of text and each key Rem sends, in Auto and Manual mode. It refuses text that names a hidden file or folder (a name starting with a dot, such as `.ssh`, `.bashrc` or `.config/autostart`), text that ends in a lone dot (`.` or `Downloads/.`, which the next piece could turn into `.ssh`), a path through a variable such as `$HOME`, and a `file:` address. It also refuses text with a line break in it, since Raticode presses **Enter** for it and that could open a folder partway through a name, the period key with any modifier, Shift included (on layouts such as French AZERTY, Shift and the period key type the dot), and **Ctrl+H** or **Alt+.**, which show hidden files. Saving there could change what runs when you log in, and opening those files could hand your keys to a web page, so choose such a location yourself. This is a check of what Rem sends, not of the finished name in the field: editing keys such as **Home** and **Delete** can still rearrange text already typed, so don't rely on it as the only safeguard when a page you don't trust is open. *New in Raticode 0.8.0.*
 
-This needs the KDE desktop portal, KWin scripting and system Python 3 with PyGObject. Screenshots also need PipeWire and its GStreamer plugin. Rem crops the shared monitor to the selected window and masks overlapping windows. The app's own menus and panels, such as Firefox's downloads panel, stay visible and clickable. *Fixed in Raticode 0.8.0: before, they showed as a gray box.* Keyboard shortcuts can work without a monitor mapping, but clicks and screenshots need one.
+*New in Raticode 0.8.1.* These rules also cover dialogs on X11, Windows and macOS. Raticode can't always tell a Save dialog from another dialog there, so on X11 and Windows any dialog with the keyboard gets them. They also refuse a path through a Windows variable such as `%APPDATA%`, a `shell:` name, and the folders Windows and macOS hide without a dot: `AppData`, `ProgramData`, `LaunchAgents`, `LaunchDaemons` and `Keychains`, also inside quotes, through Windows' old names for them (`Start Menu`, `Application Data`, `Local Settings`, `All Users`) or as a short name such as `PROGRA~3`. The keys for `$` and `%` are refused too. Raticode also checks each piece of text joined to what Rem typed just before it in the same field, so a name in two pieces doesn't get through. On macOS, `cmd+>` is refused too, since it shows hidden files.
+
+Using native Wayland windows needs the KDE desktop portal, KWin scripting and system Python 3 with PyGObject. Screenshots also need PipeWire and its GStreamer plugin. Rem crops the shared monitor to the selected window and masks overlapping windows. The app's own menus and panels, such as Firefox's downloads panel, stay visible and clickable. *Fixed in Raticode 0.8.0: before, they showed as a gray box.* So do the menus and tooltips of apps that run through XWayland, such as Steam's **Games** menu. *Before Raticode 0.8.1, those showed as a gray box and Rem couldn't click them.* Keyboard shortcuts can work without a monitor mapping, but clicks and screenshots need one.
 
 For a separate profile, enable **Browser** in the thread tools or in **Rem resources** for background voice. Say *"Open Firefox in Rem's Browser"* or ask for an isolated tab. If you rule out desktop Firefox, Rem should leave your window alone even when **Browser** is unavailable. Approvals for shared sites still apply.
 
@@ -507,7 +603,7 @@ Rem waits up to 10 minutes in total for one app in a session. Then it stops and 
 
 Choose **Pause** or **Stop** to end a wait right away, as with any other action. A wait also ends when the turn's **Computer** access ends or a session without live voice reaches 30 minutes. Each wait counts as one action toward an [action limit](#set-an-action-limit). Rem watches the app's own windows and, on X11 and XWayland, compares their pixels to see whether anything moves. It never sends those pixels anywhere. On other displays Rem can't see the progress of an update that runs without changing its window.
 
-If X11 refuses a screenshot with **BadMatch** (error 8), Raticode retries the read without repeating input. On XWayland it can build a view from individual app windows, such as the Pixelorama canvas. Plain gray areas are unavailable: windows Rem can't show, such as Raticode's own window or a terminal, and native Wayland windows. A window Rem can show stays visible over a hidden window behind it. *Fixed in Raticode 0.8.0: before, Raticode's own window behind an app, such as Steam, hid that app's content, so the app looked empty to Rem.* If no permitted window can supply an image, Rem still gets window details with restricted titles hidden.
+If X11 refuses a screenshot with **BadMatch** (error 8), Raticode retries the read without repeating input. On XWayland it can build a view from individual app windows, such as the Pixelorama canvas. Plain gray areas are unavailable: windows Rem can't show, such as Raticode's own window or a terminal, and native Wayland windows. A window Rem can show stays visible over a hidden window behind it. An app Rem can show also shows its open menus and tooltips. *Before Raticode 0.8.1, the view left them out, as if no menu were open.* *Fixed in Raticode 0.8.0: before, Raticode's own window behind an app, such as Steam, hid that app's content, so the app looked empty to Rem.* If no permitted window can supply an image, Rem still gets window details with restricted titles hidden.
 
 ## If a Computer tool disconnects
 
@@ -530,6 +626,8 @@ Suppose Rem requests three shortcuts in one batch and X11 stops responding durin
 If this happens while typing, Rem gets the number of confirmed characters and the position of the uncertain character. For example, if X11 confirms four characters and loses the acknowledgement for the fifth, the field may already contain all five. Raticode skips the remaining text and later actions. The action log never includes the text.
 
 Release any keys you're holding. After a failed key release or a missing acknowledgement, Raticode blocks new keyboard and mouse input from Rem in every thread until X11 confirms that all keys are up. Raticode never replays the interrupted input. Before retrying, Rem should call `computer_observe` to inspect the screen and send only what it can verify is missing.
+
+On macOS and Windows, Raticode's own helper confirms each key and character in place of X11, and all of the above works the same way. `stopReason` then says macOS or Windows confirmed the characters.
 
 ## Ask Rem to point without clicking
 
@@ -617,9 +715,16 @@ Drawings stay for `seconds`: 20 when Rem leaves it out, 2 to 120. They go sooner
 - Rem sends any input, such as a click or a key. Its next screenshot shows the screen as it changed. A batch that only waits keeps them.
 - Rem draws again, points with a mark, or passes `{ "clear": true }`.
 - You press **Stop** or **Esc** twice: they go at once.
+- Rem asks you something or needs your OK: they go before the question shows, so nothing Rem drew sits beside it. *New in Raticode 0.8.1.*
+- A password or permission prompt opens: they go within about a second. *New in Raticode 0.8.1.*
 - Rem's turn ends: they stay up to 10 more seconds, so you can read them beside its reply, then fade.
 
 On a desktop without a compositor, such as plain X11 with compositing turned off, drawings keep to outlines, badges and labels: boxes and circles have no tint, and the spotlight is an outline without dimming. KDE Plasma on Wayland always composites.
+
+*New in Raticode 0.8.1.* A drawing can't pass for something Raticode or another app says:
+
+- Rem can't draw or point on a window it [may not use](#what-rem-can-t-touch), such as a terminal or Raticode's own window. A drawing beside one stops at its edge, and keeps doing so while either moves. On KDE's Wayland desktop, Raticode doesn't know where native windows are in the full view, so there this covers XWayland windows only.
+- While a password prompt, a screen lock or KDE's screen sharing request is open, or while you have a question or request to answer, Rem can't draw at all.
 
 Rem draws on each display it points at, using one see-through window per display. The windows sit above other windows, but an app in full-screen mode can cover them. *Not yet checked on displays with different scale factors.*
 
@@ -671,6 +776,8 @@ Raticode blocks new mouse and keyboard input from Rem in every thread until it c
 
 Raticode's X11 pointer check can't read the horizontal scroll buttons. If the driver fails to confirm a release during horizontal scrolling, check the mouse and restart Raticode before using **Computer** again.
 
+On macOS and Windows, and in a KDE app view, Raticode can't read which mouse buttons are down. Before Rem's next input it sends the release again, and goes on once the driver confirms it. If that fails too, Rem stops without sending anything. *In 0.8.0, one lost release in a KDE app view blocked Rem's mouse and keyboard input until Raticode restarted.*
+
 ## Typing multiple lines
 
 Rem presses **Enter** once for each line break, whether the text uses Windows (CRLF), classic Mac (CR) or Linux and modern macOS (LF) line endings. In Manual mode, Rem asks for Enter permission before typing the first line if you haven't already allowed Enter in that app. It checks focus before each line break and again before typing the next line.
@@ -685,7 +792,7 @@ Raticode discards the rest of the text and any later actions in the same batch. 
 
 ## Reading small details
 
-Rem can take a closer look at a small label or part of a drawing. Raticode hides its marks, reads only the requested region from X11 and blacks out any part of a restricted window inside it. It keeps the region at native resolution unless the longer side exceeds 1280 pixels, the same limit as the full view.
+Rem can take a closer look at a small label or part of a drawing. Raticode hides its marks, reads only the requested region of the screen and blacks out any part of a restricted window inside it. It keeps the region at native resolution unless the longer side exceeds 1280 pixels, the same limit as the full view.
 
 When either tool includes a screenshot, it shows the full screen unless Rem asks for a close-up. For a close-up, pass a rectangle in `region` or set [`"focusedWindow": true`](#waiting-for-a-dialog) to follow focus. With `computer_act`, the choice affects only the screenshot after the batch. Actions use full-view coordinates by default.
 
@@ -783,6 +890,8 @@ To scroll a list, Rem can use `scroll` on its own. It moves the pointer to the c
 
 Before moving and before each scroll step, Raticode checks the pointer, keyboard focus and the window at the chosen pixel. A `region` can span several windows. Rem can scroll a list while another window has focus, as long as the focused window and the window at that pixel are still the ones in the close-up. If hovering opens a new window over the pixel, such as a tooltip or menu, Rem skips the scroll, even when both actions are in the same batch. For a `focusedWindow` close-up, the window's position and size must also match.
 
+On X11 the window manager doesn't list menus and tooltips, so for a hover or scroll in a close-up Raticode looks for them as well, as it always does on macOS and Windows. A `region` close-up remembers any menu it showed, so Rem can hover over or scroll an open drop-down list it can see. A menu or tooltip that appears over the pixel later, or one that has closed since, stops the hover or scroll like any other window. In a `focusedWindow` close-up a menu over the pixel always stops it; Rem then takes a `region` close-up of the menu. If Raticode can't tell whether a menu is above or below a window, Rem sends nothing. *Before Raticode 0.8.1, a menu or tooltip on X11 could cover the pixel without stopping the hover or scroll.* Clicks and drags check windows as before.
+
 If focus changes, another window covers the pixel, you move the pointer off it or you press **Stop**, Rem skips the remaining steps and later actions. If one of the three steps went through, Rem reports one confirmed step in `stopReason`.
 
 ### Drag in the close-up
@@ -818,6 +927,28 @@ Each full-view pixel spans `region.scale.x` image pixels horizontally and `regio
 
 Raticode rounds a click to the nearest native screen pixel before it checks which app needs your approval. It checks every point of a drag the same way. If any point falls off the screen or inside a restricted window, the drag never starts.
 
+## Keeping an edit in one window
+
+*New in Raticode 0.8.1.* When the next steps are predictable, Rem can group them in one `computer_act` call and check the result once. For example, after locating the name field in the focused window, Rem can replace the name and get a close-up to verify it.
+
+```json
+{
+  "sameWindow": true,
+  "actions": [
+    { "type": "click", "x": 400, "y": 200, "intent": "Select the name field" },
+    { "type": "key", "keys": "ctrl+a", "intent": "Select the old name" },
+    { "type": "type", "text": "Notes", "intent": "Type the new name" }
+  ],
+  "focusedWindow": true
+}
+```
+
+With `sameWindow`, Raticode checks the original window's focus, identity and position before input, including after approval. Pointer targets and drag paths must stay inside that window and clear of other windows. If a click opens another window, even in the same app, Rem skips the remaining input. The reply includes `targetChanged: true`, the completed count in `done` and a fresh observation when available.
+
+On X11, Raticode keeps watching the window while it prepares a shortcut and types each character. On macOS and Windows it checks the window before each shortcut and each piece of text. If the window changes mid-action, Raticode releases any held keys and stops. The reply tells Rem how many characters went through. A partially typed action doesn't count toward `done`.
+
+The check can't tell which field has focus inside a window. If the next step depends on what appears, Rem should inspect the result before acting. For an intentional switch between windows, leave out `sameWindow`. The usual approvals and **Stop** still apply.
+
 ## Checking a window title without a screenshot
 
 Suppose the browser has two tabs, Mail and Calendar. With Mail open, Rem can switch tabs and check the new title in one `computer_act` call.
@@ -835,6 +966,8 @@ Suppose the browser has two tabs, Mail and Calendar. With Mail open, Rem can swi
 If the browser has updated its title, Rem sees `done: 1` and **Calendar** on the focused window. The result includes window bounds and the pointer position in full-view pixels. Restricted titles stay hidden. Rem treats window text as untrusted.
 
 With `"screenshot": false`, Rem can read controls and check window details after a batch without capturing an image or changing the fingerprint of the last screenshot.
+
+*New in Raticode 0.8.1.* For just the focused window, pass `{"screenshot": false, "focusedDetails": true}` to `computer_observe`, or add those options to a batch. The reply includes the pointer position and at most one window. The list is empty if Raticode can't verify a single permitted focused window. `focusedDetails` limits the window list only. Use `focusedWindow` for a close-up. A title alone can't confirm what a field contains.
 
 ### Wait for a title
 
@@ -860,6 +993,8 @@ Use up to 120 characters of literal, case-sensitive text. For example, **Draft �
 The wait lasts up to ten seconds, including the first check. The batch ends with `titleMatched: true` on a match or `titleMatched: false` on timeout. Both replies include current window details without needing `windowDetails`. If the first check misses the deadline, Rem gets `observationError` and no window details. A late match doesn't count.
 
 If focus moves, the window closes or it becomes restricted, Rem stops the batch and skips any remaining actions. Restricted titles stay hidden.
+
+On X11, during title and focus waits, Raticode checks again as soon as X11 signals a relevant change. It keeps polling in case the signal never arrives, and on macOS and Windows it polls as before. A notification alone can't confirm a match. *New in Raticode 0.8.1.*
 
 ## Skipping identical screenshots
 
@@ -931,29 +1066,32 @@ If the view keeps changing, Raticode sends no image. The same applies if Raticod
 
 In both Auto and Manual mode, Rem can’t use Computer to open, activate, click or type in these apps and windows.
 
-- a terminal, code editor or file manager, including PuTTY, Python shells such as Thonny or IDLE, and IDEs with a built-in terminal such as Qt Creator, GNOME Builder or Geany
-- system settings, an app launcher or a run dialog, and tools that change what the desktop starts, such as dconf Editor, Startup Applications and menu editors
+- a terminal, code editor or file manager, including PuTTY, Python shells such as Thonny or IDLE, and IDEs with a built-in terminal such as Qt Creator, GNOME Builder or Geany; on Windows, Command Prompt, PowerShell, Windows Terminal, Git Bash, Visual Studio, Notepad++ and File Explorer, which also runs the desktop and taskbar
+- system settings, an app launcher or a run dialog, and tools that change what the desktop starts, such as dconf Editor, Startup Applications and menu editors; on Windows, Settings, Control Panel, Task Manager, the Registry Editor, management consoles, Task Scheduler, Start and Search
+- on Windows, a window running as administrator, which Windows wouldn't let Rem's input reach anyway
 - a password manager, such as KeePassXC, Bitwarden, GNOME Secrets or Proton Pass
 - an authenticator app, such as GNOME Authenticator, Yubico Authenticator or Keysmith
-- a password prompt, such as pinentry, ssh-askpass, a polkit agent or KWallet's
-- a clipboard manager, such as CopyQ, GPaste or Diodon
+- a password prompt, such as pinentry, ssh-askpass, a polkit agent or KWallet's, or on Windows a Windows Hello or credential prompt
+- a clipboard manager, such as CopyQ, GPaste or Diodon, or Windows' clipboard history (**Win+V**)
 - a crypto wallet, such as Electrum, Exodus, Ledger Live or Sparrow
-- a VM or remote-desktop viewer, such as Remmina, virt-manager, VirtualBox or a VNC viewer
+- a VM or remote-desktop viewer, such as Remmina, virt-manager, VirtualBox, a VNC viewer, Remote Desktop, Hyper-V or Windows Sandbox
 - Raticode itself
 
-Raticode hides these windows and their titles. It checks window class and program identity. On X11, it uses the process recorded by the X server when available.
+Raticode hides these windows and their titles. *New in Raticode 0.8.1.* On X11 that includes a launcher such as rofi or dmenu, a screen lock and the menus of these apps, which the window manager doesn't list. While such a launcher or screen lock is open, Rem can't press keys either, since it has the keyboard. Raticode checks window class and program identity. On X11, it uses the process recorded by the X server when available. On Windows, it uses the program Windows reports for the window's process, and for a Store app the app inside the frame.
 
 Rem also can't open an installed app whose desktop entry starts a shell or a script interpreter, such as `sh -c …` or `python3 -c …`, even behind `env`, since its name doesn't show what it runs. Open such an app yourself. *New in Raticode 0.8.0.*
 
-In a web browser (Firefox and its forks, Chrome, Chromium, Edge, Brave, Vivaldi and others), Rem can't type a browser-internal address or a script address at the start of a line: `about:`, `chrome:`, `view-source:`, `javascript:`, `data:`, `resource:`, extension addresses and the like. These show saved passwords at `about:logins`, or run script. A `file:` address goes through only when it is the whole text and names one local document by its full path, such as `file:///home/you/Reports/audit.html`: a web page, PDF, text, Markdown or picture file (`.html`, `.htm`, `.xhtml`, `.pdf`, `.txt`, `.md`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.avif`). Rem can't type a `file:` address for a folder, whose listing links to every file in it, for a path through a hidden file or folder such as `.ssh` or `.config` (Raticode's own data folder is one), with `.` or `..`, or for any other file type, such as keys and settings. So *"open the release audit report in Firefox"* opens the report in a new tab of your Firefox. *Changed in Raticode 0.8.0: before, every `file:` address was refused, and Rem asked you to open the report yourself.* Rem also can't press keys that open the developer tools, the browser console or page source: F12, Ctrl+Shift+I, J, K, C, E or Z, Shift+F7 and Ctrl+U. Both refusals apply in Auto and Manual mode. Text that only mentions a scheme, such as *notes about: the list*, still goes through. *Changed in Raticode 0.8.0.*
+In a web browser (Firefox and its forks, Chrome, Chromium, Edge, Brave, Vivaldi, and on macOS Safari, Arc and Orion, among others), Rem can't type a browser-internal address or a script address at the start of a line: `about:`, `chrome:`, `view-source:`, `javascript:`, `data:`, `resource:`, extension addresses and the like. These show saved passwords at `about:logins`, or run script. A `file:` address goes through only when it is the whole text and names one local document by its full path, such as `file:///home/you/Reports/audit.html`: a web page, PDF, text, Markdown or picture file (`.html`, `.htm`, `.xhtml`, `.pdf`, `.txt`, `.md`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.avif`). Rem can't type a `file:` address for a folder, whose listing links to every file in it, for a path through a hidden file or folder such as `.ssh` or `.config` (Raticode's own data folder is one), with `.` or `..`, or for any other file type, such as keys and settings. Raticode also checks the path on disk before Rem types it: it must be an existing file, and where any link on the way leads must pass the same rules, so a `notes.txt` in a cloned project that links to `~/.ssh/id_ed25519` is refused. *In 0.8.0 only the typed path was checked.* The same rules cover a path typed without `file:`, such as `/home/you/.ssh` or `C:\Users\you`, which the address bar opens as well. Text that starts with a slash but names no folder on this computer, such as `/help`, still goes through (*new in Raticode 0.8.1*). The spellings browsers correct count as well: `ile:` and `file//` in Firefox, `file;` and `~name` in Chrome, and `C:` alone. So does an address Rem types in two pieces. So *"open the release audit report in Firefox"* opens the report in a new tab of your Firefox. *Changed in Raticode 0.8.0: before, every `file:` address was refused, and Rem asked you to open the report yourself.* Rem also can't press keys that open the developer tools, the browser console or page source: F12, Ctrl+Shift+I, J, K, C, E or Z, Shift+F7 and Ctrl+U. Both refusals apply in Auto and Manual mode. Text that only mentions a scheme, such as *notes about: the list*, still goes through. *Changed in Raticode 0.8.0.*
+
+An extra key never hides a combination: `ctrl+v+a` is still a paste and `ctrl+shift+i+a` still opens developer tools, so Rem asks or is refused as for the shorter one. Rem also can't type control characters, which Windows edit boxes read as shortcuts such as paste. *New in Raticode 0.8.1.*
 
 For commands and file changes, Rem can use separate tools if you’ve enabled them. Those tools keep their own permissions.
 
-On X11, Raticode checks every window the window manager lists before choosing a target or masking a screenshot, including a close-up. The provider gets text descriptions of up to 60 windows, starting with the one on top.
+On X11, Raticode checks every window the window manager lists before choosing a target or masking a screenshot, including a close-up. The provider gets text descriptions of up to 60 windows, starting with the one on top. If the focused window falls below the first 60, it takes the last slot (*new in Raticode 0.8.1*).
 
 If X11 returns a partial list, Raticode asks once more for up to 4,096 windows. If the list is still incomplete or Raticode can't verify it, Rem stops before sending any more input and gets no screenshot.
 
-Both modes block desktop-wide shortcuts such as Super, Alt+F2 and Ctrl+Alt combinations. In-app shortcuts such as Ctrl+W in Firefox still work. Rem checks focus just before each key action, before each line of text and every 64 characters within a line. If focus moves, Rem stops and gets a count of the characters already typed. After a function key on its own, such as F11, Rem waits a quarter of a second before that check.
+Both modes block desktop-wide shortcuts such as Super, Alt+F2 and Ctrl+Alt combinations, and on macOS the [system shortcuts](#use-it-on-macos) such as Cmd+Space and Cmd+Tab. In-app shortcuts such as Ctrl+W in Firefox still work. Rem checks focus just before each key action, before each line of text and every 64 characters within a line. If focus moves, Rem stops and gets a count of the characters already typed. After a function key on its own, such as F11, Rem waits a quarter of a second before that check.
 
 A session without live voice stops after 30 minutes. Live voice has no time limit. Either stops at the [action limit](#set-an-action-limit) if you set one. Start a new message to go on. For a [goal Rem keeps going on](#rem-keeps-going-until-the-goal-is-done), Rem starts the next turn itself after the 30 minutes, but never after the action limit.
 
@@ -980,23 +1118,29 @@ Each step is a model round trip of a few seconds, so expect a task to take tens 
 The research behind RT Computer Use planned more than this preview has. These parts aren't built yet:
 
 - **Native Wayland control outside KDE Plasma.** Other Wayland desktops still need XWayland apps.
-- **Looking around and holding keys with the mouse in a native Wayland window on KDE.** Rem's [look and during](#look-around-in-a-game) need X11 or XWayland.
-- **macOS and Windows.** Each needs its own screen and input driver.
+- **Looking around and holding keys with the mouse in a native Wayland window on KDE.** Rem's [look and during](#look-around-in-a-game) need X11, XWayland or Windows.
+- **Look, held controls and a `during` list with mouse input on macOS.** They need Raticode to tell your mouse and keyboard from Rem's, which it does on X11, XWayland and Windows.
+- **Controls read as text on macOS and Windows.** Only Linux reads them, through AT-SPI, so on macOS and Windows every observation needs a screenshot.
+- **`place_window` outside KDE Plasma.** On macOS and Windows, Rem drags a window's title bar or edge instead.
+- **A run on a real Mac or Windows computer.** Both drivers were built and checked on Linux, with stand-ins for macOS and with Wine for Windows. See [Use it on macOS](#use-it-on-macos) and [On Windows](#on-windows).
 
 ## Privacy
 
 Window details, control text and any screenshots go to the thread's provider under its retention rules. Raticode treats app text as untrusted. It skips blocked windows and password controls when reading controls and leaves out field values. Labels can still contain private information, and screenshots can show anything visible in a permitted window, including text you typed.
 
-Raticode doesn't save screenshots. Its local action log (`computer-use/actions.jsonl` in the desktop app's profile folder) records actions, app names, warning categories and decisions. It omits control labels, typed text and coordinates. See [Privacy](../privacy.md).
+Raticode doesn't save screenshots. Its local action log (`computer-use/actions.jsonl` in the desktop app's profile folder) records actions, app names, warning categories and decisions. It omits control labels, typed text and coordinates. Rem's [record of what RT Computer Use did](#ask-rem-what-rt-computer-use-did) (`rem-computer-history.sqlite3` in the data folder) also stays on this computer until Rem reads from it to answer you. See [Privacy](../privacy.md).
 
 ## From your phone
 
 Your paired phone works as a remote for RT Computer Use, so you can step away from the desk while Rem works. It needs **Use Raticode from this phone** on in **Settings > Devices**, like the phone's other Rem controls.
 
 - **Start and steer.** The phone lists **Computer** among the thread's tools. Turn it on and send the thread a message, as on the computer. To change course mid-task, open the thread and send another message.
-- **See what Rem is doing.** While Rem uses the computer, a card at the top of every phone page shows the line from the desktop's bar, such as *Rem is waiting for your OK*. **Open thread** takes you to the thread using the computer.
-- **Answer Rem.** Both modes show questions and warnings. Manual mode also shows ordinary permission requests. Tap **Allow** or **Deny** on your phone. Whichever device answers first counts. A request nobody answers within two minutes counts as **Deny**.
-- **Resume and Stop.** After you pause Rem, **Resume** lets Rem continue. **Stop** ends Rem's access for that turn, as **Stop** on the bar does.
+- **See what Rem is doing.** While Rem uses the computer, one line at the top of every phone page except **Browser** shows what the desktop's bar says. Tap it for the details, which this page calls the phone's card. **Open thread** there takes you to the thread using the computer.
+- **Answer Rem.** Both modes show questions and warnings. Manual mode also shows ordinary permission requests. Tap **Review** on the line, then **Allow** or **Deny**. Whichever device answers first counts. A request nobody answers within two minutes counts as **Deny**.
+- **Take your step and continue.** When a goal waits on you, Rem's chat on the phone shows [what you need to do](#take-your-step-then-press-continue) with **Continue**. If the phone shows alerts for Rem's messages, the alert names the step. *New in Raticode 0.8.1 and Raticode Mobile 0.43.0.*
+- **Resume and Stop.** After you pause Rem, **Resume** lets Rem continue. **Stop** ends Rem's access for that turn, as **Stop** on the bar does. Both are on the line itself.
+
+The Browser page shows none of this, so web pages keep the whole screen. Open another page to answer or stop Rem. *In Raticode Mobile 0.42.0, a taller card with all the controls shows on every page, including **Browser**.*
 
 The phone never clicks or types on your screen. Restricted apps stay blocked. It shows nothing while RT Computer Use is off.
 
@@ -1005,18 +1149,64 @@ The phone never clicks or types on your screen. Restricted apps stay blocked. It
 *Feature Preview, new in Raticode 0.8.0 and Raticode Mobile 0.42.0.* With a computer and phone that both have this update, the phone's microphone can drive [live voice](#start-live-voice), and the card updates the moment something changes instead of every three seconds.
 
 1. On the computer, [turn on live voice](#start-live-voice): download the offline speech model and turn on **Computer** in **Settings > Rem > Chat and threads > Rem resources**. Keep Raticode's window open.
-2. On the phone, tap **Talk to Rem** on the RT Computer Use card. When nothing is running, the card shows **RT Computer Use is ready** at the top of the page. Allow microphone access if Android asks. You can start talking right away: the phone records from your tap and keeps up to 2 seconds in its memory until the computer accepts. *Fixed in Raticode 0.8.0 and Raticode Mobile 0.42.0: before, the phone's microphone opened only after the computer answered, and words said in between were lost.*
+2. On the phone, tap **Talk to Rem**. When nothing is running, it's beside **RT Computer Use is ready** at the top of every page except **Browser**. While Rem works, tap the line to find it on the card. Allow microphone access if Android asks. You can start talking right away: the phone records from your tap and keeps up to 2 seconds in its memory until the computer accepts. *Fixed in Raticode 0.8.0 and Raticode Mobile 0.42.0: before, the phone's microphone opened only after the computer answered, and words said in between were lost.*
 3. Speak as you would at the desk. While the phone is the microphone, the desktop bar says **Phone mic on**, Android shows a notification, and the computer's own microphone doesn't feed live voice.
-4. Tap **Stop talking** on the card or **Stop** in the notification to turn the phone's microphone off. **Stop** on the card or the bar ends Rem's access as before.
+4. Tap **Stop talking** on the card or **Stop** in the notification to turn the phone's microphone off. **Stop** on the card or the bar ends Rem's access as before. If the phone's connection drops, live voice ends too, but what you asked Rem to do goes on, as when a microphone disconnects. *Changed in Raticode 0.8.1 and Raticode Mobile 0.43.0: before, a dropped connection counted as **Stop**.*
 
 Everything after the sound arrives is the same as at the desk: the computer's offline speech model, the [instruction queue](#the-instruction-queue), hold words such as *"wait"*, *"Stop"* by voice, **Pause before speaking** and [talking to Rem](#talk-to-rem-with-live-voice): Rem's replies and its answers to RT Computer Use's questions show on the card. The card shows the voice state, the queue with **Now** beside the instruction Rem is working on, **Clear queue**, and the bar's latest reply or error.
 
-**Wake word.** When the computer has a [wake word](#use-a-wake-word) on, the card offers **Listen for "computer"** with your word. While it's on, the phone keeps its microphone on and the last half second of sound in memory, and sends sound to the computer only while it hears something, plus three seconds after. The computer's speech model checks for the wake word exactly as it does for its own microphone. Saying it starts live voice from the phone.
+**Wake word.** The phone can listen for the computer's [wake word](#use-a-wake-word) itself. See [Use RT Computer Use by voice from your pocket](#use-rt-computer-use-by-voice-from-your-pocket).
 
-**Screen preview.** Tap **Show screen** to see a still picture of the computer's screen, refreshed up to twice a second while it changes. It's blacked out where Rem's screenshots are: restricted apps and Raticode's own windows. The bar says **Your phone is watching the screen** while pictures go to the phone. Pictures stop when you tap **Hide screen**, leave the page or lock the phone. To stop them from the computer, click **Stop** on the bar: the phone then gets no pictures for a minute. If Raticode can't read the window list to black out restricted apps, it sends no picture at all.
+**Screen preview.** While Rem works, tap the line, then **Show screen**, to see a still picture of the computer's screen, refreshed up to twice a second while it changes. It's blacked out where Rem's screenshots are: restricted apps and Raticode's own windows. The bar says **Your phone is watching the screen** while pictures go to the phone. Pictures stop when you tap **Hide screen**, close the card, open **Browser** or lock the phone. To stop them from the computer, click **Stop** on the bar: the phone then gets no pictures for a minute. If Raticode can't read the window list to black out restricted apps, it sends no picture at all.
 
-**Speed.** Taps, the card's state and sound use a fast lane inside the same encrypted, paired connection, with no new port, key or relay. Unlike messages, they aren't saved on either device or sent again after a reconnect, so a **Stop** tapped during a dropped connection can't end a later session. Each **Stop**, **Resume** or **Clear queue** names the session it was tapped for. On our test computer, without a phone in the loop, the computer handled a **Stop** in about 6 ms instead of about 16 ms, passed each tenth of a second of sound on in about 6 ms and sent a change to the phone in about 5 ms. Your Wi-Fi adds its own delay. Phrases still end after about 2.4 seconds of silence, as at the desk. Sound uses about 0.5 Mbit/s while the phone is the microphone, roughly 110 MB per half hour, so use Wi-Fi rather than [Tailscale](../mobile/pairing.md) on mobile data when you can. Wake word listening sends sound only while the phone hears something.
+**Speed.** Taps, the card's state and sound use a fast lane inside the same encrypted, paired connection, with no new port, key or relay. Unlike messages, they aren't saved on either device or sent again after a reconnect, so a **Stop** tapped during a dropped connection can't end a later session. Each **Stop**, **Resume** or **Clear queue** names the session it was tapped for. On our test computer, without a phone in the loop, the computer handled a **Stop** in about 6 ms instead of about 16 ms, passed each tenth of a second of sound on in about 6 ms and sent a change to the phone in about 5 ms. Your Wi-Fi adds its own delay. Phrases still end after about 2.4 seconds of silence, as at the desk. Sound uses about 0.5 Mbit/s while the phone is the microphone, roughly 110 MB per half hour, so use Wi-Fi rather than [Tailscale](../mobile/pairing.md) on mobile data when you can. Listening for the wake word sends no sound at all.
 
 **Privacy and safety.** Sound goes only to your computer, which never saves or logs it, and each phone may send at most 128 KB of sound a second, room for the 2 seconds it held after your tap plus new sound. Phone sound has no text for the phone guard to read, so the computer screens each phrase it recognizes from your phone before the queue or Rem's chat sees it. A suspicious phrase locks the phone as a suspicious message does: live voice stops, the phrase isn't used, and you unlock the phone in **Settings > Devices > Paired devices**. An answer you type on the phone to Rem's question passes the same check before Rem sees it, over the fast lane as over messages. *Fixed in Raticode 0.8.0: before, a typed answer over the fast lane skipped the check.* A phone can have at most four taps waiting on the computer at once; more get *busy* until those finish. As soon as a phone is locked for any reason, or you turn off **Use Raticode from this phone**, it gets no more state or screen pictures, and its microphone stops feeding live voice. Permission warnings still apply in Auto mode. Only one microphone feeds live voice at a time: the phone that started last.
 
 With an older computer or phone, the card works as before and checks every three seconds.
+
+### Use RT Computer Use by voice from your pocket
+
+*New in Raticode 0.8.1 and Raticode Mobile 0.43.0.* Say the wake word to your phone and talk to Rem on your computer without touching either one. Before, the phone sent every burst of sound to the computer to check for the word, and lost its connection when the screen turned off unless background sync was on.
+
+1. On the computer, turn on the [wake word](#use-a-wake-word) and everything [Talk to Rem from your phone](#talk-to-rem-from-your-phone) needs.
+2. On the phone, open **More › Voice assistant** and turn on **Listen for "computer"**, which shows your own word. You can also tap **RT Computer Use is ready**, then **Listen for "computer"**. Allow the microphone, and notifications if Android asks.
+3. To hear answers, turn on **Read updates aloud**. It's off until you turn it on.
+4. Turn the screen off and put the phone away. Say *"Computer, open my calendar."*
+
+A short high tone says the phone heard the word; keep talking. Your request goes to [Rem's chat](./home.md) as a message marked **Said aloud**, as when you say it at the computer. Live voice then stays on, so you can go on without the wake word. Say *"Stop"* to end it, or *"mute"* to have the phone listen for only the wake word and *"unmute"*. Two falling tones say that live voice ended and the phone listens for the wake word again.
+
+**What the phone reads aloud.** Only RT Computer Use's short messages, the ones on the bar and the phone's card: Rem's replies, the result when it's done, errors, its questions and permission requests with how to answer each one, and that live voice ended. It doesn't read each step, or the rest of Rem's chat. A long message stops after about 300 characters. The phone uses an offline voice, so the words stay on it. With no headset connected they come from the phone's speaker, also while the phone is locked, and the phone doesn't listen while its own speaker talks.
+
+**When something is in the way**, you hear two low tones, and the reason if **Read updates aloud** is on. It's on the phone's card too.
+
+| What happened | What you hear about |
+| --- | --- |
+| The computer is off, asleep or out of reach | The phone tries to connect for 8 seconds and keeps what you said. If it can't, it says so, and nothing is sent later |
+| Rem is already using the computer without your phone's live voice, or the computer's own live voice is on | Say *"computer, stop"* to stop it, or ask again when it's done. Your words aren't sent |
+| Your spoken answer can't count, or Rem didn't understand it | What you can say instead, or that it needs a tap or click |
+| Raticode's window is closed, or the preview, **Computer** or this phone's permission is off | Live voice can't start, and why |
+| The computer's screen is locked | Rem still gets your message and can answer or start a task, but can't use the screen until you unlock it. Linux needs a desktop that reports its lock to systemd, as GNOME and KDE Plasma do |
+| The connection drops | Live voice ended. What you asked for goes on |
+| You say a request and *"stop"* in one breath, or live voice ends by itself | Which words Rem didn't get, or why it ended |
+| Rem needs the phone itself, such as to call someone or show directions | That the phone has to be unlocked with Raticode open |
+| The phone can't speak an update, because it has no offline voice or its speech engine doesn't answer | Only the two low tones. The message is on the phone's card. When another app is using the phone's speech engine, the update waits up to 2 minutes first |
+
+**Stop Rem at any time.** While live voice is on, say *"Stop"*. When live voice has ended but Rem is still working, such as after a dropped connection, say *"Computer, stop"* with your own wake word. The phone recognizes that *"stop"* itself, so the words don't leave it. *"Stop"* has to be the last word: *"Computer, stop the music"* doesn't stop Rem. In a test with 100 recordings of people saying "stop", the phone heard 85, and one of 340 other words counted as "stop". If you hear two low tones, say it again.
+
+**Headsets.** Android records from a wired or USB headset's microphone by itself. For a Bluetooth headset, **Use a Bluetooth headset's microphone** is on. Bluetooth carries that microphone only on its call channel, so music sounds like a phone call the whole time the phone listens. Turn it off to keep music clear: updates still play in the headset, and the phone's own microphone listens, which hears less from a pocket. It needs Android 12 or newer.
+
+**The word.** The phone uses the computer's word and follows when you change it. It can listen for words of at least three letters from A to Z, in English pronunciation; it says so when it can't use yours. With recordings of 143 people saying "computer", the phone's model heard 128, and 31 minutes of read speech didn't wake it. Start with the word: when it comes later in a sentence, as in *"my computer is slow"*, the phone may wake, but the computer then ends live voice and Rem gets nothing.
+
+**What still needs your hands:**
+
+- **Opening Raticode once.** Android lets an app turn on the microphone only while it's on screen. After the phone restarts, or after you or Android close Raticode, open it and listening starts again by itself. A notification tells you when Android closed it. Some phones close apps to save battery: allow Raticode to run without battery limits in Android's app settings.
+- **The first permission choice.** Choosing between Auto mode and Manual mode the first time needs a tap on the phone's card or a click on the computer's bar, because it decides what Rem may do from then on. Make it once before you leave. You can still say *"Stop"*.
+- **Allowing a warning.** An action with a [warning](#what-you-see-while-rem-works) needs the same tap or click, so a misheard *"yes"* can't allow it. You can say *"no"* to refuse it.
+- **Changing course after live voice ended.** Rem can keep working after live voice ends, when the connection drops or live voice [stops listening after silence](#choose-when-live-voice-stops-listening). Live voice can't start again until that work is done, because the computer runs one RT Computer Use session at a time. Until then you can stop Rem by voice, but giving it another request, answering its questions or giving control back needs the phone or the computer. To go on by voice, say *"Computer, stop"* and then ask again.
+- **Anything Rem does with your phone.** [Calls, texts, directions and web pages](../mobile/rem.md#ask-rem-to-use-your-phone) need the phone unlocked with Raticode open, because you check each one on its screen and tap it. From your pocket, Rem says it couldn't reach the unlocked phone, and nothing opens later.
+- **Unlocking the computer.** Rem never unlocks it.
+
+During a phone call, or while another app records, Android gives this phone's microphone to that app. The card says **Another app has the microphone**, and listening goes on when it's free.
+
+The phone needs a connection to the computer: your Wi-Fi, or [Tailscale](../mobile/pairing.md) if you turned it on. Listening keeps the microphone on and the phone awake, so it uses more battery; the word's model runs only while there's sound. **Stop** in the notification turns everything off until you turn it on again. Listening goes on behind [App lock](../mobile/locks.md) and the phone's lock screen, so anyone near the phone can talk to Rem with the word while it's on. Live voice you start with **Talk to Rem** still ends when App lock locks Raticode.

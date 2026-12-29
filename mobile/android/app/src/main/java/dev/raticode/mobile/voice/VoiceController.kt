@@ -16,6 +16,8 @@ import androidx.core.content.ContextCompat
 import dev.raticode.mobile.live.LiveClient
 import dev.raticode.mobile.live.PeopleStore
 import dev.raticode.mobile.live.PhonePeople
+import dev.raticode.mobile.live.PhoneContacts
+import dev.raticode.mobile.live.PhoneActions
 import dev.raticode.mobile.live.SavedPerson
 import dev.raticode.mobile.live.LiveRuntime
 import dev.raticode.mobile.live.RemHome
@@ -62,7 +64,7 @@ sealed interface VoiceState {
     data class Review(val text: String, val notice: String = "", val editing: Boolean = false) : VoiceState
     data class NeedsMic(val denied: Boolean) : VoiceState
     /** The phone is locked; nothing reaches the desktop until it is unlocked. [toRem] keeps the words off phone commands. */
-    data class NeedsUnlock(val text: String, val toRem: Boolean = false) : VoiceState
+    data class NeedsUnlock(val text: String, val toRem: Boolean = false, val suggestion: Boolean = false) : VoiceState
     /** Waiting to hear from the desktop before handing the message over. */
     data class Sending(val text: String) : VoiceState
     /** In the phone's encrypted queue or with the desktop; [request] is its ID in Rem's chat. */
@@ -556,17 +558,17 @@ class VoiceController internal constructor(private val app: Application) {
      * Sends a suggestion Rem wrote under its reply. It always goes to Rem as a message: words Rem chose never run as a
      * phone command, so a suggestion can't call or text anyone.
      */
-    fun sendSuggestion(text: String) = send(text, unlocked = false, toRem = true)
+    fun sendSuggestion(text: String) = send(text, unlocked = false, toRem = true, suggestion = true)
 
-    private fun send(text: String, unlocked: Boolean, toRem: Boolean = false) {
+    private fun send(text: String, unlocked: Boolean, toRem: Boolean = false, suggestion: Boolean = false) {
         val words = VoiceLogic.outgoing(text) ?: if (attachments.isNotEmpty()) "" else return
         stopListening(); speaker?.stop(); sendWhenDone = false
         // The user's own phone commands never go to the desktop. Rem's suggestions, messages with files and long text are for Rem.
         if (VoiceLogic.mayRunOnPhone(toRem, attachments.size) && !VoiceLogic.asFile(words)) commandFor(words)?.let { runCommand(words, it, unlocked); return }
-        if (!unlocked && locked()) { state = VoiceState.NeedsUnlock(words, toRem); return }
+        if (!unlocked && locked()) { state = VoiceState.NeedsUnlock(words, toRem, suggestion); return }
         turn?.cancel()
         state = VoiceState.Sending(words)
-        turn = scope.launch { deliver(words) }
+        turn = scope.launch { deliver(words, suggestion) }
     }
 
     /**
@@ -575,7 +577,7 @@ class VoiceController internal constructor(private val app: Application) {
      */
     fun unlocked() {
         when (val current = state) {
-            is VoiceState.NeedsUnlock -> send(current.text, unlocked = true, toRem = current.toRem)
+            is VoiceState.NeedsUnlock -> send(current.text, unlocked = true, toRem = current.toRem, suggestion = current.suggestion)
             is VoiceState.Replied -> if (current.hidden) { state = current.copy(hidden = false); speakReply(current.reply) }
             else -> Unit
         }
@@ -663,6 +665,7 @@ class VoiceController internal constructor(private val app: Application) {
 
     /** Ends the turn. A message already handed to the phone's queue still goes to Rem. */
     fun cancel() {
+        (state as? VoiceState.Waiting)?.let { client.phoneTools.forget(it.request) }
         commandJob?.cancel(); commandJob = null; command = null
         stopListening(); turn?.cancel(); turn = null; speaker?.stop(); tidying?.cancel(); tidying = null; sendWhenDone = false; editWhenDone = false
         endPreview(); progressive = null
@@ -699,7 +702,12 @@ class VoiceController internal constructor(private val app: Application) {
                 val body = TextTidy.tidy(found.body)
                 if (body.isEmpty()) step(CommandStep.Problem(CommandPlan.NO_BODY, askRem = true)) else person(said, false, found.who, body, "")
             }
-            is PhoneCommand.Open -> step(CommandStep.Launch(dev.raticode.mobile.live.PhoneActions.intent(found.action), CommandPlan.doing(found.action)))
+            is PhoneCommand.Open -> {
+                val action = found.action
+                val spec = if (action is PhoneAction.Place && action.directions) PhoneActions.navigation(action.query)
+                    else PhoneActions.intent(action)
+                step(CommandStep.Launch(spec, CommandPlan.doing(action)))
+            }
             PhoneCommand.ShowAlarms -> step(CommandStep.Launch(dev.raticode.mobile.live.PhoneIntentSpec(android.provider.AlarmClock.ACTION_SHOW_ALARMS, null, emptyMap()), "Opening your alarms"))
             is PhoneCommand.OpenApp -> effects.app(found.name)?.let { (label, spec) -> step(CommandStep.Launch(spec, "Opening $label")) }
                 ?: step(CommandStep.Problem("No app called “${found.name}” on this phone.", askRem = true))
@@ -733,10 +741,36 @@ class VoiceController internal constructor(private val app: Application) {
     private fun person(said: String, call: Boolean, words: String, body: String, label: String) {
         PeopleStore.load(app)
         val card = CommandPlan.card(call, words, body)
-        when (val who = CommandPlan.resolve(words, PeopleStore.people, PeopleStore.chosen[card], label)) {
+        when (val who = CommandPlan.resolve(words, PeopleStore.people, label = label)) {
             is Resolved.One -> go(said, call, who.recipient, body)
             is Resolved.Several -> state = VoiceState.Command(said, CommandStep.Choose(call, words, body, who.people))
-            Resolved.None -> state = VoiceState.Command(said, CommandStep.Pick(call, words, body, card))
+            Resolved.None -> {
+                // A partial name is never enough to start a countdown, even with just one match.
+                fun show(found: List<SavedPerson>) {
+                    // Re-split "text Baby Bro I'm late" now that the full name is known.
+                    val parsed = if (call || found.isEmpty()) null else PhoneCommands.parse(said,
+                        knownName = { PhonePeople.matches(found, it).isNotEmpty() }) as? PhoneCommand.Text
+                    val exact = parsed?.let { PhonePeople.matches(found, it.who) }.orEmpty()
+                    val choices = if (exact.isNotEmpty()) exact else found
+                    val message = if (exact.isNotEmpty()) TextTidy.tidy(requireNotNull(parsed).body) else body
+                    state = VoiceState.Command(said, when {
+                        choices.isEmpty() -> CommandStep.Pick(call, words, body, card)
+                        !call && message.isBlank() -> CommandStep.Problem(CommandPlan.NO_BODY, askRem = true)
+                        else -> CommandStep.Choose(call, parsed?.who ?: words, message, choices)
+                    })
+                }
+                if (!PhoneContacts.permitted(app)) {
+                    show(PhoneContacts.matches(words, PeopleStore.people))
+                    return
+                }
+                val waiting = VoiceState.Command(said, CommandStep.Working("Looking for $words…"))
+                state = waiting
+                commandJob = scope.launch {
+                    val found = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { PhoneContacts.search(app, words).people }
+                    if (state !== waiting) return@launch
+                    if (locked()) state = VoiceState.NeedsUnlock(said) else show(found)
+                }
+            }
         }
     }
 
@@ -744,6 +778,7 @@ class VoiceController internal constructor(private val app: Application) {
     fun choose(person: SavedPerson) {
         val current = state as? VoiceState.Command ?: return
         val step = current.step as? CommandStep.Choose ?: return
+        if (person !in step.people || locked()) return
         go(current.said, step.call, Recipient(PhonePeople.describe(person), person.number), step.body)
     }
 
@@ -756,8 +791,10 @@ class VoiceController internal constructor(private val app: Application) {
             is CommandStep.Choose -> Triple(step.call, step.words, step.body)
             else -> return
         }
-        if (CommandPlan.card(call, words, body) != card || PeopleStore.chosen[card] == null) return
-        person(current.said, call, words, body, "")
+        if (CommandPlan.card(call, words, body) != card || PeopleStore.notes[card] != null) return
+        val selected = PeopleStore.chosen.remove(card) ?: return
+        if (locked()) { state = VoiceState.NeedsUnlock(current.said); return }
+        go(current.said, call, Recipient(PhonePeople.describe(selected), selected.number), body)
     }
 
     /** Checks the permission and emergency rules, then counts down so the user can still cancel. */
@@ -808,10 +845,8 @@ class VoiceController internal constructor(private val app: Application) {
     fun editCommand() {
         val current = state as? VoiceState.Command ?: return
         commandJob?.cancel(); commandJob = null
-        val text = when (val step = current.step) {
-            is CommandStep.Countdown -> if (step.call) current.said else "Text ${step.who.substringBefore(" · ")} ${step.body}"
-            else -> current.said
-        }
+        // A selected display name can itself be a number. Never copy it into a sendable draft.
+        val text = current.said
         command = null
         state = VoiceState.Review(text, editing = true)
     }
@@ -840,7 +875,7 @@ class VoiceController internal constructor(private val app: Application) {
 
     fun readiness(): DeskReadiness = VoiceLogic.readiness(client.loaded, client.paired, client.remReady != null, client.desktopControl)
 
-    private suspend fun deliver(text: String) {
+    private suspend fun deliver(text: String, suggestion: Boolean) {
         val ready = withTimeoutOrNull(CONNECT_MS) {
             snapshotFlow { readiness() }.first { it != DeskReadiness.LOADING && it != DeskReadiness.CONNECTING }
         }
@@ -878,8 +913,9 @@ class VoiceController internal constructor(private val app: Application) {
         // The screen goes with this message only: if the user chose it, sharing is still allowed and it is recent.
         val shared = VoiceLogic.screenToSend(screen, shareScreen, VoicePrefs.screen(app), clock())
         forgetScreen()
-        client.sendRemMessage(body, files, onRequest = { queued.complete(it) }, screen = shared)
-        val request = withTimeoutOrNull(QUEUE_MS) { queued.await() }
+        val claim = dev.raticode.mobile.live.SendClaim()
+        client.sendRemMessage(body, files, toolSource = if (suggestion) null else "voice", claim = claim, onRequest = { queued.complete(it) }, onFailed = { queued.complete("") }, screen = shared)
+        val request = claim.queuedWithin(QUEUE_MS, queued)
         if (request == null) { state = VoiceState.Failed(text, NOT_QUEUED, true); return }
         // Queued with the message; the desktop keeps its own copies.
         attachments = emptyList(); spokenFiles = emptyMap()
@@ -890,6 +926,7 @@ class VoiceController internal constructor(private val app: Application) {
         if (VoiceLogic.closeOnceQueued(overRemChat) && close != null) { overRemChat = false; close(); return }
         val (home, refusal) = snapshotFlow { (client.desktopViews["rem.home"] as? RemHome) to client.remUnsent[request] }
             .first { (home, refusal) -> refusal != null || VoiceLogic.reply(home, request) != null }
+        client.phoneTools.forget(request)
         if (refusal != null) state = VoiceState.Failed(text, refusal.detail, true)
         else replied(text, VoiceLogic.reply(home, request)!!, VoiceLogic.actions(home, request))
     }

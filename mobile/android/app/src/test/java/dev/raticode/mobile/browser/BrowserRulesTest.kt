@@ -84,6 +84,40 @@ class BrowserRulesTest {
         assertTrue(BrowserRules.resolve("mailto:me@example.com", google) is Target.App)
     }
 
+    @Test fun aTapOpensOnlyAppsThatWaitForTheUser() {
+        for (url in listOf("tel:+1-555-010-0100", "TEL:5550100", "tel:%2B1%20(555)%20010", "tel:5550100;ext=12", "sms:+15550100?body=Hi", "smsto:5550100",
+                "mms:5550100", "mailto:me@example.com?subject=Hi", "geo:0,0?q=1%20Main%20St"))
+            assertTrue(url, BrowserRules.opensOnTap(url))
+        for (url in listOf("tel:*21*5550100#", "tel:*%2306%23", "tel:%2A21%2a5550100", "tel:", "market://details?id=x", "slack://open", "whatsapp://send?text=x",
+                "intent:5550100#Intent;scheme=tel;end", "https://maps.google.com/", "javascript:alert(1)", "file:///sdcard/x", "5550100"))
+            assertFalse(url, BrowserRules.opensOnTap(url))
+    }
+
+    @Test fun mapPagesAreGoogleMapsAndWaze() {
+        for (url in listOf("https://maps.google.com/?q=x", "http://maps.google.co.uk/maps?q=x", "https://www.google.com/maps/dir/?api=1", "https://google.de/maps",
+                "https://www.google.com/maps?q=x", "https://maps.app.goo.gl/AbC", "https://goo.gl/maps/AbC", "https://www.waze.com/ul?ll=1,2", "https://waze.com/live-map/directions"))
+            assertTrue(url, BrowserRules.mapPage(url))
+        for (url in listOf("https://www.google.com/search?q=maps", "https://www.google.com/mapsearch", "https://maps.google.com.evil.example/", "https://maps.google.com@evil.example/",
+                "https://evil.example/maps/", "https://maps.evil.example/", "https://notgoogle.com/maps", "https://goo.gl/x", "https://maps.app.goo.gl/", "https://waze.com/about", "geo:0,0"))
+            assertFalse(url, BrowserRules.mapPage(url))
+    }
+
+    @Test fun aMapPageLeavesTheBrowserOnlyForATapElsewhere() {
+        val map = "https://www.google.com/maps/place/x"
+        assertTrue(BrowserRules.mapForApp(map, "https://shop.example/", tapped = true, private = false))
+        assertFalse("No tap", BrowserRules.mapForApp(map, "https://shop.example/", tapped = false, private = false))
+        assertFalse("Private tab", BrowserRules.mapForApp(map, "https://shop.example/", tapped = true, private = true))
+        assertFalse("Already reading the map", BrowserRules.mapForApp(map, "https://maps.google.com/", tapped = true, private = false))
+        assertFalse(BrowserRules.mapForApp("https://shop.example/a", "https://shop.example/", tapped = true, private = false))
+    }
+
+    @Test fun forwardGoesToTheMenuRatherThanSqueezeTheAddress() {
+        assertTrue(BrowserRules.forwardFits(360, hasPageBack = false))
+        assertFalse("Small phone", BrowserRules.forwardFits(320, hasPageBack = false))
+        assertFalse("Opened from More at 360 dp", BrowserRules.forwardFits(360, hasPageBack = true))
+        assertTrue("Opened from More on a wide phone", BrowserRules.forwardFits(411, hasPageBack = true))
+    }
+
     @Test fun hostsAndTitlesAreShort() {
         assertEquals("example.com", BrowserRules.host("https://www.Example.com:8443/a?b#c"))
         assertEquals("", BrowserRules.host("about:blank"))

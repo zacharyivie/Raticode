@@ -325,7 +325,7 @@
 .rem-bubble { max-width: min(78%, 520px); padding: 8px 14px; border-radius: 18px 18px 6px 18px; background: var(--rem-bubble); color: var(--rem-bubble-ink); font-size: 14px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 .rem-msg[data-pending] .rem-bubble { opacity: .65; }
 .rem-msg-failed { margin: 4px 4px 0; font-size: 11.5px; color: var(--rem-danger); }
-.rem-msg-failed button { text-decoration: underline; font-weight: 600; }
+.rem-msg-failed button { margin-left: 6px; text-decoration: underline; font-weight: 600; }
 .rem-msg-waiting { margin: 4px 4px 0; font-size: 11.5px; color: var(--rem-muted); }
 /* Edit under the user's last message after they cancelled Rem's reply to it, and Edit and Take
    back under a message Rem hasn't read. Always shown, unlike the hover actions, since they are
@@ -947,6 +947,7 @@ span.rem-strip-item:hover { background: transparent; color: var(--rem-muted); }
 .rem-conversation-body { margin: 5px 0 0; font-size: 12.5px; line-height: 1.55; overflow-wrap: anywhere; }
 .rem-conversation-text { margin: 0; white-space: pre-wrap; }
 .rem-conversation-task { display: block; max-width: 100%; margin: 6px 0 0 -6px; padding: 3px 6px; border-radius: 6px; text-align: left; font-size: 11px; color: var(--rem-muted); }
+.rem-conversation-task > svg { display: inline; margin-right: 4px; vertical-align: -2px; }
 .rem-conversation-task:enabled:hover, .rem-conversation-task:focus-visible { background: color-mix(in srgb, var(--rem-ink) 7%, transparent); text-decoration: underline; text-underline-offset: 2px; }
 .rem-conversation-task[data-tone=attention] { color: var(--rem-attention); }
 .rem-conversation-task[data-tone=danger] { color: var(--rem-danger); }
@@ -954,3 +955,24 @@ span.rem-strip-item:hover { background: transparent; color: var(--rem-muted); }
 .rem-conversation-reply:hover, .rem-conversation-reply:focus-visible { background: color-mix(in srgb, var(--rem-ink) 7%, transparent); color: var(--rem-ink); }
 .rem-conversation-reply-all { display: flex; align-items: center; justify-content: center; gap: 6px; width: 100%; height: 34px; margin-top: 12px; border: 1px solid var(--rem-line); border-radius: 9px; background: var(--rem-raised); font-size: 12px; font-weight: 500; }
 .rem-conversation-reply-all:hover, .rem-conversation-reply-all:focus-visible { border-color: var(--rem-accent); color: var(--rem-accent); }
+
+/* What only the user can do before RT Computer Use goes on, with Continue. */
+.rem-computer-step { display: grid; justify-items: start; gap: 6px; max-width: 520px; margin-top: 8px; padding: 10px 12px; border: 1px solid var(--rem-line); border-radius: 12px; background: var(--rem-raised); color: var(--rem-ink); overflow-wrap: anywhere; }
+.rem-computer-step[data-open] { border-left: 3px solid var(--rem-attention); }
+.rem-computer-step p { margin: 0; min-width: 0; }
+.rem-computer-step-label { display: flex; align-items: center; gap: 6px; color: var(--rem-muted); font-size: 12px; font-weight: 600; }
+.rem-computer-step[data-open] .rem-computer-step-label { color: var(--rem-attention); }
+.rem-computer-step-text { font-size: 14px; line-height: 1.5; user-select: text; }
+.rem-computer-step:not([data-open]) .rem-computer-step-text { color: var(--rem-muted); }
+.rem-computer-step .rem-button { margin-top: 2px; }
+.rem-computer-step-note { color: var(--rem-muted); font-size: 12px; }
+.rem-computer-step-error { color: var(--rem-danger); font-size: 12px; }
+.rem-running-task { display: grid; gap: 7px; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+.rem-running-title, .rem-running-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 12px; color: rgb(var(--color-muted)); }
+.rem-running-title strong { color: rgb(var(--color-brand)); font-size: 13px; }
+.rem-running-task code { padding: 10px 12px; font: 13px/1.6 ui-monospace, monospace; font-variant-ligatures: none; white-space: break-spaces; background: rgb(var(--color-ink) / .05); border-radius: 6px; user-select: text; }
+.rem-running-task small { font-size: 12px; color: rgb(var(--color-muted)); }
+.rem-running-actions button { padding: 5px 10px; border: 1px solid rgb(var(--color-line)); border-radius: 6px; font-weight: 600; color: rgb(var(--color-ink)); }
+.rem-running-actions button:first-child { color: rgb(var(--color-brand)); background: rgb(var(--color-brand) / .08); border-color: rgb(var(--color-brand) / .25); }
+.rem-running-actions button:hover { background: rgb(var(--color-brand) / .14); }
+.rem-running-task [role=alert] { color: rgb(var(--color-danger)); }

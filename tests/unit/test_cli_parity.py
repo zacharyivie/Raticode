@@ -393,6 +393,8 @@ REM_ROUTES = {
     "POST /api/rem/kanban/window",
     "POST /api/rem/memories",
     "POST /api/rem/messages",
+    "POST /api/rem/messages/*/claim-command",
+    "POST /api/rem/messages/*/continue-computer",
     "POST /api/rem/messages/*/route",
     "POST /api/rem/messages/*/take-back",
     "POST /api/rem/messages/*/undo-memory",
@@ -524,6 +526,7 @@ FINAL_ROUTES = {
     "GET /api/classifiers/jev",
     "GET /api/computers",
     "GET /api/computers/placement",
+    "POST /api/computer/activity",
     "POST /api/computer/phone-phrase",
     "POST /api/computer/rem-answer",
     "POST /api/computer/rem-check",
@@ -590,11 +593,11 @@ def _dispatched(key: str) -> bool:
 
 
 def test_route_table_declares_every_moved_route() -> None:
-    assert len(REM_ROUTES) == 72
+    assert len(REM_ROUTES) == 74
     assert len(WORKFLOW_ROUTES) == 34
     assert len(CHAT_ROUTES) == 28
     assert len(INLINE_ROUTES) == 10
-    assert len(FINAL_ROUTES) == 55
+    assert len(FINAL_ROUTES) == 56
     assert table_routes() == (
         PILOT_ROUTES | REM_ROUTES | WORKFLOW_ROUTES | CHAT_ROUTES | INLINE_ROUTES | FINAL_ROUTES
     )

@@ -67,7 +67,10 @@ object PhonePeople {
         // Contacts apps store numbers with non-breaking spaces and hyphens; those become plain ones first.
         val cleaned = raw.map { c -> when { c.isWhitespace() -> ' '; c == '\u2011' || c == '\u2010' || c == '\u2013' -> '-'; else -> c } }
             .joinToString("").replace(Regex(" +"), " ").trim()
-        return cleaned.takeIf { PhoneActions.validNumber(it) }
+        // A leading area code like (212) is ordinary provider formatting. Keep the
+        // same digit and service-code checks, including for the rest of the number.
+        val normalized = cleaned.replaceFirst(Regex("^[(]([0-9]{1,6})[)]"), "$1")
+        return normalized.takeIf { PhoneActions.validNumber(it) }
     }
 
     /** The last four digits, so two numbers with the same label can be told apart on the card. */

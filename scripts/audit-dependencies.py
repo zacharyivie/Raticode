@@ -56,13 +56,20 @@ def unexcused(
     """Return a failure for every advisory no current exception covers.
 
     An exception matches the advisory's ID or any of its aliases, for the exact
-    package version it names, so a relock to another version needs a new review."""
-    allowed = {
-        (item["advisory"], _normalize(item["package"]), item["version"]): item
-        for item in exceptions
-    }
-    used: set[tuple[str, str, str]] = set()
+    package version it names, so a relock to another version needs a new review. It covers
+    only an advisory with no fixed release: once a fix ships, the advisory fails until the
+    lockfile moves to it. An exception without a reason, or listed twice, fails too, so a
+    second copy can't outlive the first one's expiry."""
+    allowed: dict[tuple[str, str, str], dict[str, Any]] = {}
     failures = []
+    for item in exceptions:
+        key = (item["advisory"], _normalize(item["package"]), item["version"])
+        if key in allowed:
+            failures.append(f"The exception for {key[0]} in {key[1]} {key[2]} is listed twice.")
+        if not str(item.get("reason") or "").strip():
+            failures.append(f"The exception for {key[0]} in {key[1]} {key[2]} gives no reason.")
+        allowed.setdefault(key, item)
+    used: set[tuple[str, str, str]] = set()
     for dependency in dependencies:
         package = _normalize(dependency["name"])
         version = dependency["version"]
@@ -73,6 +80,12 @@ def unexcused(
                 failures.append(f"{vuln['id']} in {package} {version} has no reviewed exception.")
                 continue
             used.add(key)
+            fixes = [str(fix) for fix in vuln.get("fix_versions") or []]
+            if fixes:
+                failures.append(
+                    f"{key[0]} in {package} {version} is fixed in {', '.join(fixes)}: "
+                    "relock to the fix instead of keeping its exception."
+                )
             expires = allowed[key]["expires"]
             if date.fromisoformat(expires) < day:
                 failures.append(

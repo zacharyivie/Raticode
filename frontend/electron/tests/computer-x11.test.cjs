@@ -6,13 +6,14 @@ const assert = require("node:assert/strict");
 const { setImmediate: tick } = require("node:timers/promises");
 const { createComputerControl } = require("../computer-control.cjs");
 const { EVENT, MASK, X11Client } = require("../x11-client.cjs");
-const { createX11Driver } = require("../computer-x11.cjs");
+const { createX11Driver, keysymFor } = require("../computer-x11.cjs");
 
 const XTEST = { KeyPress: 2, KeyRelease: 3, ButtonPress: 4, ButtonRelease: 5, Motion: 6 };
 const ROOT = 1;
 const MIN_KEYCODE = 8;
 const SHIFT_L = 0xffe1;
 const CONTROL_L = 0xffe3;
+const DIALOG_ATOM = 401;
 
 // A US layout, two keysyms per keycode: Shift_L, "!" on the 1 key's Shift level, "+" on
 // the = key's, and one empty spare keycode.
@@ -62,8 +63,13 @@ function fakeClient({ rows = ROWS, windows = {}, stacking = null, active = 0, fo
     async image(window, x, y, width, height) { return { window, x, y, width, height, data: Buffer.alloc(4) }; },
     async pointer() { return { x: 12, y: 34 }; },
     async atoms32(window, name) {
+      if (name === "_NET_WM_WINDOW_TYPE") return windows[window]?.dialog ? [DIALOG_ATOM] : [];
       assert.equal(name, "_NET_CLIENT_LIST_STACKING");
       return stacking ?? [];
+    },
+    async atom(name) {
+      assert.equal(name, "_NET_WM_WINDOW_TYPE_DIALOG");
+      return DIALOG_ATOM;
     },
     async queryTree(window) {
       if (window === ROOT) return { parent: 0, children: Object.keys(windows).map(Number) };
@@ -226,6 +232,23 @@ test("a live X11 resize invalidates a close-up even when the rounded view size s
   assert.equal((await driver.capture()).height, 2161);
 });
 
+function watchedControl(t, options, programNames) {
+  const { client, driver } = driverWith(options);
+  const wire = new X11Client();
+  client.on = wire.on.bind(wire);
+  client.off = wire.off.bind(wire);
+  client.atoms = wire.atoms;
+  let sequence = 0;
+  client.selectInput = t.mock.fn(() => ++sequence);
+  client.image = async (window, x, y, width, height) => ({ width, height, data: Buffer.alloc(width * height * 4) });
+  client.screenWidth = 2560;
+  client.screenHeight = 1440;
+  const control = createComputerControl({ driver, programNames, encode: (image) => image, setWatch: () => null });
+  t.after(() => control.stop());
+  trackPointer(client);
+  return { client, wire, control, driver };
+}
+
 // Pause at approval so only the reads immediately before input can race.
 async function closeUpAtApproval(t, focusedWindow = false, type = "click", desktop = false) {
   const { client, driver } = driverWith({
@@ -276,6 +299,294 @@ async function closeUpAtApproval(t, focusedWindow = false, type = "click", deskt
     return (await pending).result;
   }
   return { client, wire, stage, allow };
+}
+
+async function guardedInput(control, action) {
+  const pending = control.handle({
+    action: "act", sameWindow: true, screenshot: false, actions: [action, { type: "key", keys: "Tab" }],
+  });
+  await tick();
+  const [approval] = control.status().approvals;
+  assert.equal(approval.app, "firefox");
+  assert.equal(control.answer(approval.id, "allow"), true);
+  return (await pending).result;
+}
+
+for (const kind of ["click", "focused close-up", "held drag", "held close-up drag"]) {
+  test(`a guarded ${kind} stops when the last pointer read exposes a restricted terminal`, async (t) => {
+    const bounds = { x: 1000, y: 200, width: 102, height: 100 };
+    const windows = {
+      11: { ...bounds, wmClass: ["Navigator", "firefox"] },
+      12: { ...bounds, wmClass: ["konsole", "Konsole"], netName: "Sensitive terminal" },
+    };
+    const { client, wire, control } = watchedControl(t, { windows, stacking: [12, 11], active: 11 });
+    const held = kind.startsWith("held");
+    const action = { type: "click", x: 510, y: 105 };
+    if (held) Object.assign(action, { type: "drag", path: [{ x: 520, y: 115 }], toX: 535, toY: 120 });
+    if (kind.includes("close-up")) {
+      const { result: { regionRef } } = await control.handle({ action: "observe", focusedWindow: true });
+      Object.assign(action, { regionRef, x: 20, y: 10 });
+      if (held) Object.assign(action, { path: [{ x: 40, y: 30 }], toX: 70, toY: 40 });
+    }
+    const attributes = client.attributes;
+    const pointer = client.pointer;
+    let scanned = false;
+    let closed = false;
+    client.attributes = async (id) => {
+      if (id === 11 && client.log.length === (held ? 2 : 1)) scanned = true;
+      return attributes(id);
+    };
+    client.pointer = async () => {
+      const point = await pointer();
+      if (scanned && !closed) {
+        closed = true;
+        windows[11].gone = true;
+        client.active = 12;
+        const event = Buffer.alloc(32);
+        event[0] = EVENT.DestroyNotify;
+        event.writeUInt32LE(11, 4);
+        event.writeUInt32LE(11, 8);
+        wire.receive(event);
+      }
+      return point;
+    };
+    const result = await guardedInput(control, action);
+    assert.equal(closed, true);
+    const expected = [["motion", 1020, 210]];
+    if (held) expected.push([XTEST.ButtonPress, 1], [XTEST.ButtonRelease, 1]);
+    assert.deepEqual(client.log, expected);
+    assert.equal(result.done, 0);
+    assert.equal(result.targetChanged, true);
+    assert.equal(result.windows[0].title, "(hidden)");
+    assert.equal(wire.listenerCount("event"), 1);
+    assert.equal(wire.listenerCount("x11-error"), 0);
+    const common = MASK.StructureNotify | MASK.PropertyChange | MASK.PointerMotion | MASK.LeaveWindow;
+    assert.deepEqual(client.selectInput.mock.calls.slice(-4).map((call) => call.arguments), [
+      [ROOT, common | MASK.SubstructureNotify], [11, common | MASK.FocusChange],
+      [ROOT, MASK.StructureNotify], [11, 0],
+    ]);
+    if (action.regionRef) {
+      windows[11].gone = false;
+      client.active = 11;
+      await assert.rejects(control.handle({ action: "act", sameWindow: true, actions: [action] }), /regionRef/);
+      assert.deepEqual(client.log, expected);
+    }
+  });
+}
+
+for (const change of ["_NET_ACTIVE_WINDOW", "_NET_CLIENT_LIST_STACKING", "FocusOut", "MotionNotify"]) {
+  test(`a guarded second click checks ${change} inside X11 dispatch`, async (t) => {
+    const { client, driver, wire, control } = watchedControl(t, {
+      windows: { 11: { wmClass: ["Navigator", "firefox"] } }, active: 11,
+    });
+    const event = Buffer.alloc(32);
+    if (change === "MotionNotify") {
+      event[0] = EVENT.MotionNotify;
+      event.writeUInt32LE(11, 12);
+      event.writeInt16LE(21, 20);
+      event.writeInt16LE(10, 22);
+    } else if (change === "FocusOut") {
+      event[0] = EVENT.FocusOut;
+      event.writeUInt32LE(11, 4);
+    } else {
+      client.atoms.set(change, 101);
+      event[0] = EVENT.PropertyNotify;
+      event.writeUInt32LE(ROOT, 4);
+      event.writeUInt32LE(101, 8);
+    }
+    const button = driver.button;
+    let presses = 0;
+    driver.button = (number, down, active) => {
+      // Deliver the event in fake()'s await connect(), after the controller
+      // has already checked the scan, pointer reply and input guard.
+      if (down && ++presses === 2) queueMicrotask(() => wire.receive(event));
+      return button(number, down, active);
+    };
+    const result = await guardedInput(control, { type: "double_click", x: 10, y: 5 });
+    assert.equal(presses, 2);
+    assert.deepEqual(client.log, [["motion", 20, 10], [XTEST.ButtonPress, 1], [XTEST.ButtonRelease, 1]]);
+    assert.equal(result.done, 0);
+    if (change === "MotionNotify") {
+      assert.equal(result.paused, undefined, "moving the mouse doesn't pause Rem");
+      assert.match(result.stopped, /pointer isn't where Rem moved it/);
+    } else assert.equal(result.targetChanged, true);
+    assert.match(result.stopped, /1 of 2 clicks/);
+    assert.equal(wire.listenerCount("event"), 1);
+    assert.equal(wire.listenerCount("x11-error"), 0);
+  });
+}
+
+for (const change of ["mapping", "Ctrl down", "first character", "identity", "spare mapping", "last character"]) {
+  test(`guarded keyboard input stops on a window change during ${change}`, async (t) => {
+    const windows = {
+      11: { wmClass: ["notes", "Notes"], netName: "Draft" },
+      12: { wmClass: ["konsole", "Konsole"], netName: "Private", x: 200 },
+    };
+    const { client, wire, control } = watchedControl(t, { windows, stacking: [11, 12], active: 11 });
+    const text = change === "spare mapping" ? "Ω" : "notes";
+    const actions = [
+      { type: "click", x: 10, y: 5 }, { type: "key", keys: "ctrl+a" },
+      { type: "type", text },
+    ];
+    if (change !== "last character") actions.push({ type: "key", keys: "Tab" });
+    const pending = control.handle({ action: "act", sameWindow: true, screenshot: false, actions });
+    await tick();
+    const [approval] = control.status().approvals;
+    assert.equal(approval.app, "Notes");
+    const focusOut = () => {
+      client.active = 12;
+      wire.emit("event", { type: EVENT.FocusOut, data: X11Client.words(0, 11) });
+    };
+    const mapping = client.keyboardMapping;
+    client.keyboardMapping = async (...args) => {
+      const layout = await mapping(...args);
+      // The active property can change before the notification arrives.
+      if (change === "mapping") client.active = 12;
+      return layout;
+    };
+    const send = client.fakeInput;
+    client.fakeInput = (...args) => {
+      send(...args);
+      const [, type, code] = args;
+      if (type !== XTEST.KeyPress) return;
+      if (change === "Ctrl down" && code === KEY.ctrl) focusOut();
+      if (change === "first character" && code === keycodeOf(0x6e)) client.active = 12;
+      if (change === "last character" && code === keycodeOf(0x73)) focusOut();
+      if (change === "identity" && code === keycodeOf(0x6e)) {
+        client.atoms.set("WM_CLASS", 91);
+        windows[11].wmClass = ["konsole", "Konsole"];
+        wire.emit("event", { type: EVENT.PropertyNotify, data: X11Client.words(0, 11, 91) });
+      }
+    };
+    client.sync = async () => {
+      if (change === "spare mapping" && client.mappings.length === 1) focusOut();
+    };
+    control.answer(approval.id, "allow");
+    const { result } = await pending;
+    const expected = [["motion", 20, 10], [XTEST.ButtonPress, 1], [XTEST.ButtonRelease, 1]];
+    const shortcut = change === "mapping" || change === "Ctrl down";
+    if (change === "Ctrl down") expected.push(press(KEY.ctrl), release(KEY.ctrl));
+    if (!shortcut) {
+      const a = keycodeOf(0x61);
+      expected.push(press(KEY.ctrl), press(a), release(a), release(KEY.ctrl));
+      if (change === "spare mapping") expected.push(["map", SPARE, keysymFor("Ω")], ["map", SPARE, null]);
+      else for (const c of change === "last character" ? text : "n") {
+        const code = keycodeOf(c.charCodeAt(0));
+        expected.push(press(code), release(code));
+      }
+    }
+    assert.deepEqual(client.log, expected);
+    assert.equal(result.done, shortcut ? 1 : change === "last character" ? 3 : 2);
+    assert.equal(result.targetChanged, true);
+    if (change === "first character" || change === "identity") assert.match(result.stopped, /1 of 5/);
+    assert.equal(result.windows.find((w) => w.focused).title, "(hidden)");
+    assert.equal(wire.listenerCount("event"), 1, "only resize monitoring remains");
+    assert.equal(wire.listenerCount("x11-error"), 0);
+  });
+}
+
+for (const modifier of ["ctrl", "shift"]) {
+  test(`guarded keyboard input releases ${modifier} on asynchronous FocusOut before the next press`, async (t) => {
+    const { client, wire, control } = watchedControl(t, {
+      windows: {
+        11: { wmClass: ["Navigator", "firefox"] },
+        12: { wmClass: ["konsole", "Konsole"], x: 200 },
+      },
+      stacking: [11, 12], active: 11,
+    });
+    // The server has redirected input, but the window manager still reports
+    // the old active window. Deliver FocusOut ahead of the next sync reply.
+    const send = client.fakeInput;
+    client.sync = tick;
+    client.fakeInput = (...args) => {
+      send(...args);
+      if (args[1] === XTEST.KeyPress && args[2] === KEY[modifier]) {
+        setImmediate(() => {
+          wire.emit("event", { type: EVENT.FocusOut, data: X11Client.words(0, 11) });
+          if (modifier === "ctrl") client.active = 12;
+        });
+      }
+    };
+    const typing = modifier === "shift";
+    const result = await guardedInput(control, typing ? { type: "type", text: "hI" } : { type: "key", keys: "ctrl+a" });
+    const expected = typing ? [press(KEY.h), release(KEY.h)] : [];
+    assert.deepEqual(client.log, [...expected, press(KEY[modifier]), release(KEY[modifier])]);
+    assert.equal(result.targetChanged, true);
+    assert.equal(result.done, 0);
+    if (typing) assert.match(result.stopped, /1 of 2/);
+    assert.equal(wire.listenerCount("event"), 1);
+    assert.equal(wire.listenerCount("x11-error"), 0);
+  });
+}
+
+test("a guarded shortcut releases Ctrl when X11 rejects it during the focus check", async (t) => {
+  const { client, wire, control } = watchedControl(t, {
+    windows: { 11: { wmClass: ["Navigator", "firefox"] } },
+    stacking: [11], active: 11,
+  });
+  client.sync = async () => {
+    if (client.log.length === 1) wire.emit("x11-error", { major: 0, code: 2 });
+  };
+  const result = await guardedInput(control, { type: "key", keys: "ctrl+a" });
+  assert.deepEqual(client.log, [press(KEY.ctrl), release(KEY.ctrl)]);
+  assert.equal(result.done, 0);
+  assert.match(result.driverError, /X11 rejected keyboard input/);
+  assert.equal(wire.listenerCount("x11-error"), 0);
+});
+
+for (const change of ["shortcut mapping", "typing mapping", "Ctrl down", "first character", "Shift down"]) {
+  test(`guarded keyboard input stops when the same PID starts Konsole during ${change}`, async (t) => {
+    let program = "notes";
+    const { client, wire, control } = watchedControl(t, {
+      windows: { 11: { wmClass: ["Navigator", "firefox"], pid: 42, netName: "Private" } },
+      stacking: change === "Shift down" ? null : [11], active: 11,
+    }, (pid) => pid === 42 ? [program] : []);
+    const mapping = client.keyboardMapping;
+    client.keyboardMapping = async (...args) => {
+      const layout = await mapping(...args);
+      if (change.endsWith("mapping")) program = "konsole";
+      return layout;
+    };
+    const send = client.fakeInput;
+    const trigger = { "Ctrl down": KEY.ctrl, "Shift down": KEY.shift, "first character": KEY.h }[change];
+    client.fakeInput = (...args) => {
+      send(...args);
+      if (args[1] === XTEST.KeyPress && args[2] === trigger) program = "konsole";
+    };
+    const shortcut = change === "shortcut mapping" || change === "Ctrl down";
+    const text = change === "Shift down" ? "hIabc" : "hello";
+    const result = await guardedInput(control, shortcut ? { type: "key", keys: "ctrl+a" } : { type: "type", text });
+    const expected = change === "Shift down" ? [press(KEY.h), release(KEY.h)] : [];
+    if (trigger) expected.push(press(trigger), release(trigger));
+    assert.deepEqual(client.log, expected);
+    assert.equal(result.done, 0);
+    assert.equal(result.targetChanged, true);
+    if (!shortcut) assert.match(result.stopped, trigger ? /1 of 5/ : /0 of 5/);
+    assert.equal(result.windows.find((w) => w.focused).title, "(hidden)");
+    assert.equal(wire.listenerCount("event"), 1);
+    assert.equal(wire.listenerCount("x11-error"), 0);
+  });
+}
+
+for (const action of [{ type: "key", keys: "ctrl+a" }, { type: "type", text: "notes" }]) {
+  test(`a guarded ${action.type} refuses input when its X11 watch fails`, async (t) => {
+    const { client, control, wire } = watchedControl(t, {
+      windows: { 11: { wmClass: ["Navigator", "firefox"] } }, active: 11,
+    });
+    client.selectInput = (id, mask) => {
+      if (id === 11 && (mask & MASK.FocusChange)) {
+        queueMicrotask(() => wire.emit("x11-error", { sequence: 23 }));
+        return 23;
+      }
+      return 24;
+    };
+    const result = await guardedInput(control, action);
+    assert.equal(result.done, 0);
+    assert.equal(result.targetChanged, true);
+    assert.deepEqual(client.log, []);
+    assert.equal(wire.listenerCount("event"), 1);
+    assert.equal(wire.listenerCount("x11-error"), 0);
+  });
 }
 
 test("a focused close-up click releases the X11 watches after dispatch", async (t) => {
@@ -577,8 +888,86 @@ test("an X11 rectangular close-up compares only the chosen pixel with the window
   assert.equal(result.targetChanged, true);
 });
 
+// A menu or tooltip that the window manager doesn't list (override-redirect), over the
+// close-up's pixel (1101, 252) in Firefox.
+const popupAt = (windows) => {
+  windows[15] = { wmClass: ["Popup", "firefox"], popup: true, x: 1060, y: 240, width: 80, height: 40 };
+};
+const mapped = (id) => {
+  const event = Buffer.alloc(32);
+  event[0] = EVENT.MapNotify;
+  event.writeUInt32LE(ROOT, 4);
+  event.writeUInt32LE(id, 8);
+  return event;
+};
+
+for (const type of ["move", "scroll"]) {
+  test(`an X11 rectangular close-up refuses a ${type} when a popup outside the managed stacking list covers the pixel before movement`, async (t) => {
+    const { client, windows, run, regionRef } = await x11Navigation(t);
+    popupAt(windows);
+    const action = type === "move" ? hoverAt(regionRef) : scrollAt(regionRef);
+    const { result } = await run(action, awayMove);
+    assert.deepEqual(client.log, []);
+    assert.equal(result.done, 0);
+    assert.equal(result.targetChanged, true);
+    assert.match(result.stopped, /regionRef/);
+  });
+}
+
+test("an X11 rectangular close-up skips the scroll when a popup outside the managed stacking list maps over the pixel during the hover", async (t) => {
+  const { client, wire, windows, run, regionRef } = await x11Navigation(t);
+  let sent = false;
+  client.sync = async () => {
+    // The hover's motion is out. The menu maps over the pixel, and its MapNotify arrives
+    // while the move is still being confirmed.
+    if (client.log.length === 1 && !sent) {
+      sent = true;
+      popupAt(windows);
+      wire.receive(mapped(15));
+    }
+  };
+  const { result } = await run(hoverAt(regionRef), scrollAt(regionRef), awayMove);
+  assert.equal(sent, true);
+  assert.deepEqual(client.log, [["motion", 1101, 252]]);
+  assert.equal(result.done, 1);
+  assert.equal(result.targetChanged, true);
+  assert.match(result.stopped, /regionRef/);
+  assert.equal(wire.listenerCount("event"), 1);
+  assert.equal(wire.listenerCount("x11-error"), 0);
+});
+
+test("an X11 rectangular close-up hovers and scrolls in a popup it showed, and still lists only managed windows", async (t) => {
+  const { client, windows, control, region, run } = await x11Navigation(t);
+  popupAt(windows);
+  // A fresh close-up shows the menu at the pixel, so hover and scroll go to it.
+  const observed = await control.handle({ action: "observe", region });
+  assert.equal(observed.result.windows.length, 4, "the reply lists the four managed windows, not the menu");
+  const { regionRef } = observed.result;
+  const { result } = await run(hoverAt(regionRef), scrollAt(regionRef, 1));
+  assert.equal(result.done, 2);
+  assert.deepEqual(client.log, [["motion", 1101, 252], ["motion", 1101, 252], [XTEST.ButtonPress, 5], [XTEST.ButtonRelease, 5]]);
+  // The menu closing invalidates that close-up's pixel.
+  windows[15].mapped = false;
+  client.log.length = 0;
+  const closed = await run(scrollAt(regionRef, 1));
+  assert.equal(closed.result.done, 0);
+  assert.equal(closed.result.targetChanged, true);
+  assert.deepEqual(client.log, []);
+});
+
+test("an X11 focused close-up refuses a hover when a popup outside the managed stacking list covers the pixel", async (t) => {
+  const { client, windows, control, run } = await x11Navigation(t);
+  const { result: { regionRef } } = await control.handle({ action: "observe", focusedWindow: true });
+  // Pixel (101, 52) of Firefox's close-up is native (1101, 252).
+  popupAt(windows);
+  const { result } = await run(hoverAt(regionRef), awayMove);
+  assert.deepEqual(client.log, []);
+  assert.equal(result.done, 0);
+  assert.equal(result.targetChanged, true);
+});
+
 for (const stage of ["move", "first step", "second step"]) {
-  for (const change of ["focus", "cover", "pointer"]) {
+  for (const change of ["focus", "cover", "pointer", "popup"]) {
     test(`an X11 ${change} event during the final pointer read before the close-up ${stage} stops input`, async (t) => {
       // The pixel is in Firefox, while Notes has keyboard focus.
       const { client, wire, windows, run, regionRef } = await x11Navigation(t, 14);
@@ -598,6 +987,10 @@ for (const stage of ["move", "first step", "second step"]) {
             client.active = 11;
             event[0] = EVENT.FocusOut;
             event.writeUInt32LE(14, 4);
+          } else if (change === "popup") {
+            // Only the event tells: the scan before this pointer read saw no menu.
+            popupAt(windows);
+            event.set(mapped(15));
           } else if (change === "cover") {
             windows[13].x--;
             event[0] = EVENT.ConfigureNotify;
@@ -678,6 +1071,86 @@ test("windows come from _NET_CLIENT_LIST_STACKING, bottom first, with the active
   assert.equal(windows[1].focused, true);
   assert.equal(windows[2].popup, true);
   assert.equal(windows[3].app, "");
+});
+
+// A reparenting window manager: Firefox (11) and Konsole (12) sit in frames 101 and 102,
+// and a Firefox menu (150) that the window manager doesn't list is stacked between them.
+function framedDesktop() {
+  const { client, driver } = driverWith({
+    stacking: [11, 12], active: 11,
+    windows: {
+      11: { wmClass: ["Navigator", "firefox"], x: 0, y: 0, width: 800, height: 600 },
+      12: { wmClass: ["konsole", "Konsole"], x: 400, y: 0, width: 400, height: 600 },
+      101: { x: 0, y: 0, width: 800, height: 600 },
+      102: { x: 400, y: 0, width: 400, height: 600 },
+      150: { wmClass: ["Popup", "firefox"], popup: true, x: 100, y: 100, width: 200, height: 300 },
+      151: { popup: true, mapped: false },
+    },
+    tree: { 11: 101, 12: 102, 101: ROOT, 102: ROOT },
+  });
+  const queryTree = client.queryTree;
+  client.queryTree = t => t === ROOT ? { parent: 0, children: [101, 151, 150, 102] } : queryTree(t);
+  return { client, driver };
+}
+
+test("windows({ popups: true }) adds visible override-redirect menus where X11 stacks them", async () => {
+  const { client, driver } = framedDesktop();
+  const queryTree = client.queryTree;
+  let trees = 0;
+  client.queryTree = (window) => { trees++; return queryTree(window); };
+  assert.deepEqual((await driver.windows()).map(({ id }) => id), [11, 12], "the usual list leaves menus out");
+  assert.equal(trees, 0, "the usual scan reads no window tree");
+  const stack = await driver.windows({ popups: true });
+  assert.deepEqual(stack.map(({ id }) => id), [11, 150, 12]);
+  assert.deepEqual(stack.map(({ unmanaged }) => unmanaged), [undefined, true, undefined]);
+  assert.equal(stack[1].popup, true);
+  assert.equal(stack[1].app, "firefox");
+});
+
+test("windows({ popups: true }) refuses to guess when a managed window's frame can't be found", async () => {
+  const { client, driver } = framedDesktop();
+  const queryTree = client.queryTree;
+  // Konsole's frame is gone from the root's children, as when it maps during the reads.
+  client.queryTree = (window) => window === ROOT ? { parent: 0, children: [101, 150] } : queryTree(window);
+  await assert.rejects(driver.windows({ popups: true }), /on top of a menu or tooltip/);
+  // A caller that only hides and refuses by popups gets them on top instead.
+  assert.deepEqual((await driver.windows({ popups: "guard" })).map(({ id }) => id), [11, 12, 150]);
+});
+
+test("a launcher or screen lock the window manager doesn't list is hidden from pictures and refuses clicks and keys", async (t) => {
+  const windows = {
+    11: { wmClass: ["Navigator", "firefox"], pid: 503, x: 0, y: 0, width: 12, height: 8 },
+    20: { wmClass: ["rofi", "Rofi"], pid: 504, popup: true, x: 2, y: 2, width: 4, height: 2 },
+    21: { wmClass: ["plasmashell", "plasmashell"], pid: 505, popup: true, x: 8, y: 6, width: 2, height: 1 },
+  };
+  const client = fakeClient({ windows, stacking: [11], active: 11 });
+  client.queryTree = async (id) => id === ROOT ? { parent: 0, children: [11, 20, 21] } : { parent: ROOT, children: [] };
+  client.screenWidth = 12;
+  client.screenHeight = 8;
+  client.image = async (id, x, y, width, height) => ({ width, height, depth: 24, data: Buffer.alloc(width * height * 4, 200) });
+  const driver = createX11Driver({ client, wait: async () => {} });
+  driver.controls = null;
+  const control = createComputerControl({ driver, encode: (image) => image, permissions: () => ({ seen: true, auto: true }),
+    programNames: (pid) => [{ 503: "firefox", 504: "rofi", 505: "plasmashell" }[pid]] });
+  t.after(() => control.stop());
+  const act = async (action) => (await control.handle({ action: "act", screenshot: false, actions: [{ intent: "Try it", ...action }] })).result;
+  const { result, image } = await control.handle({ action: "observe", screenshot: true });
+  const pixel = (x, y) => image.data[4 * (y * image.width + x)];
+  assert.deepEqual([pixel(0, 0), pixel(3, 3), pixel(8, 6)], [200, 42, 42], "the launcher and the shell's popup are hidden, the browser isn't");
+  assert.deepEqual(result.windows.map(({ app }) => app), ["firefox"]);
+  for (const action of [{ type: "click", x: 3, y: 3 }, { type: "type", text: "konsole" }, { type: "key", keys: "t" }]) {
+    const refused = await act(action);
+    assert.equal(refused.done, 0, action.type);
+    assert.match(refused.stopped, /doesn't control an app launcher/, action.type);
+  }
+  client.pointer = async () => ({ x: 10, y: 1 });
+  const beside = await act({ type: "click", x: 10, y: 1 });
+  assert.equal(beside.done, 1, `a click beside it still works: ${beside.stopped}`);
+  // The shell's own popup, such as a notification, doesn't take the keyboard.
+  windows[20].mapped = false;
+  assert.equal((await act({ type: "key", keys: "t" })).done, 1);
+  Object.assign(windows[20], { mapped: true, wmClass: ["i3lock", "i3lock"], x: 0, y: 0, width: 12, height: 8 });
+  assert.match((await act({ type: "key", keys: "t" })).stopped, /doesn't control (?:a password prompt|an app launcher)/);
 });
 
 test("a window's pid comes from XRes, one request per scan, and falls back to _NET_WM_PID", async () => {
@@ -2435,6 +2908,50 @@ test("XWayland recovers Pixelorama pixels after root BadMatch and keeps protecte
   assert.deepEqual(client.log, []);
 });
 
+// The view of every XWayland window showed Steam as if its open menu weren't there.
+test("XWayland's composited picture shows a permitted app's open menu and no other app's", async t => {
+  const windows = {
+    11: { wmClass: ["steamwebhelper", "steam"], pid: 503, x: 0, y: 0, width: 10, height: 8 },
+    12: { wmClass: ["XTerm", "XTerm"], pid: 504, x: 10, y: 0, width: 2, height: 8 },
+    20: { wmClass: ["steamwebhelper", "steam"], pid: 503, popup: true, x: 1, y: 1, width: 3, height: 2 },
+    21: { wmClass: ["steamwebhelper", "steam"], pid: 505, popup: true, x: 5, y: 1, width: 2, height: 2 },
+    22: { wmClass: ["XTerm", "XTerm"], pid: 504, popup: true, x: 5, y: 4, width: 2, height: 2 },
+    23: { pid: 503, popup: true, x: 1, y: 4, width: 2, height: 2 },
+  };
+  const client = fakeClient({ windows, stacking: [11, 12], active: 11 });
+  client.queryTree = async id => id === ROOT ? { parent: 0, children: [11, 12, 20, 21, 22, 23] } : { parent: ROOT, children: [] };
+  client.screenWidth = 12;
+  client.screenHeight = 8;
+  const driver = createX11Driver({ client, kind: "xwayland" });
+  driver.controls = null;
+  const control = createComputerControl({ driver, encode: image => image,
+    programNames: pid => [pid === 504 ? "xterm" : "steamwebhelper"] });
+  t.after(() => control.stop());
+  const read = new Set();
+  let closing = false;
+  client.image = async (id, x, y, width, height) => {
+    if (id === ROOT) throw Object.assign(new Error("BadMatch"), { code: 8 });
+    read.add(id);
+    if (closing) windows[20].mapped = false;
+    // 23 is a 32-bit window: half see-through, with premultiplied color.
+    const data = Buffer.alloc(width * height * 4, { 11: 100, 20: 200, 23: 60 }[id]);
+    if (id === 23) for (let i = 3; i < data.length; i += 4) data[i] = 127;
+    return { width, height, depth: id === 23 ? 32 : 24, data };
+  };
+  const { result, image } = await control.handle({ action: "observe", screenshot: true });
+  const pixel = (x, y) => image.data[4 * (y * image.width + x)];
+  assert.equal(pixel(0, 0), 100, "Steam's window");
+  assert.equal(pixel(1, 1), 200, "Steam's open menu");
+  assert.equal(pixel(1, 4), 110, "Steam's see-through tooltip lies over its window");
+  assert.equal(pixel(5, 1), 100, "another process's menu isn't shown");
+  assert.equal(pixel(11, 0), 42, "a terminal stays gray");
+  assert.deepEqual([...read].sort((a, b) => a - b), [11, 20, 23], "no other app's pixels are read");
+  assert.deepEqual(result.windows.map(({ app }) => app), ["a terminal", "steam"], "menus aren't listed as windows");
+  // A menu that closes while the picture is put together makes it stale.
+  closing = true;
+  assert.equal((await control.handle({ action: "observe", screenshot: true })).image, undefined);
+});
+
 test("rootless XWayland reads a temporary backing store and always releases it", async () => {
   for (const outcome of ["captured", "failed", "cancelled", "empty"]) {
     const client = fakeClient();
@@ -2659,4 +3176,142 @@ test("watchInput is null without XInput 2.1, so raw input during a game's grab c
   const { client, driver } = driverWith();
   inputClient(client, { version: { major: 2, minor: 0 } });
   assert.equal(await driver.watchInput(() => {}), null);
+});
+
+async function notifiedWait(t, until = "title_contains") {
+  t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"] });
+  const windows = { 11: { netName: "Notes" }, 12: { netName: "Export" } };
+  const { driver, client } = driverWith({ stacking: [11, 12], active: 11, windows });
+  const wire = new X11Client();
+  for (const method of ["on", "once", "off"]) client[method] = wire[method].bind(wire);
+  client.atoms = new Map([["_NET_ACTIVE_WINDOW", 101], ["_NET_WM_NAME", 102], ["WM_NAME", 39]]);
+  const masks = new Map();
+  client.selectInput = (window, mask) => masks.set(window, mask);
+  const control = createComputerControl({ driver });
+  t.after(() => control.stop());
+  const abort = new AbortController();
+  const wait = { type: "wait", seconds: 1, until };
+  if (until === "title_contains") wait.title = "Saved";
+  const state = {
+    windows, control, client, driver, wire, masks, abort,
+    notify(window, atom, sent = false) {
+      wire.emit("event", { type: EVENT.PropertyNotify, sent, data: X11Client.words(0, window, atom) });
+    },
+    async advance(ms) { t.mock.timers.tick(ms); await tick(); },
+  };
+  const actions = [wait, { type: "move", x: 10, y: 10 }];
+  control.handle({ action: "act", actions, screenshot: false }, undefined, undefined, abort.signal)
+    .then((reply) => { state.reply = reply; });
+  await tick(); // Finish the initial scan at time zero.
+  await state.advance(25);
+  return state;
+}
+
+for (const atom of [102, 39]) {
+  test(`X11 title notification ${atom} wakes a verified wait before its first poll`, async (t) => {
+    const state = await notifiedWait(t);
+    const { driver, masks, wire, notify, advance, windows } = state;
+    assert.equal(masks.get(ROOT), MASK.StructureNotify | MASK.PropertyChange);
+    assert.equal(masks.get(11), MASK.PropertyChange);
+    const scans = t.mock.method(driver, "windows");
+    const reads = t.mock.method(driver, "focusedWindow");
+    notify(12, atom);
+    notify(11, atom, true);
+    notify(11, 777);
+    await advance(2);
+    assert.equal(reads.mock.callCount(), 0);
+    assert.equal(scans.mock.callCount(), 0);
+    const version = driver.screenVersion;
+    wire.emit("event", { type: EVENT.ConfigureNotify, data: X11Client.words(0, ROOT, ROOT) });
+    assert.notEqual(driver.screenVersion, version);
+    for (let i = 0; i < 100; i++) notify(11, atom);
+    await advance(1);
+    assert.equal(reads.mock.callCount(), 1);
+    assert.equal(scans.mock.callCount(), 0, "an unchanged title only needs the focused window");
+    assert.equal(state.reply, undefined, "a notification alone proves nothing");
+    windows[11].netName = "Saved";
+    for (let i = 0; i < 100; i++) notify(11, atom);
+    await advance(33);
+    assert.equal(reads.mock.callCount(), 2);
+    assert.equal(scans.mock.callCount(), 1, "refresh the whole list after a match");
+    assert.equal(state.reply.result.windows.find((w) => w.focused).title, "Saved");
+    assert.equal(state.reply.result.titleMatched, true);
+    assert.equal(state.reply.result.done, 1);
+    assert.ok(Date.now() < 150);
+    assert.equal(masks.get(ROOT), MASK.StructureNotify);
+    assert.equal(masks.get(11), 0);
+    assert.equal(wire.listenerCount("event"), 1, "only resize monitoring remains");
+    assert.equal(wire.listenerCount("closed"), 0);
+  });
+}
+
+test("X11 focus notifications recheck restrictions and return only a permitted dialog", async (t) => {
+  const state = await notifiedWait(t, "focus_changed");
+  state.client.active = 12;
+  state.windows[12].wmClass = ["konsole", "Konsole"];
+  state.notify(ROOT, 101);
+  await state.advance(1);
+  assert.equal(state.reply, undefined);
+  state.windows[12].wmClass = ["notes", "Notes"];
+  state.notify(ROOT, 101);
+  await state.advance(33);
+  assert.equal(state.reply.result.focusChanged, true);
+  assert.equal(state.reply.result.windows[0].title, "Export");
+  assert.deepEqual(state.client.log, []);
+  assert.equal(state.wire.listenerCount("event"), 1);
+});
+
+test("a missed X11 title event still polls and a flood cannot extend the deadline", async (t) => {
+  const state = await notifiedWait(t);
+  const scans = t.mock.method(state.driver, "windows");
+  const reads = t.mock.method(state.driver, "focusedWindow");
+  await state.advance(125);
+  assert.equal(reads.mock.callCount(), 1);
+  assert.equal(scans.mock.callCount(), 0);
+  for (let i = 0; i < 85; i++) {
+    state.notify(11, 102);
+    await state.advance(10);
+  }
+  assert.equal(Date.now(), 1000);
+  assert.equal(state.reply.result.titleMatched, false);
+  assert.ok(reads.mock.callCount() < 32);
+  assert.ok(scans.mock.callCount() <= 2);
+  assert.equal(state.wire.listenerCount("event"), 1);
+  assert.deepEqual(state.client.log, []);
+});
+
+for (const event of ["Stop", "disconnect", "Pause"]) {
+  test(`${event} removes X11 wait listeners during a pending scan`, async (t) => {
+    const state = await notifiedWait(t);
+    const scan = Promise.withResolvers();
+    const scans = t.mock.method(state.driver, "windows", () => scan.promise);
+    state.windows[11].netName = "Saved";
+    state.notify(11, 102);
+    await state.advance(1);
+    state.notify(11, 102);
+    if (event === "Stop") state.control.stop();
+    if (event === "disconnect") state.abort.abort();
+    if (event === "Pause") state.control.pause();
+    await state.advance(150);
+    assert.equal(state.reply.result.done, 0);
+    assert.equal(state.wire.listenerCount("event"), 1);
+    assert.equal(state.wire.listenerCount("closed"), 0);
+    scan.resolve([]);
+    await state.advance(1000);
+    assert.equal(scans.mock.callCount(), 1);
+    assert.deepEqual(state.client.log, []);
+  });
+}
+
+test("the X11 driver says when the window with the keyboard is a dialog, so a Save dialog refuses hidden folders", async () => {
+  const windows = {
+    10: { instance: "gimp", name: "Gimp", x: 0, y: 0, width: 800, height: 600 },
+    11: { instance: "gimp", name: "Gimp", title: "Export Image", dialog: true, x: 100, y: 100, width: 400, height: 300 },
+  };
+  const client = fakeClient({ windows });
+  const driver = createX11Driver({ client });
+  assert.equal(await driver.isDialog(11), true);
+  assert.equal(await driver.isDialog(10), false);
+  client.atoms32 = async () => { throw new Error("BadWindow"); };
+  assert.equal(await driver.isDialog(11), false);
 });

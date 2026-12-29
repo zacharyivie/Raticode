@@ -146,6 +146,45 @@ if (scene === "attachments") {
     const payload = url.endsWith("/conversation") ? { conversation: { id: "rem", turn_state: "idle" }, messages } : url.endsWith("/tasks") ? { tasks: [] } : {};
     return new Response(JSON.stringify(payload), { headers: { "Content-Type": "application/json" } });
   };
+} else if (scene === "step") {
+  // RT Computer Use waits for a step only you can take; the first Continue is refused, the next goes on.
+  const at = minutes => new Date(Date.now() - minutes * 60000).toISOString();
+  const card = (label, step, open, note = "") => ({ label, step, open, note });
+  const step = window.__step = card("What you need to do", "Sign in to Steam in the window that's open on your screen, and approve the sign-in on your phone if Steam asks.", true);
+  const messages = [
+    { id: "ask-0", role: "user", body: "Rename my holiday photos", created_at: at(60), read_at: at(60) },
+    { id: "went-on", role: "rem", body: "RT Computer Use needs you to take a step before it can go on with “Rename my holiday photos”. Press Continue when you've done it, and it picks up where it stopped.", created_at: at(58), computer_step: card("What you need to do", "Unlock the photos drive with your password.", false, "RT Computer Use went on.") },
+    { id: "ask-1", role: "user", body: "Update my game in Steam", created_at: at(6), read_at: at(6) },
+    { id: "waiting", role: "rem", body: "RT Computer Use needs you to take a step before it can go on with “Update my game in Steam”. Press Continue when you've done it, and it picks up where it stopped.", created_at: at(2), computer_step: step },
+  ];
+  let presses = 0;
+  window.fetch = async input => {
+    const url = String(input);
+    const answer = (payload, status = 200) => new Response(JSON.stringify(payload), { status, headers: { "Content-Type": "application/json" } });
+    if (url.endsWith("/messages/waiting/continue-computer")) {
+      presses += 1;
+      if (presses === 1) return answer({ detail: "RT Computer Use is turned off. Turn it on in Settings, then press Continue." }, 409);
+      Object.assign(step, { open: false, note: "RT Computer Use went on." });
+      return answer({ ok: true });
+    }
+    return answer(url.endsWith("/conversation") ? { conversation: { id: "rem", turn_state: "idle" }, messages: structuredClone(messages) } : url.endsWith("/tasks") ? { tasks: [] } : {});
+  };
+} else if (scene === "did") {
+  // RT Computer Use finished: Rem's line opens to what it did, and Rem answers a question about it.
+  const at = minutes => new Date(Date.now() - minutes * 60000).toISOString();
+  const messages = [
+    { id: "ask", role: "user", source: "voice", body: "Make a synthwave song in Bitwig Studio.", created_at: at(40), read_at: at(40) },
+    { id: "done", role: "rem", body: "RT Computer Use finished “Make a synthwave song in Bitwig Studio”.", created_at: at(22),
+      details: "The song is a 33-bar arrangement in A minor at 110 BPM.\\n\\n- **Chords:** Am, F, C, G on a Polysynth\\n- **Bass:** 8th notes that follow the chords\\n- **Drums:** kick on every beat, snare on 2 and 4\\n\\nThe project isn't saved yet." },
+    { id: "how", role: "user", source: "voice", body: "How did you make that song, and how do I make one like it?", created_at: at(3), read_at: at(3) },
+    { id: "reply", role: "rem", body: "I wrote the chords, bass, melody and drums as MIDI files and imported them into Bitwig, so the notes stay editable.", created_at: at(2),
+      details: "1. Set the tempo to 110 BPM.\\n2. Draw Am, F, C, G as one-bar chords on a Polysynth.\\n3. Add a bass line that follows the chords in 8th notes." },
+  ];
+  window.fetch = async input => {
+    const url = String(input);
+    const payload = url.endsWith("/conversation") ? { conversation: { id: "rem", turn_state: "idle" }, messages } : url.endsWith("/tasks") ? { tasks: [] } : {};
+    return new Response(JSON.stringify(payload), { headers: { "Content-Type": "application/json" } });
+  };
 } else if (scene === "history") {
   window.__history = remHomeScene("busy");
   const work = { task_id: "task-vector-db", run_id: "run-vector-1", thread_id: "thread-vector-worker" };
@@ -373,7 +412,7 @@ async function main() {
       inside: r.left >= side.left && r.right <= side.right + .5, height: Math.round(r.height),
       placed: Boolean(heading.compareDocumentPosition(box) & Node.DOCUMENT_POSITION_FOLLOWING) && Boolean(box.compareDocumentPosition(scroll) & Node.DOCUMENT_POSITION_FOLLOWING) };
   })()`;
-  const scenes = (process.env.CAPTURE_SCENES || "busy,archive,rems,running,blocked,new,menu,empty,offline,cached,cached-offline,replying,history,reply,tickets,waiting,report,gallery").split(",");
+  const scenes = (process.env.CAPTURE_SCENES || "busy,archive,rems,running,blocked,new,menu,empty,offline,cached,cached-offline,replying,history,reply,tickets,waiting,report,gallery,step,did").split(",");
   // The chat header's pictures: each Rem's count, its ring's colour and whether the ring moves.
   const headerPictures = `[...document.querySelectorAll('.rem-home-header .rem-strip-item')].map(item => {
     const ring = getComputedStyle(item.querySelector('.rem-strip-picture'), '::before');
@@ -664,6 +703,26 @@ async function main() {
           await shot(tag);
         }
         if (scene === "replying") { await shot(tag); }
+        if (scene === "step") {
+          // What only you can do stands under Rem's line; a refused Continue says why and stays.
+          const text = "document.querySelector('[data-message-id=waiting] .rem-computer-step').textContent";
+          assert.match(await evaluate(text), /Sign in to Steam/);
+          await shot(tag);
+          await click("Continue");
+          assert.match(await evaluate(text), /RT Computer Use is turned off.*$/);
+          await shot(`${tag}-refused`);
+          await click("Continue");
+          assert.match(await evaluate(text), /RT Computer Use went on\.$/);
+          assert.equal(await evaluate("[...document.querySelectorAll('.rem-computer-step button')].length"), 0);
+          await shot(`${tag}-continued`);
+        }
+        if (scene === "did") {
+          assert.equal(await evaluate("document.querySelector('[data-message-id=done] .rem-details').open"), false);
+          await shot(tag);
+          await evaluate("document.querySelectorAll('.rem-details').forEach(item => { item.open = true; })");
+          assert.match(await evaluate("document.querySelector('[data-message-id=done] .rem-details').textContent"), /kick on every beat/);
+          await shot(`${tag}-open`);
+        }
         if (scene === "cached") {
           // Last time's messages show at once, marked as updating, and the box takes a message.
           assert.equal(await evaluate("__rem.getState().status"), "loading");
@@ -1134,7 +1193,7 @@ async function main() {
   })()`;
   for (const theme of (process.env.CAPTURE_THEMES || "light,dark").split(",")) {
     for (const width of (process.env.CAPTURE_PANES || "300,380,571").split(",").map(Number)) {
-      for (const scene of (process.env.CAPTURE_PANE_SCENES || "busy,rems,replying,history,reply,media,attachments,empty,tickets,report,gallery").split(",")) {
+      for (const scene of (process.env.CAPTURE_PANE_SCENES || "busy,rems,replying,history,reply,media,attachments,empty,tickets,report,gallery,step").split(",")) {
         win.setSize(1440, 900);
         await win.loadURL(`${base}?scene=${scene}&pane=${width}${["media", "attachments", "gallery"].includes(scene) ? `&media=${encodeURIComponent(JSON.stringify(mediaUrls))}` : ""}`); await sleep(900);
         await evaluate(`document.documentElement.classList.toggle('dark', ${theme === "dark"})`); await sleep(200);

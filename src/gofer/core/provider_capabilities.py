@@ -860,9 +860,7 @@ def _validate_capability_selection(
     ):
         return
     if selected is None:
-        raise ProviderCapabilityError(
-            f"Model '{selected_model}' is not available in {capability.display_name} on this host"
-        )
+        raise ProviderCapabilityError(_model_not_offered(capability, str(selected_model)))
     if capability.id == "cursor" and selected.speed == "fast":
         try:
             cursor_model_id(selected.id, effort)
@@ -873,6 +871,49 @@ def _validate_capability_selection(
         raise ProviderCapabilityError(
             f"Effort '{effort}' is not supported by model '{selected_model}'"
         )
+
+
+def _model_not_offered(capability: ProviderCapability, model: str) -> str:
+    """Why ``model`` can't run, naming the CLI that was asked and a newer copy of it.
+
+    A computer can hold several copies, one per nvm Node version, and which one Raticode
+    finds first depends on how it was started. An old one doesn't know a new model.
+    """
+    message = f"Model '{model}' is not available in {capability.display_name} on this host"
+    executable = resolve_provider_executable(capability.id, probe_alias=False)
+    used = _npm_install_version(executable) if executable else None
+    if executable is None or used is None:
+        return message
+    message += f". Raticode used version {used[0]} at {executable}"
+    newer = [
+        (version, path)
+        for path in _nvm_executables(PROVIDER_BINARIES[capability.id])
+        if (version := _npm_install_version(path)) and version[1] > used[1]
+    ]
+    if not newer:
+        return f"{message}. Update it, then try again"
+    version, path = max(newer, key=lambda found: found[0][1])
+    return (
+        f"{message}, and the newer {version[0]} is at {path}. Choose that one in "
+        "Settings > Providers, or update the first, then try again"
+    )
+
+
+def _npm_install_version(executable: str) -> tuple[str, tuple[int, ...]] | None:
+    """The version of the npm package ``executable`` belongs to, as text and as numbers.
+
+    Read from its ``package.json``, without running it. None for any other install.
+    """
+    for folder in Path(os.path.realpath(executable)).parents:
+        if folder.name == "node_modules":
+            return None
+        try:
+            version = json.loads((folder / "package.json").read_text(encoding="utf-8"))["version"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        numbers = re.match(r"(\d+)\.(\d+)\.(\d+)", str(version))
+        return (str(version), tuple(map(int, numbers.groups()))) if numbers else None
+    return None
 
 
 async def validate_provider_selection_async(
@@ -1020,6 +1061,11 @@ def resolve_provider_executable(provider_id: ProviderId, *, probe_alias: bool = 
         if agent_executable and _is_cursor_agent(agent_executable):
             return agent_executable
 
+    return next(iter(_nvm_executables(binary_name)), None)
+
+
+def _nvm_executables(binary_name: str) -> list[str]:
+    """Every copy of a program in nvm's Node versions, the default version's first."""
     nvm_dir = Path(os.environ.get("NVM_DIR", Path.home() / ".nvm"))
     versions_dir = nvm_dir / "versions" / "node"
     candidates: list[Path] = []
@@ -1034,10 +1080,11 @@ def resolve_provider_executable(provider_id: ProviderId, *, probe_alias: bool = 
         candidates.extend(sorted(versions_dir.glob(f"*/bin/{binary_name}"), reverse=True))
     except OSError:
         pass
-    for candidate in candidates:
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return None
+    return [
+        str(candidate)
+        for candidate in candidates
+        if candidate.is_file() and os.access(candidate, os.X_OK)
+    ]
 
 
 async def _cli_version(executable: str, version_arg: str = "--version") -> str | None:

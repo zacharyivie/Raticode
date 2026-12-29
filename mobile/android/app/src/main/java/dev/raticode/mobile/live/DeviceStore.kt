@@ -17,10 +17,8 @@ import java.security.cert.X509Certificate
 import java.security.spec.ECGenParameterSpec
 import java.util.Date
 import java.util.UUID
-import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
 import javax.net.ssl.KeyManager
 import javax.net.ssl.X509ExtendedKeyManager
 import javax.net.ssl.SSLEngine
@@ -40,6 +38,14 @@ class DeviceStore(context: Context) : TransferBlobs, ConnectionStore {
     private var viewsEpoch = 0L
     /** Called after each journal save with its size in bytes and how long it took, to measure what a save costs. */
     @Volatile var onSave: ((bytes: Int, millis: Long) -> Unit)? = null
+    /** Seals every file here; the Keystore key wraps its data key. */
+    private val seal = DataSeal(::encryptionKey)
+    /** Parts of desktop files read over file streams. In the app's cache, so Android may clear it when storage runs low. */
+    val streamCache = StreamCache(File(context.cacheDir, "device-streams"), seal::seal, seal::open, occupied = PhoneStorage::occupied)
+    /** Bytes of the files sent from this phone or received whole. */
+    fun storedBytes(): Long = blobs.listFiles().orEmpty().sumOf(File::length)
+    /** The last saved journal's length in characters, so the next one's text is built in one buffer. */
+    private var lastLength = 0
     private fun store() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     private fun encryptionKey(): SecretKey {
         val ks = store()
@@ -52,30 +58,26 @@ class DeviceStore(context: Context) : TransferBlobs, ConnectionStore {
     }
     fun load(): JSONObject = synchronized(lock) {
         if (!file.baseFile.exists() && !File(file.baseFile.path + ".bak").exists()) return JSONObject().put("device_id", UUID.randomUUID().toString())
-        require(file.baseFile.length() <= LiveJournal.MAX_JOURNAL_BYTES + 29)
-        require(File(file.baseFile.path + ".bak").length() <= LiveJournal.MAX_JOURNAL_BYTES + 29)
+        require(file.baseFile.length() <= LiveJournal.MAX_JOURNAL_BYTES + DataSeal.OVERHEAD)
+        require(File(file.baseFile.path + ".bak").length() <= LiveJournal.MAX_JOURNAL_BYTES + DataSeal.OVERHEAD)
         val bytes = file.readFully()
-        require(bytes.size <= LiveJournal.MAX_JOURNAL_BYTES + 29)
-        require(bytes.size >= 29 && bytes[0] == 2.toByte())
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, encryptionKey(), GCMParameterSpec(128, bytes.copyOfRange(1,13)))
-        cipher.updateAAD("device-v2".toByteArray())
-        val plain = cipher.doFinal(bytes, 13, bytes.size - 13)
+        require(bytes.size <= LiveJournal.MAX_JOURNAL_BYTES + DataSeal.OVERHEAD)
+        val plain = seal.open(bytes, JOURNAL_AAD)
         return try { JSONObject(String(plain, Charsets.UTF_8)) } finally { plain.fill(0) }
     }
     override fun save(state: JSONObject) {
         val started = System.nanoTime()
         val size = synchronized(lock) {
             checkOwner()
-            val plain = state.toString().toByteArray()
+            val text = JournalJson.text(state, lastLength + 4096)
+            lastLength = text.length
+            val plain = text.toByteArray()
             if (plain.size > LiveJournal.MAX_JOURNAL_BYTES) {
                 plain.fill(0)
                 throw LiveStorageLimit("Protected live storage is full. Clear completed history and remove finished files. Pending work and replay protection are retained.")
             }
             try {
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(Cipher.ENCRYPT_MODE, encryptionKey()); cipher.updateAAD("device-v2".toByteArray())
-                val bytes = byteArrayOf(2) + cipher.iv + cipher.doFinal(plain)
+                val bytes = seal.seal(plain, JOURNAL_AAD)
                 val out = file.startWrite()
                 try { out.write(bytes); file.finishWrite(out) } catch (error: Exception) { file.failWrite(out); throw error }
                 plain.size
@@ -91,10 +93,8 @@ class DeviceStore(context: Context) : TransferBlobs, ConnectionStore {
      */
     fun writeViews(plain: ByteArray, epoch: Long): Boolean {
         require(plain.size <= MAX_VIEWS_BYTES)
-        val key = synchronized(lock) { checkOwner(); if (epoch != viewsEpoch) return false; encryptionKey() }
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key); cipher.updateAAD(VIEWS_AAD)
-        val bytes = byteArrayOf(2) + cipher.iv + cipher.doFinal(plain)
+        val key = synchronized(lock) { checkOwner(); if (epoch != viewsEpoch) return false; seal.key() }
+        val bytes = key.seal(plain, VIEWS_AAD)
         return synchronized(lock) {
             checkOwner()
             if (epoch != viewsEpoch) return false
@@ -110,11 +110,8 @@ class DeviceStore(context: Context) : TransferBlobs, ConnectionStore {
         checkOwner()
         if (!views.baseFile.exists() && !File(views.baseFile.path + ".bak").exists()) return null
         val bytes = views.readFully()
-        require(bytes.size in 29..MAX_VIEWS_BYTES + 29 && bytes[0] == 2.toByte())
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, encryptionKey(), GCMParameterSpec(128, bytes.copyOfRange(1,13)))
-        cipher.updateAAD(VIEWS_AAD)
-        return cipher.doFinal(bytes, 13, bytes.size - 13)
+        require(bytes.size <= MAX_VIEWS_BYTES + DataSeal.OVERHEAD)
+        return seal.open(bytes, VIEWS_AAD)
     }
     fun clearViews() = synchronized(lock) { checkOwner(); viewsEpoch++; views.delete() }
     override fun identity(state: JSONObject): Array<KeyManager> = synchronized(lock) {
@@ -150,20 +147,14 @@ class DeviceStore(context: Context) : TransferBlobs, ConnectionStore {
     }
     override fun writeBlob(name: String, plain: ByteArray) = synchronized(lock) {
         checkOwner(); require(plain.size <= 10 * 1024 * 1024)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, encryptionKey()); cipher.updateAAD(("device-file-v2:" + name).toByteArray())
-        val bytes = byteArrayOf(2) + cipher.iv + cipher.doFinal(plain)
+        val bytes = seal.seal(plain, ("device-file-v2:" + name).toByteArray())
         val atomic = blob(name); val out = atomic.startWrite()
         try { out.write(bytes); atomic.finishWrite(out) } catch (error: Exception) { atomic.failWrite(out); throw error }
     }
     override fun readBlob(name: String): ByteArray = synchronized(lock) {
         checkOwner(); val atomic = blob(name)
-        require(atomic.baseFile.length() <= 10 * 1024 * 1024 + 29)
-        val bytes = atomic.readFully(); require(bytes.size >= 29 && bytes[0] == 2.toByte())
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, encryptionKey(), GCMParameterSpec(128, bytes.copyOfRange(1,13)))
-        cipher.updateAAD(("device-file-v2:" + name).toByteArray())
-        return cipher.doFinal(bytes, 13, bytes.size - 13)
+        require(atomic.baseFile.length() <= 10 * 1024 * 1024 + DataSeal.OVERHEAD)
+        return seal.open(atomic.readFully(), ("device-file-v2:" + name).toByteArray())
     }
     override fun cleanupTransfers(removed: Set<String>, completed: Set<String>) = synchronized(lock) {
         checkOwner()
@@ -178,9 +169,10 @@ class DeviceStore(context: Context) : TransferBlobs, ConnectionStore {
             }
         }
     }
-    fun reset() = synchronized(lock) { checkOwner(); viewsEpoch++; file.delete(); views.delete(); blobs.listFiles().orEmpty().forEach { it.delete() }; store().apply { deleteEntry(DATA); deleteEntry(IDENTITY) } }
+    fun reset() = synchronized(lock) { checkOwner(); viewsEpoch++; seal.forget(); file.delete(); views.delete(); streamCache.clear(); blobs.listFiles().orEmpty().forEach { it.delete() }; store().apply { deleteEntry(DATA); deleteEntry(IDENTITY) } }
     companion object { private val lock = Any(); private val generations = java.util.concurrent.atomic.AtomicLong(); private const val DATA = "raticode.device.data.v2"; private const val IDENTITY = "raticode.device.identity.v2"
         /** The kept desktop screens' file limit, above [SavedViews.MAX_TOTAL_CHARS] for multi-byte text. */
         const val MAX_VIEWS_BYTES = 12 * 1024 * 1024
+        private val JOURNAL_AAD = "device-v2".toByteArray()
         private val VIEWS_AAD = "device-views-v2".toByteArray() }
 }

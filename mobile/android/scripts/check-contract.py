@@ -8,13 +8,13 @@ v2 = Path(__file__).resolve().parents[3] / 'src' / 'gofer' / 'devices' / 'protoc
 if not v2.is_dir():
     raise SystemExit(f'{v2} is missing. Run this from a full checkout of the repository.')
 validators2 = {}
-for name in ('event', 'invitation', 'frame', 'session', 'live'):
+for name in ('event', 'invitation', 'frame', 'session', 'live', 'files'):
     schema = json.loads((v2 / f'{name}.schema.json').read_text())
     Draft202012Validator.check_schema(schema)
     validators2[name] = Draft202012Validator(schema)
 count2 = 0
 for path in sorted((v2 / 'fixtures').glob('*.json')):
-    kind = 'live' if path.stem.startswith('live.') else path.stem if path.stem in ('invitation', 'frame', 'session') else 'event'
+    kind = path.stem.split('.')[0] if path.stem.startswith(('live.', 'files.')) else path.stem if path.stem in ('invitation', 'frame', 'session') else 'event'
     validators2[kind].validate(json.loads(path.read_text()))
     count2 += 1
 negative2 = 0
@@ -23,6 +23,11 @@ for kind, fixture, mutations in (
                         lambda e: e.update(direction='phone_to_desktop'), lambda e: e.update(extra=True)]),
     ('session', 'session', [lambda e: e.update(secret='A'*43), lambda e: e.update(mode='pair'),
                             lambda e: e.update(responder_role='controller')]),
+    # A file stream request names a message, a project file or an offer, never a path of the phone's own.
+    ('files', 'files.open.explorer', [lambda e: e.update(path='/etc/passwd'), lambda e: e['source'].update(kind='path'),
+                                      lambda e: e['source'].update(root='/')]),
+    ('files', 'files.read', [lambda e: e.update(offset=-1), lambda e: e.update(file='/etc/passwd'), lambda e: e.update(source={})]),
+    ('files', 'files.thumb.attachment', [lambda e: e.update(side=100000), lambda e: e.update(version='../x')]),
     # Live records carry no envelope, no paths and no commands; audio and pictures stay bounded.
     ('live', 'live.control', [lambda e: e.update(control='type'), lambda e: e.update(sequence=1),
                               lambda e: e.update(session='x' * 129), lambda e: e.update(command='sh')]),

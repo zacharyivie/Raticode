@@ -168,6 +168,19 @@ echo "OK (3 tests)"
 """
 
 
+def test_device_test_starts_with_many_sandbox_arguments(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    repo = tmp_path / "repo"
+    _android_project(repo)
+    _fake_lane(monkeypatch, tmp_path, 'test "$#" -eq 1024')
+    monkeypatch.setattr(
+        command_slots, "scoped_command", lambda argv, env: [*argv, "lane", *(["x" * 140] * 1024)]
+    )
+    result = lane.run(CLASS, repo, data_dir=tmp_path / "data", evidence=None, in_place=True)
+    assert result["passed"], result
+
+
 def test_run_passes_keeps_screenshots_and_removes_the_lane(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

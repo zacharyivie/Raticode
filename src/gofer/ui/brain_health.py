@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import time
+from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
@@ -28,6 +29,7 @@ from gofer.ui.report_links import (
     OUTSIDE,
     TEMPORARY,
     LinkCheck,
+    RealPaths,
     check_link,
     rewrite_links,
 )
@@ -69,12 +71,55 @@ def fs_window(library: BrainLibrary) -> None:
     library._sources.clear()
     library._open_checks.clear()
     library._twin_checks.clear()
+    library._real_paths = RealPaths()
+
+
+def recheck_unchanged(library: BrainLibrary, revision: int) -> bool:
+    """Run the due filesystem checks alone; True when the library at ``revision`` is still
+    what the last snapshot showed.
+
+    Health is worked out from the rows and from what these checks answered. While neither
+    changed, neither did health, so a page left open doesn't decode every document and
+    work health out again each minute. When an answer differs, the checks stay due and
+    the next snapshot runs them all.
+    """
+    with library.lock:
+        key = (revision, library._availability, date.today(), library._fs_generation)
+        if library._health_cache is None or library._health_cache[0] != key:
+            return False
+        if library._beyond_health(library._brain_states()) != library._outside_rest:
+            return False
+        # Cleared before the checks: a recheck asked for while they run gets its own.
+        library._fs_force = False
+        real = RealPaths()
+        if not _checks_answer_the_same(library, real):
+            library._fs_force = True
+            return False
+        library._real_paths = real
+        library._fs_checked_at = time.monotonic()
+        return True
+
+
+def _checks_answer_the_same(library: BrainLibrary, real: RealPaths) -> bool:
+    """Whether every filesystem check since the last ``fs_window`` still finds the same."""
+    return (
+        all(Path(path).exists() == found for path, found in library._exists.items())
+        and all(
+            check_link(link, Path(root), Path(folder), real) == found
+            for (link, root, folder), found in library._link_checks.items()
+            # Without a path it is a web address or an anchor, which no file changes.
+            if found.resolved
+        )
+        and all(_source_state(*key) == found for key, found in library._sources.items())
+        and all(open_to_others(Path(root)) == found for root, found in library._open_checks.items())
+        and all(brain_twins(Path(root)) == found for root, found in library._twin_checks.items())
+    )
 
 
 def cached_link_check(library: BrainLibrary, link: str, root: Path, folder: Path) -> LinkCheck:
     key = (link, str(root), str(folder))
     if key not in library._link_checks:
-        library._link_checks[key] = check_link(link, root, folder)
+        library._link_checks[key] = check_link(link, root, folder, library._real_paths)
     return library._link_checks[key]
 
 
@@ -85,14 +130,19 @@ def path_exists(library: BrainLibrary, path: Path | str) -> bool:
     return library._exists[key]
 
 
+def _source_state(root: str, relative: str) -> bool | str:
+    """Whether a file inside a brain exists, or why its path is unsafe."""
+    try:
+        return source_path(Path(root), relative).exists()
+    except ValueError as exc:
+        return str(exc)
+
+
 def source_exists(library: BrainLibrary, root: Path, relative: str) -> bool:
     """Whether a file inside the brain exists; ValueError for an unsafe path."""
-    key = f"{root}\0{relative}"
+    key = (str(root), relative)
     if key not in library._sources:
-        try:
-            library._sources[key] = source_path(root, relative).exists()
-        except ValueError as exc:
-            library._sources[key] = str(exc)
+        library._sources[key] = _source_state(*key)
     found = library._sources[key]
     if isinstance(found, str):
         raise ValueError(found)
@@ -122,6 +172,13 @@ def health(library: BrainLibrary, payload: dict[str, Any]) -> list[dict[str, Any
         brain_documents.setdefault(item["brainId"], []).append(item)
     brain_targets = {
         brain_id: link_targets(documents) for brain_id, documents in brain_documents.items()
+    }
+    # Collected once: looking through every citation for every document grows with both.
+    outdated = {
+        citation["docId"]
+        for report in payload["reports"]
+        for citation in report["citations"]
+        if citation["state"] in {"relocate", "unavailable", "changed"}
     }
     for doc in payload["documents"]:
 
@@ -215,11 +272,7 @@ def health(library: BrainLibrary, payload: dict[str, Any]) -> list[dict[str, Any
                     target=clean,
                     reason="missing",
                 )
-        if any(
-            c["docId"] == doc["id"] and c["state"] in {"relocate", "unavailable", "changed"}
-            for report in payload["reports"]
-            for c in report["citations"]
-        ):
+        if doc["id"] in outdated:
             issue("citation", "A report cites a previous source version.", "Review citations")
     issues += library._lifecycle_health(payload)
     return issues
@@ -227,8 +280,6 @@ def health(library: BrainLibrary, payload: dict[str, Any]) -> list[dict[str, Any
 
 def lifecycle_health(library: BrainLibrary, payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Replaced-by suggestions for report families, and check-by reminders."""
-    from datetime import date
-
     from gofer.ui.brain_families import check_due, report_families
 
     documents = {doc["id"]: doc for doc in payload["documents"]}

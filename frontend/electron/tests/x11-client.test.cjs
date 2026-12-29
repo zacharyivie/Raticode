@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
 const net = require("node:net");
 const { createComputerControl } = require("../computer-control.cjs");
+const { createX11Driver } = require("../computer-x11.cjs");
 const { EVENT, X11Client, parseDisplay, readAuthority } = require("../x11-client.cjs");
 
 const ROOT = 0x2a1;
@@ -336,7 +337,7 @@ test("image sends a ZPixmap GetImage with all planes and returns the pixels afte
     Buffer.from(pixels).copy(p, 32);
   }));
   const image = await client.image(WINDOW, -4, 6, 2, 1);
-  assert.deepEqual({ ...image, data: [...image.data] }, { width: 2, height: 1, data: pixels });
+  assert.deepEqual({ ...image, data: [...image.data] }, { width: 2, height: 1, depth: 24, data: pixels });
   assert.deepEqual(sent(client), [[
     73, 2, ...u16(5), ...u32(WINDOW), ...i16(-4), ...i16(6), ...u16(2), ...u16(1), 0xff, 0xff, 0xff, 0xff,
   ]]);
@@ -672,7 +673,6 @@ test("window placement requests use the core protocol layouts", () => {
 });
 
 test("the driver's clipboardOwner interns CLIPBOARD once and sends GetSelectionOwner for it", async () => {
-  const { createX11Driver } = require("../computer-x11.cjs");
   const CLIPBOARD = 0x1f3;
   const client = connectedClient(
     atomReply(CLIPBOARD),
@@ -807,4 +807,28 @@ test("close with flush lets queued requests go out before the socket closes", ()
   dropped.socket.destroy = () => ended.push("destroy");
   dropped.close();
   assert.deepEqual(ended, ["end", "destroy"]);
+});
+
+// A session's input watch and Rem's first look both open the display at once. The second
+// used to get a connection still in its handshake and fail.
+test("the driver's first calls share one display connection and all wait for it", async (t) => {
+  let sequence = 0;
+  const display = fakeDisplay(t, (socket, bytes) => {
+    const setup = bytes[0] === 0x6c && !sequence;
+    if (!setup) sequence++;
+    const current = sequence;
+    // QueryExtension (XTEST) says present with an opcode; other replies are zeros.
+    const reply = setup ? setupReply() : answer(0, (p) => { p[8] = 1; p[9] = 132; })(current);
+    setImmediate(() => socket.emit("data", reply));
+  });
+  const driver = createX11Driver({ display: ":7" });
+  const results = await Promise.allSettled([driver.pointer(), driver.pointer(), driver.pointer()]);
+  assert.deepEqual(results.map(({ status, reason }) => reason?.message ?? status), ["fulfilled", "fulfilled", "fulfilled"]);
+  assert.equal(net.connect.mock.callCount(), 1);
+  // A later call after the display went away opens a new connection.
+  sequence = 0;
+  display.socket.emit("close");
+  await driver.pointer();
+  assert.equal(net.connect.mock.callCount(), 2);
+  driver.close();
 });

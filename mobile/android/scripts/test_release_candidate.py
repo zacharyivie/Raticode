@@ -59,8 +59,11 @@ def prepare(root, signed=True, instrumented=None):
             'status': 'passed', 'version': VERSION, 'version_code': CODE, 'signed': True,
             'certificate_sha256': CERT, 'aab_sha256': candidate.digest(aab)})
     candidate.seal(android)
-    write_json(evidence / 'dependency-inventory.json', {'releaseRuntime': [{'group': 'g', 'name': 'n', 'version': '1'}]})
-    write_json(evidence / 'dependency-audit.json', {'status': 'passed', 'checked': 1, 'findings': []})
+    packages = [{'group': 'g', 'name': 'n', 'version': '1'}]
+    inventory = root / 'inventory.json'
+    write_json(inventory, {'releaseRuntime': packages, 'playRuntime': packages})
+    with mock.patch.object(candidate, 'osv_query', return_value=[{}]):
+        candidate.audit(inventory, evidence)
     artifacts = [{'id': i, 'name': n, 'expired': False, 'digest': 'sha256:' + 'b' * 64}
                  for i, n in enumerate(('raticode-mobile-android', 'raticode-mobile-audit-evidence'), 1)]
     output = root / 'release'
@@ -263,9 +266,18 @@ class ManifestTest(Base):
     def test_failed_audit_is_rejected(self):
         source, _, _ = prepare(self.root)
         folder = source / 'raticode-mobile-audit-evidence'
-        write_json(folder / 'dependency-audit.json', {'status': 'passed', 'checked': 1, 'findings': [
+        report = folder / 'dependency-audit.json'
+        write_json(report, {**json.loads(report.read_text()), 'findings': [
             {'package': 'g:n', 'version': '1', 'advisories': ['GHSA-1'], 'unreviewed': ['GHSA-1']}]})
         with self.assertRaises(ValueError):
+            candidate.verify_group(folder, 'audit-evidence', VERSION, CODE)
+
+    def test_audit_must_match_the_inventory_even_when_the_count_is_unchanged(self):
+        source, _, _ = prepare(self.root)
+        folder = source / 'raticode-mobile-audit-evidence'
+        inventory = folder / 'dependency-inventory.json'
+        inventory.write_text(inventory.read_text().replace('"1"', '"2"'))
+        with self.assertRaisesRegex(ValueError, 'inventory'):
             candidate.verify_group(folder, 'audit-evidence', VERSION, CODE)
 
 
@@ -535,7 +547,7 @@ class ApkPolicyTest(Base):
             'package': lambda: self.info.update(package='dev.raticode.other'),
             'target-sdk': lambda: self.info.update(target_sdk=35),
             'debuggable': lambda: self.info.update(debuggable=True),
-            'new-permission': lambda: self.info['permissions'].append('android.permission.READ_CONTACTS'),
+            'new-permission': lambda: self.info['permissions'].append('android.permission.WRITE_CONTACTS'),
             'backup': lambda: self.application.update(allowBackup=True),
             'cleartext': lambda: self.application.update(usesCleartextTraffic=None),
             'new-export': lambda: self.exported.update({'dev.raticode.mobile.Debug': None}),
@@ -755,9 +767,12 @@ class AuditTest(Base):
     def setUp(self):
         super().setUp()
         self.inventory = self.root / 'inventory.json'
-        write_json(self.inventory, {'build': [], 'releaseRuntime': [
+        packages = [
             {'group': 'com.google.code.gson', 'name': 'gson', 'version': '2.13.2'},
-            {'group': 'org.commonmark', 'name': 'commonmark', 'version': '0.24.0'}]})
+            {'group': 'org.commonmark', 'name': 'commonmark', 'version': '0.24.0'}]
+        write_json(self.inventory, {
+            'build': [], 'releaseRuntime': packages, 'playRuntime': packages,
+        })
 
     def audit(self, answer, accepted=None):
         rules = {**candidate.policy(), 'accepted_advisories': accepted or {}}
@@ -770,6 +785,49 @@ class AuditTest(Base):
         self.assertEqual((report['status'], report['checked']), ('passed', 2))
         self.assertTrue((self.root / 'out/dependency-inventory.json').is_file())
 
+    def test_later_osv_page_can_block_the_release(self):
+        answers = [
+            [{}, {'vulns': [{'id': 'GHSA-first'}], 'next_page_token': 'more'}],
+            [{'vulns': [{'id': 'GHSA-next'}]}],
+        ]
+        rules = {'accepted_advisories': {'GHSA-first': 'already reviewed'}}
+        with mock.patch.object(candidate, 'osv_query', side_effect=answers) as query, \
+                mock.patch.object(candidate, 'policy', return_value=rules):
+            with self.assertRaisesRegex(ValueError, 'GHSA-next'):
+                candidate.audit(self.inventory, self.root / 'out')
+        first, second = query.call_args_list
+        self.assertEqual(second.args[0], [{**first.args[0][1], 'page_token': 'more'}])
+        report = json.loads((self.root / 'out/dependency-audit.json').read_text())
+        self.assertEqual(report['checked'], 2)
+        self.assertEqual(report['findings'][0]['package'], 'org.commonmark:commonmark')
+        self.assertEqual(report['findings'][0]['advisories'], ['GHSA-first', 'GHSA-next'])
+
+    def test_incomplete_retry_clears_previous_pass(self):
+        self.audit([{}, {}])
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            self.audit([{'next_page_token': 'again'}, {}])
+        self.assertFalse((self.root / 'out/dependency-audit.json').exists())
+
+    def test_repeated_page_token_fails(self):
+        answers = [[{}, {'next_page_token': 'again'}], [{'next_page_token': 'again'}]]
+        with mock.patch.object(candidate, 'osv_query', side_effect=answers):
+            with self.assertRaisesRegex(ValueError, 'repeated'):
+                candidate.audit(self.inventory, self.root / 'out')
+
+    def test_play_only_version_is_checked_and_shared_packages_count_once(self):
+        data = json.loads(self.inventory.read_text())
+        data['playRuntime'][0]['version'] = '2.13.1'
+        write_json(self.inventory, data)
+        with self.assertRaisesRegex(ValueError, 'gson 2.13.1'):
+            self.audit([{}, {}, {'vulns': [{'id': 'GHSA-play'}]}])
+
+    def test_missing_runtime_inventory_is_rejected(self):
+        data = json.loads(self.inventory.read_text())
+        del data['playRuntime']
+        write_json(self.inventory, data)
+        with self.assertRaisesRegex(ValueError, 'playRuntime'):
+            self.audit([{}, {}])
+
     def test_advisory_fails_unless_reviewed(self):
         answer = [{'vulns': [{'id': 'GHSA-test'}]}, {}]
         with self.assertRaisesRegex(ValueError, 'GHSA-test'):
@@ -781,6 +839,11 @@ class AuditTest(Base):
         with self.assertRaisesRegex(ValueError, 'incomplete'):
             self.audit([{}])
         self.assertFalse((self.root / 'out/dependency-audit.json').exists())
+
+    def test_malformed_results_never_count_as_clean(self):
+        for result in ({'error': 'unavailable'}, {'vulns': {}}, {'next_page_token': False}):
+            with self.subTest(result=result), self.assertRaisesRegex(ValueError, 'Invalid OSV'):
+                self.audit([result, {}])
 
 
 class DeviceTest(Base):

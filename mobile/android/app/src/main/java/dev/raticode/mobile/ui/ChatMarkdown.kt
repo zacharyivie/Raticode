@@ -353,12 +353,13 @@ internal fun inlineMarkdown(node: Node, links: LinkContext): AnnotatedString = b
         while (child != null) {
             val current = child
             when (current) {
-                is org.commonmark.node.Text -> text(current.literal)
+                is org.commonmark.node.Text -> text(ChatLinks.inOrder(current.literal))
                 is SoftLineBreak, is HardLineBreak -> append("\n")
                 // Code that is exactly a path or address links, keeping its code style; other code stays text.
-                is Code -> ChatLinks.inCode(current.literal, links.mentions).let { link ->
-                    if (link == null) withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) { append(current.literal) }
-                    else linked(link) { withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) { append(current.literal) } }
+                is Code -> ChatLinks.inOrder(current.literal).let { code ->
+                    val link = ChatLinks.inCode(code, links.mentions)
+                    if (link == null) withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) { append(code) }
+                    else linked(link) { withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) { append(code) } }
                 }
                 is StrongEmphasis -> withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { visit(current) }
                 is Emphasis -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { visit(current) }
@@ -367,11 +368,15 @@ internal fun inlineMarkdown(node: Node, links: LinkContext): AnnotatedString = b
                     val link = ChatLinks.classify(current.destination)
                     // Text inside a link is not linked again, and an empty label shows the address.
                     if (link == null) visit(current)
-                    else linked(link) { if (current.firstChild == null) append(current.destination) else visitPlain(current) }
+                    else {
+                        val start = length
+                        linked(link) { if (current.firstChild == null) append(current.destination) else visitPlain(current) }
+                        ChatLinks.otherSite(toAnnotatedString().text.substring(start), link)?.let { append(" ($it)") }
+                    }
                 }
                 is Image -> if (links.images == ChatImageMode.NONE) append(altText(current))
                 is TaskListItemMarker -> {}
-                is HtmlInline -> append(current.literal)
+                is HtmlInline -> append(ChatLinks.inOrder(current.literal))
                 else -> visit(current)
             }
             child = current.next
@@ -386,14 +391,14 @@ private fun AnnotatedString.Builder.visitPlain(parent: Node) {
     while (child != null) {
         val current = child
         when (current) {
-            is org.commonmark.node.Text -> append(current.literal)
+            is org.commonmark.node.Text -> append(ChatLinks.inOrder(current.literal))
             is SoftLineBreak, is HardLineBreak -> append(" ")
-            is Code -> withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) { append(current.literal) }
+            is Code -> withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) { append(ChatLinks.inOrder(current.literal)) }
             is StrongEmphasis -> withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { visitPlain(current) }
             is Emphasis -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { visitPlain(current) }
             is Strikethrough -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { visitPlain(current) }
             is Image -> {}
-            is HtmlInline -> append(current.literal)
+            is HtmlInline -> append(ChatLinks.inOrder(current.literal))
             else -> visitPlain(current)
         }
         child = current.next
@@ -417,7 +422,7 @@ internal fun markdownImages(node: Node): List<Pair<String, String>> {
 private fun altText(image: Image): String = buildString {
     fun visit(parent: Node) {
         var child = parent.firstChild
-        while (child != null) { if (child is org.commonmark.node.Text) append(child.literal) else visit(child); child = child.next }
+        while (child != null) { if (child is org.commonmark.node.Text) append(ChatLinks.inOrder(child.literal)) else visit(child); child = child.next }
     }
     visit(image)
 }

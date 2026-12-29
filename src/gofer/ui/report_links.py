@@ -12,7 +12,7 @@ import html
 import os
 import re
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
@@ -54,11 +54,36 @@ def _within(path: str, root: str) -> bool:
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
-def check_link(link: str, root: Path, folder: Path) -> LinkCheck:
+class RealPaths:
+    """``os.path.realpath`` for many paths checked at one moment: each folder is resolved once.
+
+    ``realpath`` looks at every folder on the way to a file. Each look gives Python up and,
+    beside a busy thread, waits up to 5 ms to get it back, and a brain's thousands of links
+    share a few folders. Don't keep one: it won't see a folder that changes later.
+    """
+
+    def __init__(self) -> None:
+        self._folders: dict[str, str] = {}
+
+    def __call__(self, path: str | Path) -> str:
+        folder, name = os.path.split(path)
+        # Windows' realpath also corrects a name's spelling, so it reads the whole path.
+        if os.name == "nt" or name in {"", ".", ".."}:
+            return os.path.realpath(path)
+        if folder not in self._folders:
+            self._folders[folder] = os.path.realpath(folder)
+        full = os.path.join(self._folders[folder], name)
+        return os.path.realpath(full) if os.path.islink(full) else full
+
+
+def check_link(
+    link: str, root: Path, folder: Path, real: Callable[[str | Path], str] = os.path.realpath
+) -> LinkCheck:
     """Classify one link written in a note in ``folder`` of the brain at ``root``.
 
-    Symlinks and ``..`` are resolved before deciding whether a target is inside.
-    Web addresses, anchors and other URL schemes are always fine.
+    Symlinks and ``..`` are resolved before deciding whether a target is inside, by
+    ``real``: pass one ``RealPaths`` when checking many links. Web addresses, anchors and
+    other URL schemes are always fine.
     """
     value = link.strip()
     if not value or value.startswith("#"):
@@ -78,12 +103,12 @@ def check_link(link: str, root: Path, folder: Path) -> LinkCheck:
     suffix = (f"?{parts.query}" if parts.query else "") + (
         f"#{parts.fragment}" if parts.fragment else ""
     )
-    real_root = os.path.realpath(root)
-    resolved = os.path.realpath(path_text if absolute else os.path.join(folder, path_text))
+    real_root = real(root)
+    resolved = real(path_text if absolute else os.path.join(folder, path_text))
     if _within(resolved, real_root):
         if not absolute:
             return LinkCheck(link, None if os.path.exists(resolved) else MISSING, resolved)
-        relative = os.path.relpath(resolved, os.path.realpath(folder)).replace(os.sep, "/")
+        relative = os.path.relpath(resolved, real(folder)).replace(os.sep, "/")
         if os.path.isdir(resolved) and not relative.endswith("/"):
             relative += "/"
         return LinkCheck(link, ABSOLUTE, resolved, quote(relative, safe="/") + suffix)

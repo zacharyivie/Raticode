@@ -268,6 +268,8 @@ internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffT
                 var draft by rememberSaveable { mutableStateOf("") }
                 // The message the next one replies to, kept with the draft.
                 var replyTo by rememberSaveable(stateSaver = ReplyTargetSaver) { mutableStateOf<RemReference?>(null) }
+                // Only the message box knows whether there are files, including ones still being read.
+                var recover by remember { mutableStateOf<LiveClient.RemUnsent?>(null) }
                 // Files of a waiting message taken back with Edit, on their way to the message box.
                 var restored by remember { mutableStateOf(emptyList<String>()) }
                 // Your message taken back with Edit after Cancel or before Rem read it: the one sending replaces, and the files it keeps.
@@ -354,6 +356,7 @@ internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffT
                                     remFilter = null
                                     jump(id, foundWords)
                                 },
+                                onEditUnsent = { recover = it },
                                 onEditHeld = { held ->
                                     // Words typed meanwhile stay, after the returned message.
                                     draft = listOf(held.text, draft).filter { it.isNotBlank() }.joinToString("\n").take(4000)
@@ -382,6 +385,7 @@ internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffT
                 // Hidden but kept while searching, so its draft, reply and attached files stay as they were.
                 if (client.desktopControl) Box(if (searching) Modifier.hiddenKeepingState() else Modifier) { RemComposer(client, home, draft, replyTo.takeIf { home?.replies == true },
                     onReplyTo = { replyTo = it }, onShowReply = { id -> showMessage = id to (showMessage?.second ?: 0) + 1 },
+                    recover = recover, onRecoveryHandled = { recover = null },
                     restored = restored, onRestored = { restored = emptyList() }, handoff = handoff, onHandoffTaken = onHandoffTaken,
                     edit = edit, onEdit = { edit = it }) { draft = it } }
             }
@@ -994,6 +998,8 @@ internal fun MorePage(client: LiveClient, bar: List<String> = LiveNavigation.DEF
             else ConversationRow("Connection", "", if (client.connected) "Connected over ${client.route}" else "Reconnect or change the desktop address") { onOpen("Desktop") }
             ConversationRow("Bottom bar", "", "Choose which destinations the bar shows") { onOpen(LiveNavigation.NAV_BAR) }
             ConversationRow("Open with Raticode", "", "Make Raticode the default browser, or open web pages, PDFs and other files from other apps") { onOpen(LiveNavigation.OPEN_WITH) }
+            ConversationRow("Storage", "", if (client.storage.limit == dev.raticode.mobile.live.PhoneStorage.NO_LIMIT) "See and remove files on this phone, or limit how much they take"
+                else "Up to ${limitWords(client.storage.limit)} of files on this phone. See and remove them") { onOpen(LiveNavigation.STORAGE) }
             ConversationRow("People Rem can reach", "", "Who “brother” or “Mom” means on call and text cards. Kept on this phone") { onOpen(LiveNavigation.PEOPLE) }
             HelpRow()
             // Google Play requires the privacy policy to be reachable from inside the app as well as from its listing.

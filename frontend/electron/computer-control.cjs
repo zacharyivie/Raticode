@@ -79,7 +79,11 @@ const MUTE_ANSWER_MS = 1500;
 // microphone is gone (unplugged, or switched to another computer through a KVM switch) and
 // the window waits for it to come back. Live voice and Rem's work go on meanwhile.
 const MIC_PROBLEMS = new Set(["no-sound", "reconnecting", "away"]);
+// The most of a heard phrase the bar shows, about two of its lines.
+const HEARD_CHARS = 100;
 
+// Said on the phone's card, and aloud there when the user turned that on.
+const LOCKED_FOR_PHONE = "Your computer is locked. Rem hears you, but can't use the screen until you unlock it.";
 // The bar's words for a microphone that delivers no sound: a short one beside "Mic" and,
 // while Rem is idle, a status line and what to do in the hint line under it. The phone's
 // card shows the first two.
@@ -103,7 +107,7 @@ const TAKE_FIRST = "Take an instruction with computer_next before acting. Nothin
 // computer_next's answer the first time Rem calls an instruction finished right after its
 // last action on it failed or was refused.
 const TRY_ANOTHER_WAY = "Not marked finished: your last action on this instruction failed or was refused. Don't give up "
-  + "yet. Observe the screen, then try another way: smaller steps, other keys or another input, a different route "
+  + "yet. Look at the screen, then try another way: smaller steps, other keys or another input, a different route "
   + "such as a door, a path or a menu, or a different window or view. Call computer_next with finished again "
   + "when it is done, or when you are truly stuck and only the user can get past it; then say in result what you "
   + "tried and what the user can do.";
@@ -133,6 +137,7 @@ const POINTER_MOVED = "The pointer isn't where Rem moved it: the user moved it, 
 // Rem couldn't read where the pointer is, so it sent nothing that depends on it.
 const POINTER_UNREAD = "Rem couldn't read where the pointer is, so nothing more was sent. Observe the screen again.";
 const WATCH_MS = 150;
+const WINDOW_EVENT_INTERVAL_MS = 32;
 const SCREENSHOT_SETTLE_MS = 150;
 const MAX_CAPTURE_RETRIES = 3;
 const IMAGE_CHUNK_BYTES = 1024 * 1024;
@@ -152,6 +157,15 @@ function phraseTrace(message) {
 }
 
 const STALE_REGION = "That regionRef is no longer valid. Request a fresh close-up with computer_observe.";
+// For a close-up hover or scroll, and the rectangle it uses: X11 also lists the menus and
+// tooltips its window manager leaves out (marked unmanaged). macOS and Windows always list them.
+const WITH_POPUPS = Object.freeze({ popups: true });
+// The same scan for every other read. When the driver can't place a popup it goes on top,
+// which can only hide or refuse too much: just the ones Rem may not use are kept.
+const GUARD_POPUPS = Object.freeze({ popups: "guard" });
+// How often Raticode looks again at what lies under drawings still on the screen.
+const DRAWING_WATCH_MS = 1000;
+const BATCH_TARGET_CHANGED = "Rem couldn't verify the same focused window and target. Inspect the new view before continuing.";
 const MAX_TEXT = 2000;
 const MAX_WAIT_SECONDS = 10;
 const MAX_WAIT_TITLE = 120;
@@ -211,55 +225,91 @@ const DENIED_APPS = Object.freeze({
     "lxterminal", "mate-terminal", "terminology", "ghostty", "warp", "warp-terminal", "tabby", "hyper", "guake", "tilda", "st",
     "cool-retro-term", "qterminal", "blackbox", "blackbox-terminal", "contour", "rio", "deepin-terminal", "kermit", "sakura", "termite",
     "terminal", "iterm2", "windowsterminal", "cmd", "powershell", "pwsh", "conhost", "putty", "pterm", "cosmic-term",
-    "com.system76.cosmicterm", "waveterm"],
+    "com.system76.cosmicterm", "waveterm", "iterm",
+    // Windows: Windows Terminal's host, console windows by class, Git Bash and other consoles.
+    "openconsole", "wt", "consolewindowclass", "cascadia_hosting_window_class", "mintty", "wsl", "wslhost", "bash",
+    "conemu", "cmder", "powershell_ise", "mobaxterm", "ttermpro", "securecrt", "xshell"],
   editor: ["code", "code-oss", "vscodium", "codium", "cursor", "windsurf", "zed", "zeditor", "sublime_text", "android-studio",
     "idea", "pycharm", "webstorm", "clion", "goland", "rider", "rustrover", "phpstorm", "rubymine", "datagrip", "dataspell", "fleet",
     "emacs", "gvim", "neovide", "nvim-qt", "gnvim", "goneovim", "lapce", "helix-gpui", "kate",
     // Python shells and IDEs with a built-in terminal run what Rem types.
-    "thonny", "idle", "idle3", "qtcreator", "gnome-builder", "org.gnome.builder", "geany", "spyder", "kdevelop"],
-  files: ["dolphin", "nautilus", "thunar", "nemo", "pcmanfm", "pcmanfm-qt", "caja", "krusader", "doublecmd", "finder", "explorer"],
+    "thonny", "idle", "idle3", "qtcreator", "gnome-builder", "org.gnome.builder", "geany", "spyder", "kdevelop",
+    // macOS: Visual Studio Code's bundle ID ends in vscode; Script Editor and Automator run scripts.
+    "vscode", "visual studio code", "xcode", "script editor", "scripteditor2", "automator", "bbedit", "textmate", "nova",
+    // Windows: Visual Studio and Notepad++, which runs commands from its Run menu.
+    "devenv", "notepad++",
+    // Other names of the same editors: preview builds, Android Studio on Windows and macOS,
+    // and IDLE, which runs in Python's own program on Windows.
+    "code-insiders", "code - insiders", "visual studio code - insiders", "vscodeinsiders", "android studio", "com.google.android.studio", "studio", "pythonw",
+    "macvim", "vimr", "kiro", "trae", "antigravity", "positron", "rstudio", "windsurf-next", "windsurf - next",
+    "vscodium-insiders", "vscodium - insiders", "codium-insiders"],
+  // Explorer is also Windows' desktop and taskbar.
+  files: ["dolphin", "nautilus", "thunar", "nemo", "pcmanfm", "pcmanfm-qt", "caja", "krusader", "doublecmd", "finder", "explorer",
+    "totalcmd", "totalcmd64", "dopus", "everything"],
   passwords: ["keepassxc", "keepass", "keepass2", "1password", "bitwarden", "kwalletmanager5", "kwalletmanager", "seahorse", "enpass", "lastpass",
-    "secrets", "proton pass", "proton-pass", "keeper", "keeper password manager", "keeperpasswordmanager", "nordpass", "dashlane", "buttercup"],
+    "secrets", "proton pass", "proton-pass", "keeper", "keeper password manager", "keeperpasswordmanager", "nordpass", "dashlane", "buttercup",
+    "passwords", "keychain access", "keychainaccess", "1password 7", "strongbox"],
   // One-time sign-in codes. Yubico Authenticator's program is also named "authenticator".
   authenticator: ["authenticator", "yubioath", "yubioath-flutter", "yubioath-desktop", "yubico authenticator", "keysmith", "otpclient"],
   // Windows that ask for a passphrase or an admin or wallet password.
   "secret-prompt": ["pinentry", "pinentry-qt", "pinentry-qt5", "pinentry-gtk", "pinentry-gtk-2", "pinentry-gnome3", "ssh-askpass",
     "x11-ssh-askpass", "gnome-ssh-askpass", "ksshaskpass", "lxqt-openssh-askpass", "gcr-prompter", "gcr-ssh-askpass", "gcr4-ssh-askpass",
     "polkit-kde-authentication-agent-1", "polkit-gnome-authentication-agent-1", "lxqt-policykit-agent", "mate-polkit",
-    "polkit-mate-authentication-agent-1", "xfce-polkit", "lxpolkit", "hyprpolkitagent", "kwalletd5", "kwalletd6", "ksecretd"],
+    "polkit-mate-authentication-agent-1", "xfce-polkit", "lxpolkit", "hyprpolkitagent", "kwalletd5", "kwalletd6", "ksecretd",
+    // X11 screen locks: a window over everything that takes the keyboard.
+    "i3lock", "slock", "xsecurelock", "xscreensaver", "xlock",
+    // macOS: administrator password and Touch ID prompts.
+    "securityagent", "coreautha", "coreauthui", "localauthenticationremoteservice",
+    // Windows Hello, credential and administrator (UAC) prompts, and Gpg4win's passphrase prompt.
+    "credentialuibroker", "consent", "pinentry-w32", "pinentry-basic"],
   // Clipboard history holds what the user copied: passwords, messages.
   "clipboard-manager": ["copyq", "gpaste", "gpaste-ui", "org.gnome.gpaste.ui", "diodon", "clipit", "parcellite", "cliphist",
-    "xfce4-clipman", "xfce4-clipman-history"],
+    "xfce4-clipman", "xfce4-clipman-history", "maccy", "pastebot", "clipy",
+    // Windows' clipboard history (Win+V) lives in TextInputHost.
+    "ditto", "textinputhost"],
   wallet: ["electrum", "exodus", "ledger live", "ledger-live-desktop", "sparrow", "monero-wallet-gui", "feather", "bitcoin-qt",
     "trezor suite", "trezor-suite"],
   settings: ["systemsettings", "gnome-control-center", "kcmshell5", "kcmshell6", "xfce4-settings-manager", "system preferences", "system settings",
     // They change what the desktop runs at login or from its menus.
-    "dconf-editor", "ca.desrt.dconf-editor", "gnome-session-properties", "alacarte", "menulibre"],
+    "dconf-editor", "ca.desrt.dconf-editor", "gnome-session-properties", "alacarte", "menulibre",
+    "systempreferences", "control center", "controlcenter",
+    // Windows: Task Manager, the Registry Editor, Control Panel, management consoles and
+    // what starts at sign-in.
+    "taskmgr", "regedit", "regedt32", "mmc", "control", "msconfig", "systempropertiesadvanced", "taskschd"],
   // App launchers, run dialogs and the desktop shell start any program by name.
   launcher: ["krunner", "plasmashell", "gnome-shell", "albert", "ulauncher", "rofi", "dmenu", "wofi", "fuzzel", "tofi", "bemenu",
     "synapse", "kupfer", "cerebro", "launchy", "gmrun", "grun", "xfce4-appfinder", "lxqt-runner", "mate-panel", "xfce4-panel",
     "lxqt-panel", "budgie-panel", "cinnamon", "kickoff", "sway-launcher-desktop", "nwg-drawer", "nwg-menu", "walker", "anyrun",
-    "kmenuedit", "spotlight", "alfred", "raycast", "powertoys.powerlauncher", "searchhost", "startmenuexperiencehost"],
+    "kmenuedit", "spotlight", "alfred", "raycast", "powertoys.powerlauncher", "searchhost", "startmenuexperiencehost",
+    // macOS: the Dock opens any app; Shortcuts runs shell scripts.
+    "dock", "launchpad", "shortcuts",
+    "searchapp", "searchui", "shellexperiencehost", "flow.launcher", "keypirinha", "wox"],
   // A VM or remote desktop shows another computer's terminals and files, which the deny
   // list can't see inside it.
   remote: ["remmina", "virt-manager", "virt-viewer", "remote-viewer", "virtualbox", "virtualboxvm", "virtualbox machine",
     "virtualbox manager", "vmware", "vmplayer", "vmware-vmx", "gnome-boxes", "boxes", "connections", "gnome-connections", "qemu",
     "qemu-system-x86_64", "qemu-system-aarch64", "xfreerdp", "xfreerdp3", "wlfreerdp", "wlfreerdp3", "sdl-freerdp", "sdl-freerdp3",
     "vncviewer", "xvncviewer", "xtightvncviewer", "tigervnc", "krdc", "rustdesk", "anydesk", "teamviewer", "nxplayer", "x2goclient",
-    "looking-glass-client"],
+    "looking-glass-client", "screen sharing", "screensharing", "microsoft remote desktop", "windows app", "utm",
+    "parallels desktop", "vmware fusion",
+    // Windows: Remote Desktop, Hyper-V's window and Windows Sandbox.
+    "mstsc", "msrdc", "vmconnect", "windowssandbox", "windowssandboxclient", "windowssandboxremotesession"],
+  // Windows draws a Store app's window in this host. Named itself, the app inside is unknown.
+  unidentified: ["applicationframehost"],
   raticode: ["raticode", "taskurotta", "gofer-flow-ui"],
 });
 const KIND_NAMES = {
   covered: "an overlapping window",
+  elevated: "a window running as administrator",
   terminal: "a terminal", editor: "a code editor", files: "a file manager", passwords: "a password manager",
   authenticator: "an authenticator app", "secret-prompt": "a password prompt", "clipboard-manager": "a clipboard manager",
-  wallet: "a crypto wallet", settings: "system settings", launcher: "an app launcher", remote: "a VM or remote desktop", raticode: "Raticode",
+  wallet: "a crypto wallet", settings: "system settings", launcher: "an app launcher", remote: "a VM or remote desktop",
+  unidentified: "a Store app Raticode can't identify", raticode: "Raticode",
 };
 // /proc/<pid>/comm keeps only the first 15 bytes of a program's name.
 const COMM_LENGTH = 15;
 // Stated intents that need the user's OK: sending, deleting, paying, sign-in secrets.
 const RISKY = /\b(send|sends|sending|submit|post|publish|reply all|delete|deletes|deleting|remove|erase|trash|wipe|uninstall|format|pay|payment|purchase|buy|checkout|check out|place order|order now|transfer|wire|donate|subscribe|password|passcode|2fa|sign out|log out)\b/i;
-const RISKY_KEYS = /^(shift\+delete|delete\+shift)$/i;
 const SYSTEM_MODIFIERS = new Set(["super", "meta", "cmd", "win", "hyper"]);
 const FUNCTION_KEY = /^f([1-9]|1[0-9]|2[0-4])$/;
 const SUBMIT_KEYS = new Set(["enter", "return", "kp_enter", "linefeed"]);
@@ -271,6 +321,9 @@ const CTRL_KEYS = new Set(["ctrl", "control"]);
 const COPY_POLL_MS = 50;
 const COPY_SETTLE_MS = 500;
 const NEWLINE = /\r\n|\r|\n/;
+// Characters an app acts on as a shortcut when they arrive as text: Windows edit boxes paste
+// on U+0016, as for ctrl+v. Tabs and line breaks have their own keys and checks.
+const CONTROL_CHARACTERS = /[^\P{Cc}\t\r\n]/u;
 // computer_ask answers that end the session, as Stop on the bar does.
 const STOP_ANSWER = /^(stop|no, stop|cancel)$/i;
 // The note under a question Rem directs (askRem): while Rem looks, and when it can't tell.
@@ -305,6 +358,16 @@ function stopEnding(reason) {
   return GOAL_ENDINGS.stopped;
 }
 
+// A question's choice named by its place, such as "the second one", "number two" or "the last
+// one", or undefined. Only those words: "the second one, but bigger" is no choice.
+const ORDINALS = [["first", "one", "1"], ["second", "two", "2"], ["third", "three", "3"], ["fourth", "four", "4"], ["fifth", "five", "5"], ["sixth", "six", "6"]];
+function choiceByPlace(said, choices) {
+  const [, place, number] = /^(?:the )?(?:(first|second|third|fourth|fifth|sixth|last)(?: (?:one|choice|option))?|(?:number|option|choice) (\w+))$/.exec(said) || [];
+  if (place === "last") return choices.at(-1);
+  const word = place || number;
+  return word ? choices[ORDINALS.findIndex(words => words.includes(word))] : undefined;
+}
+
 // Spoken words or a choice's label, compared without case, punctuation or extra spaces.
 function plainWords(text) {
   return String(text || "").toLowerCase().replace(/[’]/g, "'").replace(/[^\p{L}\p{N}'\s]+/gu, " ").replace(/\s+/g, " ").trim();
@@ -337,10 +400,20 @@ const PLACES = Object.freeze({
 
 // A class name as the deny list matches it: lower case, both whole and without a
 // reverse-domain prefix, since some apps' last part alone is too plain to list
-// (org.gnome.GPaste.Ui would be just "ui").
+// (org.gnome.GPaste.Ui would be just "ui"). "studio" counts only as a whole name: it is
+// Android Studio's Windows program, but also the end of OBS's ID, com.obsproject.Studio.
+// "control" is Windows' Control Panel.
+const WHOLE_NAMES = new Set(["studio", "control"]);
 function normalizedApp(name) {
   const lower = String(name || "").trim().toLowerCase();
-  return lower.includes(".") && !lower.includes(" ") ? [lower, lower.split(".").pop()] : [lower];
+  if (!lower.includes(".") || lower.includes(" ")) return [lower];
+  const last = lower.split(".").pop();
+  return WHOLE_NAMES.has(last) ? [lower] : [lower, last];
+}
+
+// 64-bit Windows programs often end in 64: idea64, studio64, conemu64.
+function deniedNames(name) {
+  return name.endsWith("64") ? [name, name.slice(0, -2)] : [name];
 }
 
 // A program's name as /proc gives it: the file name, lower case, without the
@@ -371,8 +444,11 @@ function deniedKind(window) {
   if (!window) return "";
   if (window.protected) return "covered";
   if (window.own) return "raticode";
-  const names = [window.app, window.appInstance, String(window.desktopFile || "").replace(/\.desktop$/i, "")].flatMap(normalizedApp).filter(Boolean);
-  const programs = (Array.isArray(window.programs) ? window.programs : []).map(programName).flatMap(normalizedApp).filter(Boolean);
+  // Windows drops Raticode's input into a program running as administrator, and such a
+  // program can change the whole computer.
+  if (window.elevated) return "elevated";
+  const names = [window.app, window.appInstance, String(window.desktopFile || "").replace(/\.desktop$/i, "")].flatMap(normalizedApp).filter(Boolean).flatMap(deniedNames);
+  const programs = (Array.isArray(window.programs) ? window.programs : []).map(programName).flatMap(normalizedApp).filter(Boolean).flatMap(deniedNames);
   for (const [kind, apps] of Object.entries(DENIED_APPS)) {
     if (names.some((name) => apps.includes(name)) || programs.some((name) => listedProgram(apps, name))) return kind;
   }
@@ -393,6 +469,34 @@ function windowAt(windows, x, y) {
     if (inside(windows[index], x, y)) return windows[index];
   }
   return null;
+}
+
+// The parts of the listed windows that match and that no other window covers, as
+// rectangles that don't overlap.
+function visibleAreas(windows, matches) {
+  const chosen = new Set(windows.filter(matches));
+  if (!chosen.size) return [];
+  const edges = (from, size) => [...new Set(windows.flatMap((window) => [window[from], window[from] + window[size]]))].sort((a, b) => a - b);
+  const xs = edges("x", "width");
+  const ys = edges("y", "height");
+  const areas = [];
+  for (let row = 1; row < ys.length; row += 1) {
+    let open = null;
+    for (let column = 1; column < xs.length; column += 1) {
+      if (!chosen.has(windowAt(windows, xs[column - 1], ys[row - 1]))) { open = null; continue; }
+      if (open) open.width = xs[column] - open.x;
+      else areas.push(open = { x: xs[column - 1], y: ys[row - 1], width: xs[column] - xs[column - 1], height: ys[row] - ys[row - 1] });
+    }
+  }
+  return areas;
+}
+
+// Whether a password prompt, a screen lock or KDE's own permission prompt is on the screen,
+// in X11's list or KDE's. One that keeps itself out of screenshots (hidden) counts too.
+const PROMPT_OPEN = "A password or permission prompt is open, so nothing was drawn. Let the user answer it first.";
+function promptOpen(...lists) {
+  return lists.some((windows) => windows?.some((window) => !window.minimized
+    && (window.prompt || deniedKind(window) === "secret-prompt")));
 }
 
 function pointerTargets(action, windows) {
@@ -517,14 +621,90 @@ function desktopShortcut(keys) {
   return refused ? parts.join("+") : "";
 }
 
+// macOS shortcuts the system answers rather than the app: Spotlight and input sources
+// (cmd+space, ctrl+space), the app switcher (cmd+tab, cmd+`), Force Quit (cmd+option+esc),
+// lock and log out (ctrl+cmd+q, cmd+shift+q), screenshots (cmd+shift+3 to 6), Mission
+// Control and Spaces (ctrl+arrows), the Dock (cmd+option+d, ctrl+f3), the menu bar (ctrl+f2),
+// VoiceOver (cmd+f5) and Zoom (cmd+option+8). Returns the combination when refused, or "".
+function macDesktopShortcut(keys) {
+  const parts = comboParts(keys).map((part) => part.toLowerCase());
+  const has = (...names) => names.some((name) => parts.includes(name));
+  const cmd = has("cmd", "command", "super", "meta", "win");
+  const ctrl = has("ctrl", "control");
+  const alt = has("alt", "option", "opt");
+  const refused = (cmd && has("space", "tab", "`", "f5"))
+    || (ctrl && has("space", "left", "right", "up", "down", "arrowleft", "arrowright", "arrowup", "arrowdown", "f2", "f3"))
+    || (cmd && alt && has("esc", "escape", "d", "8"))
+    || (cmd && has("q") && (ctrl || has("shift")))
+    || (cmd && has("shift") && has("3", "4", "5", "6", "#", "$", "%", "^"))
+    || has("printscreen", "print", "sysrq");
+  return refused ? parts.join("+") : "";
+}
+
+// On macOS cmd does what ctrl does on Linux (cmd+v pastes, cmd+c copies, cmd+option+i opens
+// developer tools), so the checks read cmd as ctrl and option as alt. The key Rem asked for
+// is still the one pressed.
+const MAC_POLICY_KEYS = { cmd: "ctrl", command: "ctrl", super: "ctrl", meta: "ctrl", win: "ctrl", control: "ctrl", option: "alt", opt: "alt" };
+function policyAction(action, driverKind) {
+  if (driverKind !== "macos" || action?.type !== "key") return action;
+  const keys = [...new Set(comboParts(action.keys).map((part) => MAC_POLICY_KEYS[part.toLowerCase()] ?? part))];
+  return { ...action, keys: keys.join("+") };
+}
+
+// What Rem needs to know on a Mac, with every observation.
+const MAC_NOTE = "This is macOS: shortcuts use cmd where Linux uses ctrl (cmd+c, cmd+v, cmd+t, cmd+l, cmd+w, cmd+z), "
+  + "and option is alt. App menus are in the menu bar at the top of the screen. Look, held controls and a during list "
+  + "with mouse input aren't available here.";
+
+// What Rem needs to know on Windows, with every observation: Explorer runs the taskbar, the
+// Start menu and the desktop as well as File Explorer, and Rem may not use it.
+const WINDOWS_NOTE = "This is Windows: the taskbar, the Start menu and desktop icons belong to Explorer, which RT Computer Use doesn't control. "
+  + "Open an installed app with open_app by its name. Windows running as administrator are hidden and refuse input.";
+
+// What confirms Rem's input for each driver kind, in messages to Rem; X11 for the rest.
+const INPUT_SYSTEM = Object.freeze({ windows: "Windows", macos: "macOS", wayland: "KDE" });
+
 function refusedApp(kind) {
   return `RT Computer Use doesn't control ${KIND_NAMES[kind]}. Use the enabled file or command tools for ordinary work. Respect protected windows.`;
 }
 
 // Keys go to the focused window; with no window manager X11 sends them to the window
-// under the pointer.
-function keyTarget(windows, pointer) {
-  return windows.find((window) => window.focused) || (pointer ? windowAt(windows, pointer.x, pointer.y) : null);
+// under the pointer. macOS and Windows never do: with no focused window in the list,
+// the keyboard belongs to something Raticode can't see, such as the desktop.
+const FOCUS_ONLY = new Set(["macos", "windows"]);
+function keyTarget(windows, pointer, driverKind) {
+  return grabbingPopup(windows) || windows.find((window) => window.focused) || (pointer && !FOCUS_ONLY.has(driverKind) ? windowAt(windows, pointer.x, pointer.y) : null);
+}
+
+// macOS keeps an app frontmost while a launcher or a terminal's drop-down window above it
+// has the keyboard. Their menu bar icons are always there, and are smaller than this.
+const KEYBOARD_COVERS = new Set(["launcher", "terminal", "passwords", "secret-prompt"]);
+const COVER_SIZE = Object.freeze({ width: 200, height: 100 });
+// On X11 a launcher such as rofi or a screen lock is a popup the window manager doesn't
+// list. It grabs the keyboard while the app below still counts as the active one. Panels'
+// and shells' own popups, such as tooltips and notifications, don't.
+const DESKTOP_SHELLS = new Set(["plasmashell", "gnome-shell", "mate-panel", "xfce4-panel", "lxqt-panel", "budgie-panel", "cinnamon"]);
+function grabbingPopup(windows) {
+  return windows.findLast((window) => window.unmanaged && KEYBOARD_COVERS.has(deniedKind(window))
+    && ![window.app, window.appInstance, ...(window.programs ?? [])].some((name) => DESKTOP_SHELLS.has(String(name || "").toLowerCase())));
+}
+function keyboardCover(windows) {
+  return windows.find((window) => window.popup && window.width > COVER_SIZE.width && window.height > COVER_SIZE.height
+    && !window.transparent && KEYBOARD_COVERS.has(deniedKind(window)) && !/^dock$/i.test(window.app));
+}
+
+// Input for something the window list doesn't show, on a system where that can't be an
+// app Rem may use, or "".
+function unseenTargetRefusal(driverKind, action, windows, touched) {
+  if (!FOCUS_ONLY.has(driverKind)) return "";
+  if (action.type === "key" || action.type === "type") {
+    if (touched.some((window) => !window)) return "No window Raticode can see has the keyboard, so nothing was sent. Click in the app's window first, then try again.";
+    const cover = driverKind === "macos" && keyboardCover(windows);
+    return cover ? `${appLabel(cover)} is open above the app and may have the keyboard, so nothing was sent. ${refusedApp(deniedKind(cover))}` : "";
+  }
+  // Finder's desktop: a double click opens any file there, scripts included.
+  if (driverKind === "macos" && !["move", "scroll", "look"].includes(action.type) && touched.some((window) => !window)) return refusedApp("files");
+  return "";
 }
 
 // A look, or mouse input while holding keys, needs the pointer over the focused window
@@ -542,8 +722,8 @@ function heldPointerRefusal(windows, point, target) {
 function pressesEnter(action) {
   if (action.type === "key") {
     if (comboParts(action.keys).some((part) => SUBMIT_KEYS.has(part.toLowerCase()))) return true;
-    const { modifiers, key } = comboKeys(action.keys);
-    return CTRL_SUBMIT_KEYS.has(key) && [...modifiers].some((name) => CTRL_KEYS.has(name));
+    return comboReadings(action.keys).some(({ modifiers, key }) => CTRL_SUBMIT_KEYS.has(key)
+      && [...modifiers].some((name) => CTRL_KEYS.has(name)));
   }
   if (action.type === "type") return NEWLINE.test(String(action.text ?? ""));
   return false;
@@ -555,17 +735,31 @@ function comboKeys(keys) {
   return { modifiers: new Set(parts.slice(0, -1)), key: parts.at(-1) ?? "" };
 }
 
+// Every combination an app may act on while these keys go down. Modifiers then one key, as
+// in ctrl+shift+v, is just that one. Anything else, such as ctrl+v+a or ctrl+v+shift, goes
+// down key by key, so the app has already pasted when the last key arrives: each other key
+// is read with each subset of the modifiers.
+const COMBO_MODIFIERS = new Set(["ctrl", "control", "shift", "alt", "altgr", "option", ...SYSTEM_MODIFIERS]);
+function comboReadings(keys) {
+  const parts = comboParts(keys).map((part) => part.toLowerCase()).map((part) => (part === "del" ? "delete" : part));
+  const others = [...new Set(parts.filter((part) => !COMBO_MODIFIERS.has(part)))];
+  if (parts.length < 2 || (others.length === 1 && others[0] === parts.at(-1))) return [comboKeys(parts.join("+"))];
+  const subsets = [[]];
+  for (const name of new Set(parts.filter((part) => COMBO_MODIFIERS.has(part)))) {
+    for (const subset of [...subsets]) subsets.push([...subset, name]);
+  }
+  return others.flatMap((key) => subsets.map((subset) => ({ modifiers: new Set(subset), key })));
+}
+
 // What an action pastes: "clipboard" for ctrl+v, ctrl+shift+v and shift+insert (also
 // with ctrl, as xterm reads it), "primary" for a middle click or a middle-button drag
 // (X11 pastes the PRIMARY selection where the middle button goes down), or "".
 function pasteKind(action) {
   if (action.type === "middle_click" || (action.type === "drag" && action.button === "middle")) return "primary";
   if (action.type !== "key") return "";
-  const { modifiers, key } = comboKeys(action.keys);
-  const ctrl = [...modifiers].some((name) => CTRL_KEYS.has(name));
-  if (key === "v" && ctrl) return "clipboard";
-  if (key === "insert" && modifiers.has("shift")) return "clipboard";
-  return "";
+  const pastes = comboReadings(action.keys).some(({ modifiers, key }) => (key === "insert" && modifiers.has("shift"))
+    || (key === "v" && [...modifiers].some((name) => CTRL_KEYS.has(name))));
+  return pastes ? "clipboard" : "";
 }
 
 // ctrl+c or ctrl+x on its own: Rem's copy or cut, after which a paste of that
@@ -601,13 +795,20 @@ const BROWSER_APPS = ["firefox", "firefox-esr", "firefox-bin", "firefox-develope
   "waterfox", "floorp", "zen", "zen-browser", "zen-alpha", "mullvadbrowser", "tor browser", "torbrowser", "navigator",
   "chromium", "chromium-browser", "chrome", "google-chrome", "google-chrome-stable", "google-chrome-beta", "google-chrome-unstable",
   "brave", "brave-browser", "microsoft-edge", "microsoft-edge-stable", "msedge", "vivaldi", "vivaldi-stable", "vivaldi-bin",
-  "opera", "thorium", "thorium-browser", "ungoogled-chromium", "yandex-browser", "epiphany", "falkon", "qutebrowser"];
+  "opera", "thorium", "thorium-browser", "ungoogled-chromium", "yandex-browser", "epiphany", "falkon", "qutebrowser",
+  // macOS: app names, executables and bundle IDs. Windows lists programs, such as msedge, above.
+  "safari", "com.apple.safari", "google chrome", "google chrome beta", "google chrome dev", "google chrome canary",
+  "com.google.chrome.beta", "com.google.chrome.dev", "com.google.chrome.canary", "brave browser", "com.brave.browser",
+  "microsoft edge", "microsoft edge beta", "microsoft edge dev", "microsoft edge canary", "com.microsoft.edgemac",
+  "firefox developer edition", "firefox nightly", "mullvad browser", "arc", "company.thebrowser.browser", "orion",
+  "com.kagi.kagimacos", "duckduckgo", "com.duckduckgo.macos.browser"];
 // An address that opens a browser-internal page or runs script: file: shows local files
 // such as SSH keys, about:logins and chrome://password-manager show saved passwords,
 // about:config with the browser console runs privileged script, and javascript: and
 // data: run script on the page. Matched at the start of any typed line, past spaces and
-// invisible format characters; a scheme followed by a space is ordinary text.
-const INTERNAL_ADDRESS = /^[\s\p{Cf}]*(?:file|about|chrome|resource|view-source|javascript|vbscript|data|blob|jar|moz-extension|chrome-extension|chrome-untrusted|devtools|edge|brave|vivaldi|opera):(?=\S)/imu;
+// invisible format characters; a scheme followed by a space is ordinary text. Browsers
+// also correct slips: Firefox reads ile: and le: as file:, and Chromium reads ";" as ":".
+const INTERNAL_ADDRESS = /^[\s\p{Cf}]*(?:file|ile|le|about|chrome|resource|view-source|javascript|vbscript|data|blob|jar|moz-extension|chrome-extension|chrome-untrusted|devtools|edge|brave|vivaldi|opera)(?:[:;](?=\S)|\/\/)/imu;
 // Developer tools, the browser console and page source: F12, ctrl+shift+i/j/k/c/e/z,
 // shift+F7 (Firefox's style editor) and ctrl+u.
 const DEVTOOLS_LETTERS = new Set(["i", "j", "k", "c", "e", "z"]);
@@ -622,12 +823,13 @@ function browserWindow(window) {
 }
 
 function devtoolsKey(keys) {
-  const { modifiers, key } = comboKeys(keys);
-  const ctrl = [...modifiers].some((name) => CTRL_KEYS.has(name));
-  if (key === "f12") return true;
-  if (key === "f7" && modifiers.has("shift")) return true;
-  if (ctrl && modifiers.has("shift") && DEVTOOLS_LETTERS.has(key)) return true;
-  return key === "u" && ctrl && modifiers.size === 1;
+  return comboReadings(keys).some(({ modifiers, key }) => {
+    const ctrl = [...modifiers].some((name) => CTRL_KEYS.has(name));
+    if (key === "f12") return true;
+    if (key === "f7" && modifiers.has("shift")) return true;
+    if (ctrl && modifiers.has("shift") && DEVTOOLS_LETTERS.has(key)) return true;
+    return key === "u" && ctrl && modifiers.size === 1;
+  });
 }
 
 // A local document the user can ask to see in their browser, such as a report Rem saved:
@@ -638,6 +840,48 @@ function devtoolsKey(keys) {
 // every file in it, and never a file type that holds keys or settings, such as .pem or .conf.
 const LOCAL_DOCUMENT_TYPES = new Set(["html", "htm", "xhtml", "pdf", "txt", "md", "svg", "png", "jpg", "jpeg", "gif", "webp", "avif"]);
 const LOCAL_DOCUMENT_ADDRESS = /^file:\/\/(?:localhost)?(\/[^\s?#]+)(#[^\s]*)?$/iu;
+// A path whose parts are all plain (no hidden part, ".", ".." or empty part) and whose
+// file type a browser shows as a document.
+function plainDocumentPath(parts) {
+  if (!parts.length || parts.some((segment) => !segment.trim() || segment.trim().startsWith("."))) return false;
+  const name = parts.at(-1);
+  const dot = name.lastIndexOf(".");
+  return dot > 0 && LOCAL_DOCUMENT_TYPES.has(name.slice(dot + 1).toLowerCase());
+}
+
+// The typed path checked on disk: it must be a regular file, and where links lead must pass
+// the same rules, so notes.txt in a cloned repo can't be a link to ~/.ssh/id_ed25519.
+function localDocumentOnDisk(typedPath) {
+  const target = process.platform === "win32" && /^\/[A-Za-z]:\//.test(typedPath) ? typedPath.slice(1) : typedPath;
+  let real;
+  try {
+    real = fs.realpathSync.native(target);
+    if (!fs.statSync(real).isFile()) return false;
+  } catch {
+    return false;
+  }
+  const parts = real.replace(/\\/g, "/").split("/").filter((part, index) => index > 0 || !/^[A-Za-z]:$/.test(part)).filter(Boolean);
+  return plainDocumentPath(parts);
+}
+
+// A browser opens a path typed on its own as a file: address: /home/me/.ssh, ~/Documents,
+// ~name, C:\Users\me, C:, C|\ or \\server\share. Text that only looks like one, such as /help in a chat,
+// names no folder at the top of this computer's disk.
+function startsWithLocalPath(text) {
+  const line = String(text ?? "").replace(/\p{Cf}/gu, "").trimStart().split(/[\r\n]/u, 1)[0];
+  if (/^(?:~(?:[a-z_][\w.-]*)?(?:[\\/]|\s*$)|[a-z][:|](?:[\\/]|\s*$)|\\\\[^\\\s])/iu.test(line)) return true;
+  const top = /^\/+([^/\\?#]+)/u.exec(line)?.[1].trimEnd();
+  if (!top || top === "." || top === "..") return Boolean(top);
+  let name = top;
+  try { name = decodeURIComponent(top); } catch { /* Not percent-encoded. */ }
+  return [top, name, name.split(/\s/u, 1)[0]].some((folder) => folder && fs.existsSync(`/${folder}`));
+}
+
+function localDocumentPath(text) {
+  const typed = String(text ?? "").trim();
+  return typed.startsWith("/") && !/[\p{Cc}\p{Cf}\\$~?#%]/u.test(typed) && plainDocumentPath(typed.slice(1).split("/")) && localDocumentOnDisk(typed);
+}
+
 function localDocumentAddress(text) {
   const typed = String(text ?? "").trim();
   if (/[\p{Cc}\p{Cf}]/u.test(typed)) return false;
@@ -650,11 +894,7 @@ function localDocumentAddress(text) {
     return false;
   }
   if (/[\p{Cc}\p{Cf}\\$~?#]/u.test(path)) return false;
-  const segments = path.slice(1).split("/");
-  if (segments.some((segment) => !segment.trim() || segment.trim().startsWith("."))) return false;
-  const name = segments.at(-1);
-  const dot = name.lastIndexOf(".");
-  return dot > 0 && LOCAL_DOCUMENT_TYPES.has(name.slice(dot + 1).toLowerCase());
+  return plainDocumentPath(path.slice(1).split("/")) && localDocumentOnDisk(path);
 }
 
 // A refusal for a key or text a browser would turn into a browser-internal page, its
@@ -667,6 +907,12 @@ function browserRefusal(action) {
     return "RT Computer Use doesn't open a browser's developer tools, console or page source: they run script with the browser's own rights. Ask the user to do it.";
   }
   return "";
+}
+
+// A refusal for text a browser's address bar would open as a local file or folder.
+function localPathRefusal(action) {
+  if (action.type !== "type" || !startsWithLocalPath(action.text) || localDocumentPath(action.text)) return "";
+  return "RT Computer Use doesn't type a local file or folder's path into a browser: the address bar opens it as a file: address. It may only name one local document by its full path, such as /home/me/Reports/audit.html, never a folder or a hidden file or folder such as .ssh. Use the enabled file tools for other files, or start the text with another word.";
 }
 
 // Each key combination held controls could have down at once, taken alone: a modifier
@@ -705,35 +951,71 @@ function heldComboRefusal(keys, target, dialog) {
 // the session is in. A dot that ends a piece of text or comes from the "." key alone
 // counts too, since the next piece could finish ".ssh". A line break in typed text is
 // refused there as well: the driver presses Return for it, which could open a folder and
-// start the next piece there. This checks each action Rem sends, not the finished name:
-// editing keys can still rearrange what is in the field.
+// start the next piece there. This checks each piece alone and joined to what Rem typed just
+// before it (typedBefore), not the finished name: editing keys can still rearrange what is
+// in the field.
 const HIDDEN_SEGMENT = /^\.(?!\.?$)/u;
-const DOT_KEYS = new Set([".", "period", "decimal", "kp_decimal", "kp_period", "keypad_decimal"]);
+// Hidden on Windows and macOS without a dot. What runs at sign-in and saved keys are there.
+// Old names Windows still follows into AppData and ProgramData count too, and so do short
+// names such as PROGRA~3.
+const HIDDEN_FOLDERS = new Set(["appdata", "programdata", "launchagents", "launchdaemons", "keychains",
+  "start menu", "application data", "local settings", "all users"]);
+const SHORT_NAME = /^\S{1,8}~\d{1,3}(?:\.\S{0,3})?$/u;
+// Windows expands %APPDATA%, and shell:startup or ::{…} names a special folder.
+const WINDOWS_PATH_NAME = /%[^%\s\\/]+%|^\s*(?:shell:|::\{)/iu;
+const DOT_KEYS = new Set([".", ">", "period", "decimal", "kp_decimal", "kp_period", "keypad_decimal"]);
+// Keys that type the start of a variable's name: $ and %, also as Shift+4 and Shift+5.
+const VARIABLE_KEYS = new Set(["$", "%", "dollar", "percent"]);
 function fileDialogRefusal(action) {
-  const refused = "In a Save or Open dialog, RT Computer Use doesn't type hidden files or folders (such as .ssh, .bashrc or .config) or a dot that could start one, paths through variables such as $HOME, or browser-internal addresses, and doesn't show hidden files: saving there can change what runs at login, and opening them can share keys. Ask the user to choose that location themselves.";
+  const refused = "In a Save or Open dialog, RT Computer Use doesn't type hidden files or folders (such as .ssh, .bashrc, .config or AppData) or a dot that could start one, paths through variables such as $HOME or %APPDATA%, or browser-internal addresses, and doesn't show hidden files: saving there can change what runs at login, and opening them can share keys. Ask the user to choose that location themselves.";
   if (action.type === "type") {
-    const text = String(action.text ?? "").replace(/\p{Cf}/gu, "");
-    if (text.includes("$") || /[\r\n\u2028\u2029]/u.test(text) || INTERNAL_ADDRESS.test(text)) return refused;
-    const segments = text.split(/[\\/]/u).map((segment) => segment.trim());
-    if (segments.some((segment) => HIDDEN_SEGMENT.test(segment))) return refused;
+    // Dialogs drop the quotes around a name, and Windows drops dots and spaces at its end.
+    const text = String(action.text ?? "").replace(/[\p{Cf}"]/gu, "");
+    if (text.includes("$") || WINDOWS_PATH_NAME.test(text) || /[\r\n\u2028\u2029]/u.test(text) || INTERNAL_ADDRESS.test(text)) return refused;
+    const segments = text.replace(/^\s*[a-z]:/iu, "").split(/[\\/]/u).map((segment) => segment.trim());
+    if (segments.some((segment) => HIDDEN_SEGMENT.test(segment) || SHORT_NAME.test(segment)
+      || HIDDEN_FOLDERS.has(segment.toLowerCase().replace(/[. ]+$/u, "")))) return refused;
     // A lone "." at the end, as in "." or "Downloads/.", is the start of a hidden name
     // when the next piece of text follows it. ".." stays allowed: it goes up a folder.
     if (segments.at(-1) === ".") return refused;
     return "";
   }
   if (action.type === "key") {
-    const { modifiers, key } = comboKeys(action.keys);
-    const ctrl = [...modifiers].some((name) => CTRL_KEYS.has(name));
-    if (key === "h" && ctrl) return refused;
-    // The "." key types a dot, with Alt it shows hidden files in KDE's dialog, and on
-    // layouts such as French AZERTY Shift+. is the dot: so any dot key is refused here.
-    if (DOT_KEYS.has(key)) return refused;
+    for (const { modifiers, key } of comboReadings(action.keys)) {
+      if (key === "h" && [...modifiers].some((name) => CTRL_KEYS.has(name))) return refused;
+      // The "." key types a dot, with Alt it shows hidden files in KDE's dialog, and on
+      // layouts such as French AZERTY Shift+. is the dot: so any dot key is refused here.
+      // ">" is that same key with Shift: cmd+shift+. shows hidden files on macOS.
+      if (DOT_KEYS.has(key)) return refused;
+      if (VARIABLE_KEYS.has(key) || ((key === "4" || key === "5") && modifiers.has("shift"))) return refused;
+    }
   }
   return "";
 }
 
+// What Rem typed into this window since it last clicked, pressed Enter, Tab or Escape or
+// used a shortcut. An address or a hidden folder can arrive in two pieces, such as C: and
+// then \Users\me\.ssh, that each look harmless.
+const TYPED_RUN = 4096;
+function typedBefore(current, target) {
+  const run = current.typedRun;
+  return run && run.window === (target?.id ?? null) ? run.text : "";
+}
+
+function noteTyped(current, target, action, before) {
+  if (action.type === "type") {
+    const text = `${before}${action.text ?? ""}`.split(/[\r\n]/u).at(-1).slice(0, TYPED_RUN);
+    current.typedRun = { window: target?.id ?? null, text };
+  } else if (action.type === "key" && (pressesEnter(action) || comboReadings(action.keys).some(({ modifiers, key }) =>
+    ["tab", "esc", "escape"].includes(key) || [...modifiers].some((name) => CTRL_KEYS.has(name) || name === "alt")))) {
+    current.typedRun = null;
+  }
+}
+
 function riskyReason(action) {
-  if (action.type === "key" && RISKY_KEYS.test(String(action.keys || "").replace(/\s+/g, ""))) {
+  // shift+delete deletes files for good.
+  if (action.type === "key" && comboReadings(action.keys).some(({ modifiers, key }) => key === "delete"
+      && modifiers.size === 1 && modifiers.has("shift"))) {
     return `press ${action.keys}${action.repeat > 1 ? ` ${action.repeat} times` : ""}`;
   }
   const intent = String(action.intent || "");
@@ -1018,7 +1300,7 @@ function prepareAction(turn, screen, action) {
   // A KDE app view's portal has no relative motion, and its locked pointer leaves no
   // way to tell the user's mouse from Rem's yet.
   if (mouseWhileHolding && (typeof turn.driver?.moveBy !== "function" || typeof turn.driver?.watchInput !== "function")) {
-    throw new Error("Rem can't look around or use the mouse while holding keys in this view. It works in apps on X11 and XWayland, not in a KDE app view.");
+    throw new Error("Rem can't look around or use the mouse while holding keys in this view. It works in apps on X11, XWayland and Windows, not in a KDE app view or on macOS.");
   }
   if (action.type === "look") {
     const extra = ["x", "y", "toX", "toY", "button", "direction", "amount", "keys", "text", "until"].find((key) => action[key] !== undefined);
@@ -1052,6 +1334,9 @@ function prepareAction(turn, screen, action) {
   if (action.type === "type") {
     const length = [...String(action.text ?? "")].length;
     if (!length || length > MAX_TEXT) throw new Error(`Type between 1 and ${MAX_TEXT} characters at a time.`);
+    if (CONTROL_CHARACTERS.test(String(action.text))) {
+      throw new Error("Rem types only visible characters, tabs and line breaks. Use a key action for a shortcut.");
+    }
   }
   if (action.button !== undefined) {
     if (action.type !== "drag") throw new Error("Only a drag accepts button. Use right_click or middle_click for a click.");
@@ -1126,16 +1411,23 @@ function permittedFocus(windows) {
 
 // Match a browser window, never a title, dialog or a window identified by
 // its class alone. With several windows only the user can choose one.
+// macOS names the app "Firefox Developer Edition" where X11's class is firefox-developer-edition.
 function firefoxClass(window) {
-  return normalizedApp(window.app).some(name => /^firefox(?:-esr|-developer-edition|-nightly)?$/.test(name));
+  return normalizedApp(String(window.app || "").replace(/\s+/g, "-"))
+    .some(name => /^firefox(?:-esr|-developer-edition|-nightly)?$/.test(name));
 }
 
 function firefoxProgram(name) {
   return /^firefox(?:-bin|-esr|-developer-edition|-nightly)?$/.test(name);
 }
 
+// A browser window rather than one of Firefox's other windows: on X11 its class instance is
+// Navigator. macOS (the app's bundle ID) and Windows (MozillaWindowClass) name every window
+// of the app the same way; Firefox draws its menus and dialogs in popups or other classes.
+const FIREFOX_INSTANCES = new Set(["Navigator", "MozillaWindowClass", "org.mozilla.firefox", "org.mozilla.firefoxdeveloperedition", "org.mozilla.nightly"]);
+
 function isFirefoxWindow(window) {
-  return window && !window.popup && !deniedKind(window) && (window.appInstance === "Navigator" || window.native)
+  return window && !window.popup && !deniedKind(window) && (FIREFOX_INSTANCES.has(window.appInstance) || window.native)
     && firefoxClass(window) && window.programs.some(firefoxProgram);
 }
 
@@ -1168,6 +1460,24 @@ function firefoxFocused(windows, target) {
 function sameFocusedWindow(window, original) {
   if (!original || !window) return window === original;
   return sameWindow(window, original) && sameBounds(window, original);
+}
+
+// A hover or scroll at a close-up's pixel.
+function navigatesCloseUp(action) {
+  return action.regionRef !== undefined && (action.type === "move" || action.type === "scroll");
+}
+
+// The first scan binds the batch. A same-app dialog, a changed program or a
+// covering window can redirect input even if every app involved is permitted.
+function targetRefusal(turn, windows, action) {
+  // Invalidate a stale close-up even if the window guard also refuses input.
+  if (focusedTargetChanged(turn, action.regionRef, windows, action)) return STALE_REGION;
+  const original = turn.batchWindow;
+  if (original === undefined) return "";
+  const focused = permittedFocus(windows);
+  if (!original || !sameFocusedWindow(focused, original)) return BATCH_TARGET_CHANGED;
+  if (action.type === "drag") return dragPathRefusal(action, windows, original) ? BATCH_TARGET_CHANGED : "";
+  return POINTER_ACTIONS.has(action.type) && windowAt(windows, action.x, action.y) !== focused ? BATCH_TARGET_CHANGED : "";
 }
 
 function focusedTargetChanged(turn, regionRef, windows, action) {
@@ -1229,15 +1539,18 @@ function createActionLog(file, { now = () => new Date() } = {}) {
 
 /**
  * The gate and session around a driver. deps:
- *   driver      screen(), capture(nativeRegion?), windows(), pointer()
+ *   driver      screen(), capture(nativeRegion?), windows(options?), pointer()
+ *               (options.popups: add unlisted menus and tooltips, marked unmanaged;
+ *               "guard" puts one it can't place on top instead of failing)
  *               optional screenVersion changes on resize between reads
  *               optional activeWindowId() for windows with focusedByManager
  *               optional focusedWindow(id, active) for title waits on those windows
- *               optional watchPointerTarget(id, exact, focusId) → { exact, changed, moved, stop() } during pointer checks
- *               move(x, y, active), button(number, down, active), keys(combo, active, hold?)
+ *               optional watchWindowChanges(titleWindow, wake) for title and focus waits
+ *               optional watchPointerTarget(id, exact, focusId) → { exact, changed, moved, sync(), stop() } during input checks
+ *               move(x, y, active), button(number, down, active), keys(combo, active, hold?, confirmFocus?)
  *               (hold: async, runs with every key down; the keys are released after it)
  *               return false if cancelled before sending. Releases always run.
- *               type(text, signal, active) → number of characters sent
+ *               type(text, signal, active, confirmFocus?) → number of characters sent
  *               allKeysUp() → true only after confirming no keys are down
  *               optional clipboardOwner() → the CLIPBOARD owner's window id, 0 for none
  *   encode      async (image, { width, height }, shouldStop) → { data: base64, mimeType } or null on interruption
@@ -1246,6 +1559,8 @@ function createActionLog(file, { now = () => new Date() } = {}) {
  *   shortcuts   { claimEscape(handler), releaseEscape(), pauseEscape(fn) } or null
  *   revokeOwner (owner) → ends the owner's capabilities
  *   ownWindows  () → Set of window ids Raticode owns
+ *   overlayWindows () → Set of the bar's, marks' and drawings' window ids
+ *   screenLocked () → Promise of whether this computer's screen is locked, asked when the phone starts live voice
  *   phoneReady  () → { canStart, wakeWord, phoneWake }, what the window reported for the paired phone
  *   log         createActionLog(...)
  */
@@ -1258,6 +1573,7 @@ function createComputerControl({
   onVoiceState = () => {},
   revokeOwner = () => {},
   ownWindows = () => new Set(),
+  overlayWindows = () => new Set(),
   // Rem's own click-through marks: never a target, never in the window list.
   passThrough = () => new Set(),
   ownPid = 0,
@@ -1272,6 +1588,7 @@ function createComputerControl({
   // The user's action limit for a session, read as it starts; 0 means none.
   actionLimit = () => 0,
   phoneReady = () => ({}),
+  screenLocked = async () => false,
   // Rem answers RT Computer Use's questions in sessions it directs: live voice the user talks
   // to Rem through, and the thread the window started for Rem's typed hand-over (directByRem).
   // ({ question, choices, view }) → { answer, ask_user } (backend /computer/rem-answer).
@@ -1281,6 +1598,10 @@ function createComputerControl({
   onTurnEnded = null,
   // The user stopped RT Computer Use: (reason) → Rem's goal ends (backend /computer/goal-stop).
   onGoalStop = null,
+  // What happened on the bar, for Rem's record of what RT Computer Use did: ({ owner, kind,
+  // text, answer, by }) (backend /computer/activity, rem_computer_history.py). Never what
+  // was typed or what a restricted window shows.
+  onActivity = null,
 }) {
   let session = null;
   // Voice reserves the bar and Escape between turns. It never grants access.
@@ -1299,13 +1620,16 @@ function createComputerControl({
   let ownInputShown = false;
   let lastEscape = -Infinity;
   const pending = new Map();
+  // The check that runs while Rem's drawings are up (watchDrawings), or null.
+  let drawingWatch = null;
   // Threads the window started with Rem's instruction while live voice was off, by owner:
   // { text, goal, stopped, replaced, turn }. Rem directs them, so their questions go to Rem
   // first, and when one ends its turn Rem settles its [goal] ({ id, turn }, rem_computer_goals)
   // and may send it back to work (checkTurn). [turn] is how its latest turn went:
-  // { used, reason, paused, unanswered, refused }.
+  // { used, reason, paused, unanswered, refused, asked }, [asked] the words of the question or
+  // permission nobody answered or the user refused, for Rem to show with Continue.
   const directedByRem = new Map();
-  const freshTurn = () => ({ used: false, reason: "", paused: false, unanswered: false, refused: false });
+  const freshTurn = () => ({ used: false, reason: "", paused: false, unanswered: false, refused: false, asked: "" });
   // Waiting for the session of an owner whose turn ended (checkTurn).
   const sessionEndWaiters = new Set();
   // Bumped on every change the paired phone could see, so the backend's watch returns
@@ -1313,9 +1637,19 @@ function createComputerControl({
   let version = 0;
   const watchers = new Set();
   let phoneWatchingUntil = 0;
+  // How many messages the bar has shown (status's replyNumber).
+  let replies = 0;
+  // Why live voice from the phone ended, when that wasn't only the user's stop: { text, failed }.
+  // The phone gets it with the ending, until the next session.
+  let phoneEnding = null;
   let watchingTimer = null;
   let previewStoppedUntil = 0;
   let previewing = null;
+
+  function tell(owner, kind, fields = {}) {
+    if (!onActivity || !owner) return;
+    Promise.resolve().then(() => onActivity({ owner, kind, ...fields })).catch(() => {});
+  }
 
   function changed() {
     version++;
@@ -1377,15 +1711,33 @@ function createComputerControl({
       return current.paused ? { hint: "Press Resume to give control back, or unmute to say “continue”." } : {};
     }
     if (first?.warning) return { hint: "Say “no” to deny, or click Allow once." };
-    if (first?.kind === "question") return { hint: "Say your answer, “yes” or “no”." };
+    if (first?.kind === "question") {
+      return { hint: first.choices.length > 2 ? "Say one of the choices, or “the first one”." : "Say your answer, “yes” or “no”." };
+    }
     if (first) return { hint: "Say “yes” to allow or “no” to deny." };
     if (current.paused) return { hint: "Say “continue” or press Resume to give control back." };
     return {};
   }
 
+  // What live voice just heard, so words that were taken, or taken wrong, don't look like
+  // silence: the phrase Rem is still answering, or one that didn't answer what the bar asks.
+  function heardLine(current) {
+    if (!voice) return "";
+    if (pending.size || current.paused) return voice.notAnswer ? `Heard ${voice.notAnswer}.` : "";
+    return voice.heard ? `You said ${voice.heard}. Waiting for Rem.` : "";
+  }
+
+  function quotedWords(words) {
+    const text = String(words || "").replace(/\s+/g, " ").trim();
+    return text ? `“${text.length > HEARD_CHARS ? `${text.slice(0, HEARD_CHARS - 1).trimEnd()}…` : text}”` : "";
+  }
+
   function view(extra = {}) {
     const current = session || voice;
     if (!current) return { active: false };
+    const told = { ...voiceView(), ...voiceHint(current) };
+    const heard = heardLine(current);
+    if (heard) told.hint = [heard, told.hint].filter(Boolean).join(" ");
     return {
       active: true,
       label: current.label,
@@ -1394,9 +1746,8 @@ function createComputerControl({
       ...(voice ? { voiceSource: voice.source, canMute: voice.micOn } : {}),
       ...(current.firstUse ? { firstUse: true, status: "Choose how Rem asks for permission" } : {}),
       steps: current.steps,
-      ...voiceView(),
+      ...told,
       approvals: [...pending.values()].map(({ id, kind, app, text, choices, note }) => ({ id, kind, app, text, choices, ...(note ? { note } : {}) })),
-      ...voiceHint(current),
       ...extra,
     };
   }
@@ -1433,6 +1784,7 @@ function createComputerControl({
     if (!voice) return;
     voice.interruption++;
     voice.ready = false;
+    voice.notAnswer = "";
   }
 
   // Spoken words may change the plan: stop input that is under way. Rem's next
@@ -1448,6 +1800,16 @@ function createComputerControl({
     if (!voice.holdSoft) {
       voice.needsView = true;
       interruptInput();
+    } else {
+      // A weak word still ends an ordinary batch under way ("No, don't send it" must stop
+      // the Enter that comes next); only held controls keep moving through a soft hold.
+      const batch = session?.activeBatch;
+      if (batch && !batch.heldOnly && !batch.voiceStopped) {
+        batch.voiceStopped = true;
+        voice.needsView = true;
+        cancelWaits(batch);
+        log.write({ event: "hold-stopped-batch", kind: "soft" });
+      }
     }
     const kind = voice.holdSoft ? "soft" : "hard";
     if (kind !== was) log.write({ event: "hold", kind, ...(was ? { from: was } : {}) });
@@ -1480,6 +1842,7 @@ function createComputerControl({
   // dismisses it with its x button. The bar shows it as Markdown, so a list or a table
   // of results fits; the paired phone's card keeps its first 2,000 characters.
   function showReply(message, failed) {
+    replies += 1;
     voice.reply = message.slice(0, 8000);
     voice.failed = failed;
     show();
@@ -1539,6 +1902,7 @@ function createComputerControl({
     if (action === "start") {
       if (voice || session) throw new Error("Stop the current RT Computer Use session first.");
       if (!id || !owner) throw new Error("Live voice needs a thread.");
+      phoneEnding = null;
       // No time limit: live voice runs until the user stops it or the renderer's quiet
       // timeout (Settings) ends it.
       voice = {
@@ -1559,6 +1923,12 @@ function createComputerControl({
       lastEscape = -Infinity;
       shortcuts?.claimEscape(escape);
       show();
+      if (voice.source === "phone") {
+        // Someone away from the computer can't see that it's locked. Rem's own reply comes later and replaces this.
+        void screenLocked().then(locked => {
+          if (locked && voice?.id === id && !voice.reply) showReply(LOCKED_FOR_PHONE, true);
+        }, () => {});
+      }
     } else if (voice && voice.id === id) {
       const held = Number.isSafeInteger(message) ? message : message?.sequence;
       if (action === "hold" && owner === voice.owner && Number.isSafeInteger(held) && held > voice.holding) {
@@ -1612,6 +1982,13 @@ function createComputerControl({
       } else if ((action === "reply" || action === "failure") && owner === voice.owner
         && typeof message === "string" && message.trim()) {
         showReply(message, action === "failure");
+      } else if (action === "heard" && owner === voice.owner) {
+        // The phrase Rem has now and hasn't answered, or "" once it has.
+        const heard = quotedWords(message);
+        if (heard !== (voice.heard || "")) {
+          voice.heard = heard;
+          show();
+        }
       } else if (action === "listening") {
         voice.micOn = true;
         show();
@@ -1648,11 +2025,22 @@ function createComputerControl({
       } else if (action === "answer" && owner === voice.owner && interruption === voice.interruption
         && message && typeof message === "object") {
         const answered = spokenAnswer(String(message.reply || ""), String(message.words || ""));
+        const notAnswer = answered.answered ? "" : quotedWords(message.words);
+        if (voice && notAnswer !== (voice.notAnswer || "")) {
+          voice.notAnswer = notAnswer;
+          show();
+        }
         return { ...voiceState(id), ...answered };
       } else if (action === "pause") pause("voice");
       // Live voice ended without the user stopping it (a quiet timeout, an error): Rem's goal
       // goes on without it.
-      else if (action === "stop") stop(message?.lost === true ? "voice-lost" : "voice");
+      else if (action === "stop") {
+        if (voice.source === "phone" && typeof message?.why === "string" && message.why.trim()) {
+          replies += 1;
+          phoneEnding = { text: message.why.trim().slice(0, 600), failed: message.failed === true };
+        }
+        stop(message?.lost === true ? "voice-lost" : "voice");
+      }
     }
     return voiceState(id);
   }
@@ -1679,6 +2067,7 @@ function createComputerControl({
     // A question or approval nobody answered is asked again later; a refusal is the user's.
     if (directed && answer === null) directed.turn.unanswered = true;
     if (directed && answer === "deny") directed.turn.refused = true;
+    if (directed && (answer === null || answer === "deny")) directed.turn.asked = item.text;
     if (voice && (answer === null || answer === "deny")) {
       // A refusal also drops what depended on it.
       voice.denied = true;
@@ -1695,7 +2084,7 @@ function createComputerControl({
     const live = () => !signal?.aborted && session === current && (!grant || grant.isActive());
     // Live voice steering ends the batch under way, but not the turn.
     const steered = () => Boolean(voice && voice.owner === current.owner && turn.epoch !== voice.steerEpoch);
-    const active = () => live() && !steered();
+    const active = () => live() && !steered() && !turn.voiceStopped;
     const turn = { current, active, live, epoch: voice?.steerEpoch ?? 0, driver: current.native || driver, waits: new Set(), imageKey: grant ?? current, signal, grant };
     current.requests.add(turn);
     return turn;
@@ -1713,6 +2102,7 @@ function createComputerControl({
 
   function end(reason) {
     const ended = session;
+    if (reason !== "turn-ended") tell((ended || voice)?.owner, "stopped", { text: stopEnding(reason) });
     if (ended) {
       const directed = directedByRem.get(ended.owner);
       if (directed) {
@@ -1733,6 +2123,8 @@ function createComputerControl({
     overlay?.hideMarks({ ending: true });
     // Drawings stay a few seconds past the end of the turn, to read with the reply.
     // Stop and every other ending clear them at once.
+    if (reason !== "turn-ended") drawingWatch = null;
+    else if (drawingWatch) drawingWatch.until = Math.min(drawingWatch.until, now() + LINGER_MS);
     overlay?.endDrawings?.(reason === "turn-ended" ? LINGER_MS : 0);
     if (voice && reason === "turn-ended" && ended) {
       voice.steps = ended.steps;
@@ -1903,6 +2295,7 @@ function createComputerControl({
     current.copiedOwner = null;
     for (const request of current.requests) cancelWaits(request);
     log.write({ event: "paused", reason, ...detail });
+    tell(current.owner, "paused");
     show("You have control. Rem is paused.");
   }
 
@@ -1936,6 +2329,7 @@ function createComputerControl({
     interruptVoice();
     voice.needsView = true;
     log.write({ event: "paused", reason });
+    tell(voice.owner, "paused");
     show();
     return true;
   }
@@ -1976,6 +2370,7 @@ function createComputerControl({
       }
       return session;
     }
+    phoneEnding = null;
     session = {
       owner, label: String(label || "Rem").slice(0, 60), startedAt: voice?.startedAt ?? now(), steps: voice?.steps ?? 0,
       stepLimit: voice?.stepLimit ?? sessionActionLimit(),
@@ -2012,10 +2407,15 @@ function createComputerControl({
       return "allow";
     }
     const id = approvalId();
+    // Nothing Rem drew stays up to speak for Raticode or a window beside the question.
+    void clearDrawings();
     if (mark) overlay?.mark(mark, id);
     turn.approvalId = id;
     return new Promise((resolve) => {
-      const timer = setTimeout(() => settle(id, null), approvalTimeoutMs);
+      const timer = setTimeout(() => {
+        const item = pending.get(id);
+        if (settle(id, null)) tell(item.turn.current.owner, item.kind === "question" ? "question" : "permission", { text: item.text });
+      }, approvalTimeoutMs);
       timer.unref?.();
       pending.set(id, { turn, id, kind, app, text: String(text).slice(0, 300), choices, resolve, timer, warning, firstUse });
       interruptVoice();
@@ -2055,6 +2455,7 @@ function createComputerControl({
           if (live && voice === live) showReply(line, false);
           else if (session?.owner === owner) {
             // Without live voice the session keeps the line in the bar's message area.
+            replies += 1;
             session.reply = line;
             show();
           }
@@ -2149,6 +2550,7 @@ function createComputerControl({
       reply: String(reply || "").slice(0, 4000),
       ended,
       ...(failed ? { error: String(error || "").slice(0, 4000) } : {}),
+      ...(turn.asked && (ended === GOAL_ENDINGS.unanswered || ended === GOAL_ENDINGS.refused) ? { asked: turn.asked } : {}),
     });
     const outcome = typeof result?.outcome === "string" ? result.outcome : "unknown";
     const message = typeof result?.message === "string" ? result.message.trim().slice(0, 2000) : "";
@@ -2199,7 +2601,8 @@ function createComputerControl({
     return windows.filter((window) => !through.has(window.id)).map((window) => ({
       ...window,
       own: own.has(window.id) || Boolean(ownPid && window.pid === ownPid),
-      programs: programsOf(window.pid),
+      // Windows' driver names each window's program itself; elsewhere /proc does.
+      programs: Array.isArray(window.programs) ? window.programs : programsOf(window.pid),
     }));
   }
 
@@ -2238,10 +2641,22 @@ function createComputerControl({
     }
   }
 
-  async function readWindows(turn, timeout) {
+  // X11's window manager leaves menus, tooltips, launchers such as rofi and screen locks
+  // out of its list. One Rem may not use counts like any other protected window: masked in
+  // pictures and refused for input. The rest join only when options asks for them. The bar
+  // moves out of a click's way by itself, so it isn't one of them.
+  function isListed(window) {
+    return !window.unmanaged || (Boolean(deniedKind(window)) && !overlayWindows().has(window.id));
+  }
+
+  function annotateListed(windows) {
+    return annotate(windows).filter(isListed);
+  }
+
+  async function readWindows(turn, timeout, options) {
     const { driver } = turn;
-    const windows = await readForTurn(turn, () => driver.windows(), timeout);
-    return windows && annotate(windows);
+    const windows = await readForTurn(turn, () => driver.windows(options ?? GUARD_POPUPS), timeout);
+    return windows && (options ? annotate(windows) : annotateListed(windows));
   }
 
   async function readDesktopWindows(turn, timeout) {
@@ -2337,7 +2752,7 @@ function createComputerControl({
   // Keep the pointer watcher running during passive delays. A stop or takeover
   // also settles the wait if a window scan is still in flight.
   // ends, when given, gets ends.finish(result) to end the wait early with that result.
-  async function waitFor(turn, ms, { checkWindows, focusId, titleId, last = false, ends } = {}) {
+  async function waitFor(turn, ms, { checkWindows, focusId, titleWindow, last = false, ends } = {}) {
     const { driver } = turn;
     const { current } = turn;
     if (!turn.active() || current.paused) return "interrupted";
@@ -2345,12 +2760,14 @@ function createComputerControl({
       let poll;
       let finalPoll;
       let replyScan;
+      let unwatch;
       const finish = (result, complete = resolve) => {
         if (!turn.waits.delete(cancel)) return;
         clearTimeout(deadline);
         clearTimeout(poll);
         clearTimeout(finalPoll);
         clearTimeout(replyScan);
+        unwatch?.();
         complete(result);
       };
       const cancel = () => finish("interrupted");
@@ -2369,6 +2786,7 @@ function createComputerControl({
         else queueMicrotask(() => finish("timeout"));
       }, ms);
       if (!checkWindows) return;
+      const titleId = titleWindow?.focusedByManager && driver.focusedWindow ? titleWindow.id : undefined;
       const polling = () => turn.waits.has(cancel);
       async function check(unchanged) {
         try {
@@ -2390,11 +2808,11 @@ function createComputerControl({
           }
           const previous = turn.titleScan;
           const priorFocus = previous?.focused;
-          const windows = await driver.windows();
+          const windows = await driver.windows(GUARD_POPUPS);
           if (!polling()) return;
           // A concurrent title poll invalidated or replaced this observation.
           if (titleId && turn.titleScan !== previous) return unchanged?.();
-          const result = checkWindows(annotate(windows));
+          const result = checkWindows(annotateListed(windows));
           // The full scan may have read the target before a newer title poll.
           if (previous?.focused !== priorFocus && result !== "target_changed") {
             turn.titleScan.focused = previous.focused;
@@ -2403,8 +2821,20 @@ function createComputerControl({
           else unchanged?.();
         } catch (error) { finish(error, reject); }
       }
+      // Share a single scan between regular polls and bursts of notifications.
+      // A change during a scan requests one follow-up, never parallel scans.
+      let scanning = false;
+      let pendingChange = false;
+      let nextWake = 0;
       function schedulePoll() {
-        poll = setTimeout(() => check(schedulePoll), WATCH_MS);
+        scanning = false;
+        const delay = pendingChange ? Math.max(0, nextWake - now()) : WATCH_MS;
+        poll = setTimeout(() => {
+          scanning = true;
+          pendingChange = false;
+          nextWake = now() + WINDOW_EVENT_INTERVAL_MS;
+          void check(schedulePoll);
+        }, delay);
       }
       // A batch-ending wait has no next action to recheck focus. Start independently
       // of a slow regular poll, then retry only after each unchanged reply.
@@ -2417,6 +2847,14 @@ function createComputerControl({
       if (titleId) replyScan = setTimeout(() => check(), Math.max(ms / 2, ms - WATCH_MS / 2));
       if (last) finalPoll = setTimeout(checkFinal, Math.max(ms / 2, ms - FINAL_FOCUS_LEAD_MS));
       schedulePoll();
+      unwatch = driver.watchWindowChanges?.(titleWindow?.id, () => {
+        if (pendingChange || !turn.waits.has(cancel)) return;
+        pendingChange = true;
+        if (!scanning) {
+          clearTimeout(poll);
+          schedulePoll();
+        }
+      });
     });
     return !turn.active() || current.paused ? "interrupted" : result;
   }
@@ -2478,13 +2916,32 @@ function createComputerControl({
     }).map((control, index) => ({ ...control, ref: `${prefix}-${index + 1}`, bounds: scaledBounds(control.bounds) }));
   }
 
+  // The windows with the open menus and tooltips of the apps Rem may show, where X11
+  // stacks them. The window manager's list leaves those out, and without them a
+  // composited picture shows the app as if its menu had never opened. A menu counts as
+  // the app's when the X server reports the same process for both.
+  async function windowsWithMenus(turn) {
+    const stack = await readWindows(turn, undefined, WITH_POPUPS).catch(() => null) ?? await readWindows(turn);
+    const shown = (w) => !w.popup && w.app && w.programs.length && !deniedKind(w);
+    const pids = new Set(stack?.filter(shown).map((w) => w.pid));
+    return stack && stack.filter((w) => isListed(w) || pids.has(w.pid));
+  }
+
+  function sameStack(a, b) {
+    return a?.length === b?.length && a.every((w, i) =>
+      sameFocusedWindow(w, b[i]) && w.popup === b[i].popup && w.focused === b[i].focused
+      && deniedKind(w) === deniedKind(b[i]) && w.programs[0] === b[i].programs[0]);
+  }
+
   // Rootless XWayland can reject GetImage on the root even when individual
   // windows are readable. Composite only verified client rectangles, bottom
   // first. Unknown, missing and protected areas stay opaque.
-  async function captureWindows(turn, windows, rect, cancelled) {
+  async function captureWindows(turn, usual, rect, cancelled) {
     const { width, height } = rect;
     if (!driver.captureWindow || width * height > 32 * 1024 * 1024) return null;
     const frame = { width, height, data: Buffer.alloc(width * height * 4, 0x2a) };
+    const windows = await windowsWithMenus(turn);
+    if (!windows || !sameStack(windows.filter(isListed), usual)) return null;
     let copied = false;
     for (const w of windows) {
       if (cancelled()) return null;
@@ -2492,23 +2949,29 @@ function createComputerControl({
       if (!area) continue;
       const { left, top, right, bottom } = area;
       const box = { x: left + rect.x, y: top + rect.y, width: right - left, height: bottom - top };
-      const layer = deniedKind(w) || !w.programs.length || !w.app || w.popup ? null
+      const layer = deniedKind(w) || !w.programs.length || (!w.unmanaged && (!w.app || w.popup)) ? null
         : await readForTurn(turn, () => driver.captureWindow(w, box, cancelled)).catch(() => null);
       if (!layer || layer.data.length !== box.width * box.height * 4) {
         await blackOut(frame, [box], rect, cancelled);
         continue;
       }
+      // A menu's shadow and rounded corners are see-through (32-bit, premultiplied).
+      const seeThrough = w.unmanaged && layer.depth === 32;
       for (let row = 0; row < box.height; row++) {
         const offset = row * box.width * 4;
+        if (seeThrough) {
+          for (let from = offset, to = ((top + row) * width + left) * 4; from < offset + box.width * 4; from += 4, to += 4) {
+            const behind = 255 - layer.data[from + 3];
+            for (let i = 0; i < 3; i++) frame.data[to + i] = Math.min(255, layer.data[from + i] + Math.round(frame.data[to + i] * behind / 255));
+          }
+          continue;
+        }
         layer.data.copy(frame.data, ((top + row) * width + left) * 4, offset, offset + box.width * 4);
       }
       copied = true;
     }
     if (!copied || cancelled()) return null;
-    const latest = await readWindows(turn);
-    if (latest?.length !== windows.length || latest.some((w, i) =>
-      !sameFocusedWindow(w, windows[i]) || w.popup !== windows[i].popup || w.focused !== windows[i].focused
-      || deniedKind(w) !== deniedKind(windows[i]) || w.programs[0] !== windows[i].programs[0])) return null;
+    if (!sameStack(await windowsWithMenus(turn), windows)) return null;
     return frame;
   }
 
@@ -2579,7 +3042,16 @@ function createComputerControl({
     if (!screenshot && titleScan && (!titleScan.windows || now() - titleScan.at > WATCH_MS)) {
       throw new Error("The title wait ended without a recent window scan.");
     }
-    let windows = !screenshot && titleScan ? titleScan.windows : await readWindows(turn);
+    // A rectangular close-up also records the menus and tooltips X11 leaves out of the
+    // window manager's list, for a later hover or scroll there (regionWindows). Only
+    // that record sees them all: listing, masking and focus use the usual list.
+    const rectangle = screenshot && region !== undefined && !request.focusedWindow;
+    let stack = null;
+    const scan = async () => {
+      stack = await readWindows(turn, undefined, rectangle ? WITH_POPUPS : undefined);
+      return stack && stack.filter(isListed);
+    };
+    let windows = !screenshot && titleScan ? titleScan.windows : await scan();
     if (!windows || cancelled()) return interrupted(turn, outcome);
     if (!screenshot && titleScan?.focused) {
       windows = windows.map((window) => window.id === titleScan.focused.id ? titleScan.focused : window);
@@ -2595,7 +3067,7 @@ function createComputerControl({
     if (snapshot || (readControls && screenshot)) {
       // Refresh masks and discard stale controls if the app or window changed
       // during the accessibility lookup.
-      windows = await readWindows(turn);
+      windows = await scan();
       if (!windows || cancelled()) return interrupted(turn, outcome);
       const latest = permittedFocus(windows);
       if (!sameFocusedWindow(latest, focused) || latest.title !== focused.title) snapshot = null;
@@ -2605,7 +3077,7 @@ function createComputerControl({
     for (const window of windows) {
       if (!deniedKind(window)) current.screenWarning ||= warningReason(window.title);
     }
-    const shown = windows.filter((window) => !window.popup || window.width * window.height > 0);
+    const shown = windows.filter((window) => !window.unmanaged && (!window.popup || window.width * window.height > 0));
     // A KDE app view lists its one window and covers, part of KDE's list.
     const names = nameWindows(current, shown, driver.kind === "wayland" ? "" : "x11");
     const listed = shown.map((window, index) => {
@@ -2621,6 +3093,9 @@ function createComputerControl({
       };
     });
     const changed = changesSince(turn, shown, listed);
+    // Limit only the reply. Capture, masking, handles and changes still use the whole stack.
+    const focusedRow = request.focusedDetails ? shown.indexOf(permittedFocus(windows)) : -1;
+    const replied = request.focusedDetails ? listed.filter((row, index) => index === focusedRow) : listed;
     const state = stateKey(turn, windows);
     const dragPoint = current.dragPoint;
     const expected = current.point;
@@ -2638,13 +3113,15 @@ function createComputerControl({
         x: Math.min(toShot(pointer.x), view.width - 1),
         y: Math.min(toShot(pointer.y), view.height - 1),
       },
-      windows: listed.reverse(),
+      windows: replied.reverse(),
       state,
       ...(changed?.length ? { changed } : {}),
       paused: session?.paused || false,
       driver: driver.kind,
     };
     if (driver.kind === "xwayland") result.note = "This is a Wayland desktop: only apps running through XWayland show and respond. Others look empty.";
+    if (driver.kind === "macos") result.note = MAC_NOTE;
+    if (driver.kind === "windows") result.note = WINDOWS_NOTE;
     if (driver.kind === "wayland") {
       if (!inside({ ...screen, x: 0, y: 0 }, pointer.x, pointer.y)) delete result.pointer;
       result.note = "Coordinates are relative to this KDE app only. Keep waylandApp on subsequent actions.";
@@ -2693,7 +3170,12 @@ function createComputerControl({
     if (!image || cancelled()) return interrupted(turn, outcome);
     if (resized()) return retryCapture();
     if (overlay?.markVersion !== markVersion) return retryCapture("teaching marks");
-    const restricted = windows.filter((window) => deniedKind(window));
+    // A protected window can open or move while the picture is taken. A full view masks where
+    // it was before and after; a close-up is taken again when they differ (below).
+    const late = rect || composited ? [] : await readWindows(turn);
+    if (!late || cancelled()) return interrupted(turn, outcome);
+    if (resized()) return retryCapture();
+    const restricted = [...windows, ...late].filter((window) => deniedKind(window));
     // A composited frame never holds a restricted window's pixels: captureWindows filled
     // each one in stacking order, under the permitted windows above it. Masking them again
     // would also cover a window above, as Raticode's own window behind Steam did, so the
@@ -2744,7 +3226,7 @@ function createComputerControl({
     // readScreen replaces the screen on a size or version change, invalidating old references.
     const last = current.lastImages.get(turn.imageKey);
     // A rectangle's reference also stands for the focus and windows it showed.
-    const regionWindows = rect && !focus ? windows : null;
+    const regionWindows = rect && !focus ? stack ?? windows : null;
     const regionFocus = regionWindows && uniqueFocus(regionWindows);
     if (request.imageOnChange === true && request.screenshot === undefined && last?.screen === screen
         && last.digest === digest && sameFocusedWindow(last.focus, focus) && sameWindow(last.regionFocus, regionFocus)) {
@@ -2773,28 +3255,39 @@ function createComputerControl({
     return { result, image: encoded, metadata };
   }
 
-  async function gateAction(turn, action, windows, tabHost) {
+  async function gateAction(turn, requested, windows, tabHost) {
     const { current } = turn;
-    if (action.type === "wait") return { target: null };
+    if (requested.type === "wait") return { target: null };
+    if (requested.type === "key" && turn.driver?.kind === "macos") {
+      const combo = macDesktopShortcut(requested.keys);
+      if (combo) return { refusal: `RT Computer Use doesn't press macOS system shortcuts such as ${combo}: they open Spotlight, switch apps, lock the Mac or take screenshots rather than act in the app. Use open_app for an installed app.` };
+    }
+    // The checks below read the keys as on Linux; the key sent is still the one requested.
+    const action = policyAction(requested, turn.driver?.kind);
     if (action.type === "key") {
       const combo = desktopShortcut(action.keys);
       if (combo) return { refusal: `RT Computer Use doesn't press desktop-wide shortcuts such as ${combo}: they open launchers, terminals or the desktop rather than act in the app. Use open_app for an installed app.` };
     }
     const pointerAction = POINTER_ACTIONS.has(action.type);
-    const touched = pointerAction ? pointerTargets(action, windows) : [turn.firefox || keyTarget(windows, current.point)];
+    const touched = pointerAction ? pointerTargets(action, windows) : [turn.firefox || keyTarget(windows, current.point, turn.driver?.kind)];
     const [target] = touched;
     for (const window of touched) {
       const kind = deniedKind(window);
       if (kind) return { refusal: refusedApp(kind) };
     }
-    if (!pointerAction && touched.some(browserWindow)) {
-      const refusal = browserRefusal(action);
+    const unseen = unseenTargetRefusal(turn.driver?.kind, action, windows, touched);
+    if (unseen) return { refusal: unseen };
+    if (!pointerAction) {
+      const dialog = turn.driver?.target?.dialog || touched.some((window) => window?.dialog)
+        || (target && await turn.driver?.isDialog?.(target.id) === true);
+      // A browser's own Save dialog takes a full path; its address bar opens one.
+      const check = (piece) => (touched.some(browserWindow) && (browserRefusal(piece) || (!dialog && localPathRefusal(piece))))
+        || (dialog && fileDialogRefusal(piece));
+      const before = typedBefore(current, target);
+      const refusal = check(action) || (before && action.type === "type" && check({ ...action, text: before + action.text }));
       if (refusal) return { refusal };
-    }
-    if (!pointerAction && (turn.driver?.target?.dialog || touched.some((window) => window?.dialog))) {
-      const refusal = fileDialogRefusal(action);
-      if (refusal) return { refusal };
-    }
+      noteTyped(current, target, action, before);
+    } else if (!["move", "scroll", "look"].includes(action.type)) current.typedRun = null;
     if (action.path) {
       const refusal = dragPathRefusal(action, windows, target);
       if (refusal) return { refusal };
@@ -2890,6 +3383,9 @@ function createComputerControl({
     const { current } = turn;
     const windows = await readWindows(turn);
     if (!windows || !turn.active()) return "Rem couldn't confirm the keyboard target, so nothing was sent.";
+    if (turn.batchWindow && !sameFocusedWindow(permittedFocus(windows), turn.batchWindow)) {
+      return typed?.sent ? `Rem typed ${typed.sent} of ${typed.total} characters. ${BATCH_TARGET_CHANGED}` : BATCH_TARGET_CHANGED;
+    }
     if (!windows.some((window) => window.focused)) {
       if (!checkPointer(turn, await readPointer(turn))) {
         return typed?.sent
@@ -2902,7 +3398,7 @@ function createComputerControl({
         ? `Firefox lost focus or changed. Rem stopped after typing ${typed.sent} of ${typed.total} characters.`
         : "Firefox lost focus or changed. Rem stopped before sending more input.";
     }
-    const target = keyTarget(windows, current.point);
+    const target = keyTarget(windows, current.point, turn.driver?.kind);
     const kind = deniedKind(target);
     const moved = kind || (target?.id ?? null) !== (gated?.id ?? null);
     if (!moved) return "";
@@ -2912,6 +3408,43 @@ function createComputerControl({
     }
     if (kind) return refusedApp(kind);
     return `Focus moved to ${target ? appLabel(target) : "the desktop"} before Rem could type, so nothing was sent. Observe the screen and try again.`;
+  }
+
+  // A sameWindow batch's watch on the window that gets keys. Start it before the final
+  // window scan so the scan also drains any X11 watch error. Keep a change latched even
+  // if focus returns during keyboard mapping. Without a batch window it only follows
+  // Stop and Pause. Only the X11 driver calls confirmFocus, before each chord.
+  function watchKeyboard(turn) {
+    const { driver } = turn;
+    const target = turn.batchWindow;
+    let lost = false;
+    let watch;
+    if (target && driver.watchPointerTarget) {
+      try { watch = driver.watchPointerTarget(target.id); }
+      catch { lost = true; } // The display disconnected before the scan.
+    }
+    const changed = () => {
+      if (target && (watch?.changed || turn.current.screen.version !== driver.screenVersion)) lost = true;
+      return lost;
+    };
+    const active = () => turn.active() && !turn.current.paused && !changed();
+    const managed = target?.focusedByManager && typeof driver.activeWindowId === "function";
+    const confirmFocus = target ? async (modifierHeld) => {
+      if (!active()) return false;
+      // Drain pending FocusOut events after a modifier, even if the window
+      // manager still reports the old ID. Bound the wait while a key is down.
+      const focused = await readForTurn(turn, async () => {
+        if (modifierHeld || !managed) await watch?.sync();
+        return active() && (!managed || await driver.activeWindowId() === target.id);
+      }, WATCH_MS).catch(() => false);
+      // An exec can replace the program without changing the PID or
+      // generating any window event. Refresh it after the last X11 read.
+      // (Windows' driver names each window's program itself.)
+      const programs = driver.kind === "windows" ? target.programs : programNames(target.pid);
+      if (!focused || (target.pid && deniedKind({ ...target, programs }))) lost = true;
+      return active();
+    } : undefined;
+    return { active, confirmFocus, changed, stop: () => watch?.stop() };
   }
 
   async function sendKeyboardInput(driver, send) {
@@ -2935,7 +3468,7 @@ function createComputerControl({
     }
     let stopped = `Rem stopped during action ${done + 1} (${type}).`;
     if (typed) {
-      stopped += ` X11 confirmed ${typed.sent} of ${typed.total} ${typed.total === 1 ? "character" : "characters"}.`;
+      stopped += ` ${INPUT_SYSTEM[turn.driver.kind] ?? "X11"} confirmed ${typed.sent} of ${typed.total} ${typed.total === 1 ? "character" : "characters"}.`;
     }
     if (reason) stopped += ` ${reason}`;
     stopped += " Rem skipped the rest of the batch.";
@@ -2975,6 +3508,7 @@ function createComputerControl({
     const active = () => !typing.signal.aborted && turn.active();
     if (!turn.active() || current.paused) cancel();
     turn.waits.add(cancel);
+    const guard = watchKeyboard(turn);
     try {
       // Resume during approval clears where the pointer is, even when the focused window
       // already tells us where typing will go. A pointer Rem can't read sends nothing.
@@ -2982,18 +3516,18 @@ function createComputerControl({
         return { sent, stopped: `${turn.pointerProblem} Rem typed 0 of ${total} ${total === 1 ? "character" : "characters"}.` };
       }
       for (const piece of typePieces(text)) {
-        if (!active()) break;
+        if (!active() || guard.changed()) break;
         let refusal;
         try {
           refusal = await focusRefusal(turn, gated, { sent, total });
         } catch (error) {
           return { failure: windowScanFailure(turn, done, "type", error, { sent, total }) };
         }
-        if (!active()) break;
-        if (refusal) return { sent, lastTypedAt, stopped: refusal };
+        if (!active() || guard.changed()) break;
+        if (refusal) return { sent, lastTypedAt, stopped: refusal, targetChanged: Boolean(turn.batchWindow) };
         let count;
         try {
-          count = await sendKeyboardInput(driver, () => driver.type(piece, typing.signal, turn.active));
+          count = await sendKeyboardInput(driver, () => driver.type(piece, typing.signal, guard.active, guard.confirmFocus));
         } catch (error) {
           if (!(error instanceof KeyboardRefusal)) {
             return { failure: keyboardFailure(turn, done, error, { sent: sent + (error.sent ?? 0), total }) };
@@ -3008,12 +3542,17 @@ function createComputerControl({
       }
       // A short type action can finish between two samples of the pointer.
       if (active()) checkPointer(turn, await readPointer(turn));
-      if (active()) return { sent, lastTypedAt, stopped: "" };
       const count = `${sent} of ${total} ${total === 1 ? "character" : "characters"}`;
+      if (active() && !current.paused && guard.changed()) {
+        const stopped = `Rem typed ${count}. ${BATCH_TARGET_CHANGED}`;
+        return { sent, lastTypedAt, stopped, targetChanged: true, completed: sent === total };
+      }
+      if (active()) return { sent, lastTypedAt, stopped: "" };
       if (turn.active()) return { sent, paused: true, stopped: `Rem paused after typing ${count}.` };
       return { sent, stopped: `${stopReason(turn)} Rem typed ${count}.` };
     } finally {
       turn.waits.delete(cancel);
+      guard.stop();
     }
   }
 
@@ -3035,8 +3574,12 @@ function createComputerControl({
     const { current } = turn;
     const { type } = action;
     const closeUpDrag = type === "drag" && action.regionRef !== undefined;
-    // A hover or scroll in a close-up: checked before the move and before each scroll step.
-    const closeUpNavigation = action.regionRef !== undefined && (type === "move" || type === "scroll");
+    // A hover or scroll in a close-up: checked before the move and before each scroll step,
+    // with any menu or tooltip over the pixel.
+    const closeUpNavigation = navigatesCloseUp(action);
+    // A sameWindow batch checks every move and press against the window it started in.
+    const batch = turn.batchWindow !== undefined;
+    const trackDrag = action.path || (batch && type === "drag");
     let button = { right_click: 3, middle_click: 2 }[type] ?? DRAG_BUTTONS[action.button] ?? 1;
     let total = CLICK_PRESSES[type] ?? 1;
     if (type === "scroll") {
@@ -3060,6 +3603,14 @@ function createComputerControl({
       return current.screen.version === driver.screenVersion && Boolean(currentRegion(turn, action.regionRef));
     };
     const errors = [];
+    // Outside a close-up, the batch's watch stops input on a window change or resize.
+    const batchChanged = () => {
+      if (action.regionRef !== undefined || !targetWatch) return false;
+      if (!targetWatch.changed && current.screen.version === driver.screenVersion) return false;
+      targetChanged = true;
+      if (!errors.includes(BATCH_TARGET_CHANGED)) errors.push(BATCH_TARGET_CHANGED);
+      return true;
+    };
     // The pointer at the point Rem checked. When it isn't, or can't be read, nothing is
     // pressed and the batch stops with why (POINTER_MOVED, POINTER_UNREAD); Rem isn't paused.
     const pointerAt = (point, exact, press = false) => {
@@ -3069,7 +3620,7 @@ function createComputerControl({
       if (problem && active() && !errors.includes(problem)) errors.push(problem);
       return false;
     };
-    const canSend = () => active() && validRegion() && (!targetWatch?.moved
+    const canSend = () => active() && validRegion() && !batchChanged() && (!targetWatch?.moved
       || pointerAt(targetWatch.moved, targetWatch.exact));
     const checkTargets = async (exact) => {
       // Watch the approved window and stack before scanning, even for a
@@ -3077,17 +3628,27 @@ function createComputerControl({
       // and every step of a scroll. A rectangle's hover or scroll also watches
       // the window that had keyboard focus in the close-up.
       const image = currentRegion(turn, action.regionRef);
-      const focusId = closeUpNavigation && !image?.focus ? image?.regionFocus?.id : undefined;
+      const focusId = batch ? turn.batchWindow?.id
+        : closeUpNavigation && !image?.focus ? image?.regionFocus?.id : undefined;
       if (exact && !targetWatch) targetWatch = driver.watchPointerTarget?.(targets[0]?.id, exact, focusId);
-      const windows = await readWindows(turn, type === "drag" ? WATCH_MS : undefined);
+      const options = closeUpNavigation ? WITH_POPUPS : GUARD_POPUPS;
+      const raw = await readForTurn(turn, () => driver.windows(options), type === "drag" ? WATCH_MS : undefined);
       if (!active()) return;
-      if (!windows) throw new Error("The window scan timed out.");
+      if (!raw) throw new Error("The window scan timed out.");
       const latest = await readPointer(turn);
       if (!active() || !pointerAt(latest, exact)) return;
+      // Resolve program restrictions after the last asynchronous read.
+      const windows = closeUpNavigation ? annotate(raw) : annotateListed(raw);
       if (focusedTargetChanged(turn, action.regionRef, windows, action)) {
         targetChanged = true;
         // A rectangle has no focused window to blame. Say what covers the pixel when that's why.
         errors.push((image && !image.focus && pointerRefusal(action, targets, windows)) || STALE_REGION);
+        return;
+      }
+      const batchReason = batch ? targetRefusal(turn, windows, action) : "";
+      if (batchReason) {
+        targetChanged = true;
+        errors.push(batchReason);
         return;
       }
       const refusal = pointerRefusal(action, targets, windows);
@@ -3099,7 +3660,7 @@ function createComputerControl({
     const samplePointer = async (before = "") => {
       if (!active()) return;
       const closeUp = before !== "" && action.regionRef !== undefined;
-      if (!closeUp && action.path && (before === "press" || buttonPending)) {
+      if (!closeUp && !batch && action.path && (before === "press" || buttonPending)) {
         try {
           await checkTargets();
         } catch (error) {
@@ -3107,33 +3668,39 @@ function createComputerControl({
         }
         return;
       }
-      const approvedPoint = closeUp && before === "press" ? action : null;
+      const approvedPoint = (closeUp || batch) && before === "press" ? action : null;
       const point = await readPointer(turn);
       if (!active() || !pointerAt(point, approvedPoint, before === "press" && type !== "move")) return;
       // A hover can open a tooltip over the pixel. Once the move lands there's no press to guard.
-      if (!closeUp || (type === "move" && before === "press")) return;
-      // Check for a resize during the pointer read, then for takeover during
-      // the geometry read. Even one pixel can redirect an approved press.
+      if (!before || (!closeUp && !batch) || (type === "move" && before === "press")) return;
+      // Keep a snapshot independent of live pointer updates during the reads.
       const exact = { x: point.x, y: point.y };
       try {
-        const timeout = buttonPending ? WATCH_MS : undefined;
-        if (!await readScreen(turn, timeout) || !validRegion()) {
-          errors.push(STALE_REGION);
-          return;
+        if (closeUp) {
+          // Check for a resize during the pointer read, then for takeover during
+          // the geometry read. Even one pixel can redirect an approved press.
+          const timeout = buttonPending ? WATCH_MS : undefined;
+          if (!await readScreen(turn, timeout) || !validRegion()) {
+            errors.push(STALE_REGION);
+            return;
+          }
+          if (!active()) return;
+          const confirmed = await readPointer(turn);
+          if (!active() || !pointerAt(confirmed, exact)) return;
         }
-        if (!active()) return;
-        const confirmed = await readPointer(turn);
-        if (!active() || !pointerAt(confirmed, exact)) return;
         const focus = currentRegion(turn, action.regionRef)?.focus;
-        if (focus || closeUpDrag || closeUpNavigation || before === "press") await checkTargets(exact);
+        if (batch || focus || closeUpDrag || closeUpNavigation || before === "press") await checkTargets(exact);
       } catch (error) {
-        errors.push(`Rem couldn't check the close-up. ${error.message}`);
+        errors.push(`Rem couldn't check the ${closeUp ? "close-up" : "batch target"}. ${error.message}`);
       }
     };
     const moveTo = async (x, y) => {
       await samplePointer("move");
       if (!canSend() || errors.length) return false;
+      // A KDE app view's overlay can't follow its window. On macOS the origin is only where a
+      // display left of or above the main one puts the desktop's top left.
       if (!driver.origin) overlay?.mark({ kind: "pointer", x, y });
+      else if (driver.kind === "macos") overlay?.mark({ kind: "pointer", x: x + driver.origin.x, y: y + driver.origin.y });
       if (!canSend()) return false;
       // Ignore our own motion, but keep watching while a button is down.
       current.acting = true;
@@ -3142,7 +3709,7 @@ function createComputerControl({
         const expected = current.point;
         const moved = (point) => {
           if (session === current && !current.paused && current.point === expected) current.point = point;
-          if (action.path && active()) current.dragPoint = point;
+          if (trackDrag && active()) current.dragPoint = point;
         };
         // The user's hand counts from here for the next press (checkPointer).
         current.userMotion = 0;
@@ -3165,7 +3732,7 @@ function createComputerControl({
     // A pointer ring replaces any teaching mark. Keep the bar off both
     // approved endpoints until the driver finishes the matching release.
     const restoreBar = overlay?.protectPointer?.(action);
-    if (action.path && current.point) current.dragPoint = { ...current.point };
+    if (trackDrag && current.point) current.dragPoint = { ...current.point };
     turn.waits.add(cancel);
     try {
       let moved;
@@ -3193,7 +3760,7 @@ function createComputerControl({
           if (await driver.button(button, true, canSend) === false) {
             buttonPending = false;
             if (!validRegion()) errors.push(STALE_REGION);
-            else if (active()) errors.push("The driver declined the button press.");
+            else if (active() && !errors.length) errors.push("The driver declined the button press.");
             break;
           }
           sent += 1;
@@ -3225,7 +3792,7 @@ function createComputerControl({
         }
         // Check the pixel again before the second and third press of a multi-click,
         // and before each later step of a close-up scroll.
-        const nextPress = (type !== "scroll" || closeUpNavigation) && sent < total && !errors.length;
+        const nextPress = (type !== "scroll" || closeUpNavigation || batch) && sent < total && !errors.length;
         await samplePointer(nextPress ? "press" : "");
       }
       if (active() && !errors.length) return null;
@@ -3244,7 +3811,7 @@ function createComputerControl({
       return { moved, targetChanged, interrupted: !active(), stopped: [stopped, ...errors].join(" ") };
     } finally {
       targetWatch?.stop();
-      if (action.path) current.dragPoint = null;
+      if (trackDrag) current.dragPoint = null;
       turn.waits.delete(cancel);
       restoreBar?.();
     }
@@ -3264,7 +3831,7 @@ function createComputerControl({
     let open = true;
     let grace;
     const moved = (list) => {
-      const target = keyTarget(list, current.point);
+      const target = keyTarget(list, current.point, turn.driver?.kind);
       return Boolean(deniedKind(target)) || (target?.id ?? null) !== (gated?.id ?? null);
     };
     current.holding = true;
@@ -3762,7 +4329,7 @@ function createComputerControl({
     const area = Object.hasOwn(PLACES, action.place) ? PLACES[action.place] : null;
     if (!area) return refuse(`Give place as one of ${Object.keys(PLACES).join(", ")}.`);
     if (typeof driver.placeDesktopWindow !== "function") {
-      return refuse("Placing windows needs KDE. In a KDE app view, drag the window's title bar or an edge instead.");
+      return refuse("Placing windows needs KDE Plasma. Drag the window's title bar or an edge instead.");
     }
     if (handleKind(current, action.window) !== "kde") return refuse("Give window as a handle from desktopWindows.");
     async function find() {
@@ -3843,7 +4410,7 @@ function createComputerControl({
   async function heldControls(turn, request, raw) {
     const { current, driver } = turn;
     if (typeof driver.moveBy !== "function" || typeof driver.watchInput !== "function" || typeof driver.press !== "function") {
-      throw new Error("Held controls work in apps on X11 and XWayland, not in a KDE app view.");
+      throw new Error("Held controls work in apps on X11, XWayland and Windows, not in a KDE app view or on macOS.");
     }
     if (raw.release === true) {
       const running = current.held?.runner.running;
@@ -3865,7 +4432,7 @@ function createComputerControl({
     if (!checkPointer(turn, await readPointer(turn))) return interrupted(turn, {});
     let windows = await readWindows(turn);
     if (!windows || !turn.active() || current.paused) return interrupted(turn, {});
-    const focused = keyTarget(windows, current.point);
+    const focused = keyTarget(windows, current.point, turn.driver?.kind);
     if (turn.pinned && !sameWindow(permittedFocus(windows), turn.pinned)) {
       return { result: { done: 0, stopped: "The selected window doesn't have focus. Bring it forward with open_app and its window handle first." }, skipObservation: true };
     }
@@ -3897,7 +4464,7 @@ function createComputerControl({
     const gated = { type: "key", keys: keys.join("+"), during: [], intent: raw.intent };
     // Each combination on its own is refused before the gate can ask anything about it.
     const switcher = heldRefusal(keys)
-      || heldComboRefusal(keys, turn.firefox || keyTarget(windows, current.point), turn.driver?.target?.dialog);
+      || heldComboRefusal(keys, turn.firefox || keyTarget(windows, current.point, turn.driver?.kind), turn.driver?.target?.dialog);
     const gate = switcher ? { refusal: switcher } : await gateAction(turn, gated, windows);
     if (!turn.active()) return interrupted(turn, {});
     let refusal = gate.refusal;
@@ -3948,7 +4515,7 @@ function createComputerControl({
         if (!live()) return "";
         if (!list) return "Rem couldn't read the windows, so it let go of everything. Observe the screen before going on.";
         latest = list;
-        const now = keyTarget(list, current.point);
+        const now = keyTarget(list, current.point, turn.driver?.kind);
         if (deniedKind(now) || !sameWindow(now, target)) {
           const kind = deniedKind(now);
           return `Focus moved to ${kind ? KIND_NAMES[kind] : now ? appLabel(now) : "the desktop"}, so Rem let go of everything. Observe the screen before going on.`;
@@ -4023,7 +4590,7 @@ function createComputerControl({
           const list = await readWindows(leaseTurn);
           if (!list || !live()) return "";
           latest = list;
-          const now = keyTarget(list, current.point);
+          const now = keyTarget(list, current.point, turn.driver?.kind);
           if (deniedKind(now) || !sameWindow(now, target)) {
             const kind = deniedKind(now);
             return `Focus moved to ${kind ? KIND_NAMES[kind] : now ? appLabel(now) : "the desktop"}, so Rem let go of everything. Observe the screen before going on.`;
@@ -4103,7 +4670,18 @@ function createComputerControl({
     return { result: { done: 1, held: summary, ...(ending ? { stopped: ending } : {}) }, ...extra };
   }
 
+  // A key action's keyboard watch starts before its last focus check. Make sure no
+  // early exit from the batch leaves it running.
   async function act(turn, request) {
+    try {
+      return await actBatch(turn, request);
+    } finally {
+      turn.keyGuard?.stop();
+      turn.keyGuard = null;
+    }
+  }
+
+  async function actBatch(turn, request) {
     const { driver } = turn;
     const { current } = turn;
     const actions = Array.isArray(request.actions) ? request.actions : [];
@@ -4132,7 +4710,7 @@ function createComputerControl({
       if (!turn.active()) return interrupted(turn, {});
     }
     // Input changes the screen, so drawings of the old screen go first. Waiting alone keeps them.
-    if (actions.some(item => item?.type !== "wait")) await overlay?.clearDrawings?.();
+    if (actions.some(item => item?.type !== "wait")) await clearDrawings();
     if (actions.some(item => item?.type === "open_app")) {
       if (actions.length !== 1 || request.browser || request.window !== undefined) throw new Error("Use open_app by itself, then check the window.");
       return openApp(turn, actions[0]);
@@ -4174,6 +4752,7 @@ function createComputerControl({
       return heldControls(turn, request, { ...actions[0] });
     }
     if (request.regionRef !== undefined) throw new Error("Put regionRef on the click, drag, move or scroll action.");
+    if (request.sameWindow !== undefined && typeof request.sameWindow !== "boolean") throw new Error("Use true or false for sameWindow.");
     const screen = await readScreen(turn);
     if (!screen) return interrupted(turn, {});
     // Reject invalid regions before input. Observe maps the region again in case the screen changed.
@@ -4213,7 +4792,16 @@ function createComputerControl({
       if (checkBeforeInput || !current.point) {
         if (!checkPointer(turn, await readPointer(turn))) return interrupted(turn, { done });
         // A lost acknowledgement doesn't tell us whether the button is up.
-        // X11's pointer query reports the first five buttons only.
+        // X11's pointer query reports the first five buttons only. macOS's, Windows' and
+        // KDE's pointer reads report none, so the release goes out again, which their
+        // drivers confirm or refuse; releasing a button that is already up changes nothing.
+        if (unconfirmedRelease && current.point.buttons === undefined) {
+          const released = await readForTurn(turn, async () => (await driver.button(unconfirmedRelease, false)) !== false, WATCH_MS)
+            .catch(() => false);
+          if (!turn.active() || current.paused) return interrupted(turn, { done });
+          if (!released) return { result: { done, stopped: "Rem can't confirm the mouse button is up. No input was sent." }, skipObservation: true };
+          unconfirmedRelease = 0;
+        }
         if (unconfirmedRelease) {
           if (unconfirmedRelease > 5 || current.point.buttons !== 0) {
             const stopped = unconfirmedRelease > 5
@@ -4233,7 +4821,7 @@ function createComputerControl({
       const titleDeadline = titleWait ? now() + waitMs : undefined;
       let windows;
       try {
-        windows = await readWindows(turn, titleWait ? waitMs : undefined);
+        windows = await readWindows(turn, titleWait ? waitMs : undefined, navigatesCloseUp(action) ? WITH_POPUPS : undefined);
       } catch (error) {
         // An unreadable initial window list still rejects the request before input.
         if (!done) throw error;
@@ -4283,9 +4871,11 @@ function createComputerControl({
       // A dialog can open between the last poll and the next input.
       if (focusChanged?.(windows)) return { result: { done, focusChanged: true } };
       focusChanged = null;
-      if (focusedTargetChanged(turn, action.regionRef, windows, action)) {
+      if (request.sameWindow && !done) turn.batchWindow = permittedFocus(windows);
+      const targetError = targetRefusal(turn, windows, action);
+      if (targetError) {
         log.write({ event: "refused", action: action.type });
-        return { result: { done, stopped: STALE_REGION, targetChanged: true } };
+        return { result: { done, stopped: targetError, targetChanged: true } };
       }
       const gate = await gateAction(turn, action, windows);
       if (!turn.active()) return interrupted(turn, { done });
@@ -4296,8 +4886,7 @@ function createComputerControl({
           return windowScanFailure(turn, done, action.type, error);
         }
         if (!windows || !turn.active() || current.paused) return interrupted(turn, { done });
-        const reason = focusedTargetChanged(turn, action.regionRef, windows, action)
-          ? STALE_REGION : pointerRefusal(action, gate.touched, windows, { afterApproval: true });
+        const reason = targetRefusal(turn, windows, action) || pointerRefusal(action, gate.touched, windows, { afterApproval: true });
         if (reason) {
           if (!pending.size) show(`Target changed. Rem skipped the ${pointerName(action.type)}.`);
           log.write({ event: "refused", action: action.type });
@@ -4309,7 +4898,7 @@ function createComputerControl({
       // Rem's ctrl+c or ctrl+x replaces what it remembered. The clipboard's owner is read
       // before the focus check, so nothing new comes between that check and the keys.
       let copy = null;
-      if (!refusal && copiesToClipboard(action)) {
+      if (!refusal && copiesToClipboard(policyAction(action, turn.driver?.kind))) {
         copy = { previous: current.copiedOwner };
         current.copiedOwner = null;
         copy.before = await readClipboardOwner(turn);
@@ -4321,7 +4910,11 @@ function createComputerControl({
             refusal = await activateFirefox(turn);
             if (!turn.active() || current.paused) return interrupted(turn, { done });
           }
-          if (!refusal) refusal = await focusRefusal(turn, gate.target);
+          if (!refusal) {
+            if (action.type === "key") turn.keyGuard = watchKeyboard(turn);
+            refusal = await focusRefusal(turn, gate.target);
+            if (!refusal && turn.keyGuard?.changed()) refusal = BATCH_TARGET_CHANGED;
+          }
         } catch (error) {
           return windowScanFailure(turn, done, action.type, error);
         }
@@ -4339,7 +4932,12 @@ function createComputerControl({
         refusal = heldPointerRefusal(windows, current.point, gate.target);
       }
       if (!turn.active()) return interrupted(turn, { done });
-      if (refusal) { stopped = refusal; log.write({ event: "refused", action: action.type }); break; }
+      if (refusal) {
+        log.write({ event: "refused", action: action.type });
+        if (turn.batchWindow && !gate.refusal) return { result: { done, stopped: refusal, targetChanged: true } };
+        stopped = refusal;
+        break;
+      }
       if (current.paused) { stopped = "The user paused Rem before this action."; break; }
       turn.actionStatus = action.intent ? `Rem: ${screenText(action.intent).slice(0, 120)}` : "Rem is using your computer.";
       show(turn.actionStatus, { turn });
@@ -4347,7 +4945,7 @@ function createComputerControl({
       let titleMatched = false;
       if (action.type === "wait") {
         let focusId;
-        let titleId;
+        let titleWindow;
         let lostTitleTarget = false;
         let checkWindows;
         if (action.until === "focus_changed") {
@@ -4363,8 +4961,7 @@ function createComputerControl({
           // Don't follow a replacement opened by the previous action. Even a
           // stable active window ID requires a fresh title and permission check.
           const original = permittedFocus(beforeInput ?? windows);
-          const initial = permittedFocus(windows);
-          if (initial?.focusedByManager && driver.focusedWindow) titleId = initial.id;
+          titleWindow = permittedFocus(windows);
           checkWindows = (list, complete = true) => {
             const at = now();
             if (at > titleDeadline) return "timeout";
@@ -4387,7 +4984,7 @@ function createComputerControl({
           const remaining = titleWait ? titleDeadline - now() : waitMs;
           try {
             waitResult = titleWait && remaining <= 0 ? "timeout"
-              : await waitFor(turn, remaining, { checkWindows, focusId, titleId, last });
+              : await waitFor(turn, remaining, { checkWindows, focusId, titleWindow, last });
           } catch (error) {
             return windowScanFailure(turn, done, action.type, error);
           }
@@ -4406,10 +5003,11 @@ function createComputerControl({
         if (typed.stopped) {
           if (session === current) {
             if (typed.sent) current.steps += 1;
-            log.write({ event: "refused", action: action.type });
+            log.write({ event: typed.completed ? "action" : "refused", action: action.type });
           }
           stopped = typed.stopped;
           if (typed.paused) return { result: { done, stopped, paused: true } };
+          if (typed.targetChanged) return { result: { done: typed.completed ? done + 1 : done, stopped, targetChanged: true } };
           break;
         }
       } else if (action.type === "key") {
@@ -4440,8 +5038,13 @@ function createComputerControl({
             current.acting = true;
           }
         };
+        // A sameWindow batch watches the window through each press.
+        const guard = turn.keyGuard ?? watchKeyboard(turn);
+        turn.keyGuard = guard;
+        // Set once the presses end, however they end.
+        let keyTargetChanged;
         // The Esc shortcut would swallow Rem's own Esc, so it steps aside for it.
-        const press = () => driver.keys(keys, turn.active, hold);
+        const press = () => driver.keys(keys, guard.active, hold, guard.confirmFocus);
         const pauseEscape = shortcuts && /(^|\+)\s*esc(ape)?\s*$/i.test(keys);
         let pressed = 0;
         let repeatRefusal = "";
@@ -4457,7 +5060,7 @@ function createComputerControl({
                 if (session === current) current.steps += 1;
                 return windowScanFailure(turn, done, action.type, error);
               }
-              if (repeatRefusal || !turn.active() || current.paused) break;
+              if (repeatRefusal || !turn.active() || current.paused || guard.changed()) break;
             }
             current.acting = true;
             let sent;
@@ -4475,6 +5078,17 @@ function createComputerControl({
           stopped = rejectedAction(done, action.type, error);
           log.write({ event: "refused", action: action.type });
           break;
+        } finally {
+          keyTargetChanged = guard.changed();
+          guard.stop();
+          turn.keyGuard = null;
+        }
+        if (keyTargetChanged && turn.active() && !current.paused) {
+          const complete = pressed === times;
+          if (pressed && session === current) current.steps += 1;
+          log.write({ event: complete ? "action" : "refused", action: action.type });
+          const progress = pressed && !complete ? `Rem pressed ${screenText(keys)} ${pressed} of ${times} times. ` : "";
+          return { result: { done: complete ? done + 1 : done, stopped: `${progress}${BATCH_TARGET_CHANGED}`, targetChanged: true } };
         }
         if (copy && pressed) await rememberCopy(turn, copy.before, copy.previous);
         if (pressed) idleSince = now();
@@ -4714,7 +5328,7 @@ function createComputerControl({
       if (finished && working?.id === finished && working.setback && !working.retried && working.text === working.takenText) {
         working.retried = true;
         log.write({ event: "retry", reason: "setback" });
-        return { result: { instruction: { id: working.id, text: working.text }, waiting: queue.waiting, finished: false,
+        return { observeAfter: true, result: { instruction: { id: working.id, text: working.text }, waiting: queue.waiting, finished: false,
           note: TRY_ANOTHER_WAY } };
       }
       const outcome = finished ? queue.finish(finished) : "";
@@ -4729,15 +5343,13 @@ function createComputerControl({
       // and Rem checks it.
       const wait = Number.isFinite(request.wait) ? Math.min(MAX_NEXT_WAIT_MS, Math.max(0, request.wait * 1000)) : 0;
       const goal = voice.goal;
-      let waited = 0;
       const full = (voice.turnCalls ?? 0) >= MAX_OPEN_TURN_CALLS;
       if (!next && wait && full) log.write({ event: "next-wait", ms: 0, outcome: "turn-full" });
       if (!next && wait && !full && !(goal && !queue.view().instructions.some(item => item.text === goal.text))) {
         const since = now();
         next = await nextInstruction(turn, wait);
-        waited = Math.round(now() - since);
         if (!turn.live() || !voice) return interrupted(turn, {});
-        log.write({ event: "next-wait", ms: waited, outcome: next ? "instruction" : "empty" });
+        log.write({ event: "next-wait", ms: Math.round(now() - since), outcome: next ? "instruction" : "empty" });
       }
       if (!next) return { result: { empty: true, note: QUEUE_EMPTY } };
       voice.takenAt = now();
@@ -4749,9 +5361,11 @@ function createComputerControl({
         notes.push("Call computer_next with finished set to its id when it is done.");
       }
       const { id, text } = next.item;
+      if (!next.again || steered || outcome === "changed") tell(voice.owner, "instruction", { text });
       const result = { instruction: { id, text }, waiting: queue.waiting, ...(notes.length ? { note: notes.join(" ") } : {}) };
-      // After a wait the screen may have changed: the reply brings a fresh look.
-      return waited ? { result, observeAfter: true } : { result };
+      // The instruction comes with a fresh look at the screen, so Rem's next step can act
+      // instead of asking to see it. One Rem already has, unchanged, needs none.
+      return { result, observeAfter: !next.again || Boolean(steered) || outcome === "changed" };
     }
     const steered = queue.takeSteer();
     if (steered) {
@@ -4763,6 +5377,52 @@ function createComputerControl({
     if (!item && action === "act") return { result: { done: 0, stopped: TAKE_FIRST } };
     if (item && !await reviewInstruction(turn, item)) return interrupted(turn, {});
     return null;
+  }
+
+  // [taken], computer_next's reply, with what computer_observe would show now and the
+  // installed apps the instruction names. The picture is left out when Rem's last one still
+  // shows the screen (imageUnchanged), as right after its own last action. Rem took the
+  // instruction either way: a look that fails is reported beside it.
+  async function lookFor(turn, taken, onDelivered) {
+    const { current } = turn;
+    // Stop or the end of the turn ends it all; a correction leaves Rem the instruction.
+    const cut = () => ({ result: { ...interrupted(turn, {}).result, ...(turn.live() ? taken : {}) } });
+    try {
+      // A KDE app view Rem has open stays open, since the next step is often in the same app
+      // and opening it again can bring back KDE's sharing prompt.
+      const view = current.native && !current.native.closed && current.native.grant === turn.imageKey ? current.native : null;
+      if (view) await view.reframe?.().catch(() => null);
+      else if (driver.wayland && !current.paused) await selectView(turn, { action: "observe" });
+      if (!turn.active()) return cut();
+      const reply = await runRequest(turn, { action: "observe", imageOnChange: true }, onDelivered);
+      if (!turn.active()) return cut();
+      const named = apps.named?.(taken.instruction.text) ?? [];
+      const note = [taken.note, reply.result.note].filter(Boolean).join(" ");
+      return { ...reply, result: {
+        ...reply.result, ...(named.length ? { installedApps: appRows(named) } : {}), ...taken, ...(note ? { note } : {}),
+      } };
+    } catch (error) {
+      if (!turn.active()) return cut();
+      return { result: { ...taken, observationError: screenText(error?.message ?? error) || "Could not observe the screen.",
+        message: "Call computer_observe to see the screen before acting." } };
+    }
+  }
+
+  function appRows(found) {
+    return found.map(({ id, name }) => ({ id: screenText(id), name: screenText(name) }));
+  }
+
+  // One view at a time: chooses the display for an observe or a batch (selectDisplay).
+  async function selectView(turn, request) {
+    const { current } = turn;
+    const switching = current.native || request.waylandApp;
+    const anotherRequest = Array.from(current.requests).some(other => other !== turn);
+    if (current.selecting || (request.action === "observe" && switching && anotherRequest)) {
+      throw new Error("The current Computer request must finish before switching views.");
+    }
+    current.selecting = true;
+    try { await selectDisplay(turn, request); }
+    finally { current.selecting = false; }
   }
 
   // Direct callers receive the reply on return. The loopback service defers
@@ -4828,16 +5488,11 @@ function createComputerControl({
         action = "observe";
         resumed = true;
       }
-      let taken = null;
       if (voice?.owner === owner) {
         voice.turnCalls = (voice.turnCalls ?? 0) + 1;
         const reply = await voiceRequest(turn, action, request);
-        if (reply?.observeAfter) {
-          // computer_next waited: the instruction comes with a fresh look at the screen.
-          taken = reply.result;
-          request = { agent: request.agent, label: request.label, action: "observe" };
-          action = "observe";
-        } else if (reply) return reply;
+        if (reply?.observeAfter) return await lookFor(turn, reply.result, onDelivered);
+        if (reply) return { result: reply.result };
         if (action === "act" && voice?.needsView) throw new Error("Observe the screen again before acting on the correction.");
       }
       if (action === "act" && request.ifState !== undefined) {
@@ -4855,6 +5510,9 @@ function createComputerControl({
         // Never queue input across a Stop.
         if (current.activeBatch) return { result: { done: 0, stopped: "Rem is still running the previous batch. No new input was sent." } };
         current.activeBatch = turn;
+        // Held controls alone may go on through a soft hold (softHoldAllows); any other
+        // batch stops at the next action when the user says a weak word (holdInput).
+        turn.heldOnly = Array.isArray(request.actions) && request.actions.length === 1 && request.actions[0]?.type === "held_controls";
         if (Array.isArray(request.actions) && !current.paused) {
           const check = actionWarning(request.actions, current.typed.get(turn.imageKey) || "");
           const warning = check.reason || current.screenWarning;
@@ -4865,19 +5523,14 @@ function createComputerControl({
       }
       if (request.waylandApp !== undefined && !driver.wayland) throw new Error("KDE app control is unavailable on this display.");
       if (["observe", "act"].includes(action) && !current.paused && driver.wayland) {
-        const switching = current.native || request.waylandApp;
-        const anotherRequest = Array.from(current.requests).some(other => other !== turn);
-        if (current.selecting || (action === "observe" && switching && anotherRequest)) {
-          throw new Error("The current Computer request must finish before switching views.");
-        }
-        current.selecting = true;
-        try { await selectDisplay(turn, request); }
-        finally { current.selecting = false; }
+        await selectView(turn, request);
         if (!turn.active() || current.paused) return interrupted(turn, {});
       }
       const reply = await runRequest(turn, request, onDelivered);
-      if (taken && reply?.result) reply.result = { ...reply.result, ...taken };
-      if (action === "act") noteSetback(turn, owner, reply?.result);
+      if (action === "act") {
+        noteSetback(turn, owner, reply?.result);
+        if (typeof reply?.result?.stopped === "string" && reply.result.stopped) tell(owner, "problem", { text: reply.result.stopped.slice(0, 600) });
+      }
       // The phrase trace: from taking an instruction to its first input.
       if (action === "act" && voice?.owner === owner && voice.takenAt && !voice.firstInputLogged && reply?.result?.done > 0) {
         voice.firstInputLogged = true;
@@ -4886,7 +5539,10 @@ function createComputerControl({
       if (resumed && reply?.result && turn.active()) reply.result = { ...reply.result, done: 0, resumed: true, message: RESUMED_MESSAGE };
       return reply;
     } catch (error) {
-      if (action === "act") noteSetback(turn, owner, null, error);
+      if (action === "act") {
+        noteSetback(turn, owner, null, error);
+        tell(owner, "problem", { text: screenText(error?.message) });
+      }
       throw error;
     } finally {
       if (current.activeBatch === turn) current.activeBatch = null;
@@ -5012,34 +5668,96 @@ function createComputerControl({
     }
   }
 
+  function clearDrawings() {
+    drawingWatch = null;
+    return overlay?.clearDrawings?.();
+  }
+
+  // Drawings and marks look like part of the screen, so they mustn't stand in for what
+  // Raticode, a password prompt or another protected window says. Returns why not, or "".
+  async function drawingRefusal(turn, windows, items, { mark = false } = {}) {
+    // A single mark may show what a plain question is about.
+    if ([...pending.values()].some((item) => !mark || item.kind !== "question" || item.firstUse || item.warning)) return "The user is answering a question or request, so nothing was drawn. Wait for their answer first.";
+    const desktop = driver.desktopWindows ? await readDesktopWindows(turn).catch(() => null) : null;
+    if (promptOpen(windows, desktop?.windows)) return PROMPT_OPEN;
+    const visible = withoutOverlay(windows);
+    for (const item of items) {
+      const spots = [{ x: item.x + (item.width || 0) / 2, y: item.y + (item.height || 0) / 2 }];
+      if (item.fromX !== undefined) spots.push({ x: item.fromX, y: item.fromY });
+      const kind = spots.map(({ x, y }) => deniedKind(windowAt(visible, x, y))).find(Boolean);
+      if (kind) return `Rem doesn't draw or point on ${KIND_NAMES[kind]}, so nothing was drawn. Tell the user in words instead.`;
+    }
+    return "";
+  }
+
+  function withoutOverlay(windows) {
+    const overlays = overlayWindows();
+    return windows.filter((window) => !overlays.has(window.id));
+  }
+
+  // What drawings must leave alone, in the same native pixels as the drawings.
+  function protectedAreas(windows, origin) {
+    return visibleAreas(withoutOverlay(windows), (window) => Boolean(deniedKind(window)))
+      .map((area) => ({ ...area, x: area.x + (origin?.x || 0), y: area.y + (origin?.y || 0) }));
+  }
+
+  // Drawings can stay up for two minutes. A password prompt that opens meanwhile clears
+  // them, and a protected window that opens or moves under them is left clear.
+  function watchDrawings(view, ms) {
+    const watch = { until: now() + ms };
+    drawingWatch = watch;
+    const current = () => drawingWatch === watch && now() < watch.until;
+    const check = async () => {
+      if (!current()) return;
+      const [windows, desktop] = await Promise.allSettled([
+        view.windows(GUARD_POPUPS).then(annotateListed),
+        driver.desktopWindows?.().then((list) => annotate(list.windows, { requireExecutable: true })),
+      ]);
+      if (!current()) return;
+      if (promptOpen(windows.value, desktop.value)) {
+        log.write({ event: "draw", cleared: true });
+        return void clearDrawings();
+      }
+      if (windows.value) overlay?.keepClear?.(protectedAreas(windows.value, view.origin));
+      schedule();
+    };
+    const schedule = () => { setTimeout(() => void check(), DRAWING_WATCH_MS).unref?.(); };
+    schedule();
+  }
+
   // computer_point's annotations: arrows, boxes, circles, a spotlight, steps and
   // callouts on click-through windows. Drawing sends no input. A new drawing or
   // mark replaces the last one; input, Stop and the end of the turn clear it.
   async function draw(turn, { clear, annotations, seconds }) {
     if (clear) {
-      await overlay?.clearDrawings?.();
+      await clearDrawings();
       log.write({ event: "draw", cleared: true });
       return { result: { cleared: true } };
     }
     const { driver } = turn;
     const screen = await readScreen(turn);
     if (!screen || !turn.active()) return interrupted(turn, {});
-    let windows;
-    if (annotations.some((item) => currentRegion(turn, item?.regionRef)?.focus)) {
-      windows = await readWindows(turn);
-      if (!windows || !turn.active()) return interrupted(turn, {});
-    }
+    const windows = await readWindows(turn);
+    if (!windows || !turn.active()) return interrupted(turn, {});
+    const focused = annotations.some((item) => currentRegion(turn, item?.regionRef)?.focus);
     const items = normalizeAnnotations(annotations, {
       point: (x, y, regionRef) => requestedPoint(turn, screen, { regionRef, x, y }),
       corner: (x, y, regionRef) => drawingCorner(turn, screen, { regionRef, x, y }),
       scale: (regionRef) => drawingScale(turn, screen, regionRef),
       text: screenText,
     });
-    if (windows && (screen.version !== driver.screenVersion
+    if (focused && (screen.version !== driver.screenVersion
       || items.some((item, i) => focusedTargetChanged(turn, annotations[i].regionRef, windows, item)))) {
       return observe(turn, { screenshot: false }, { shown: false, targetChanged: true, stopped: STALE_REGION });
     }
-    overlay?.draw?.(items, { seconds, origin: driver.origin || null });
+    const refusal = await drawingRefusal(turn, windows, items);
+    if (!turn.active()) return interrupted(turn, {});
+    if (refusal) {
+      log.write({ event: "refused", action: "draw" });
+      return { result: { shown: false, stopped: refusal } };
+    }
+    overlay?.draw?.(items, { seconds, origin: driver.origin || null, keepClear: protectedAreas(windows, driver.origin) });
+    watchDrawings(driver, seconds * 1000);
     const labels = items.map((item) => item.label).filter(Boolean);
     show(labels.length === 1 ? `Rem: ${labels[0]}` : "Rem is drawing on your screen.");
     log.write({ event: "draw", count: items.length });
@@ -5051,6 +5769,9 @@ function createComputerControl({
     const { current } = turn;
     const { action } = request;
     if (action === "observe" || action === "act") {
+      if (request.focusedDetails !== undefined && typeof request.focusedDetails !== "boolean") {
+        throw new Error("Use true or false for focusedDetails.");
+      }
       if (request.focusedWindow !== undefined && typeof request.focusedWindow !== "boolean") {
         throw new Error("Use true or false for focusedWindow.");
       }
@@ -5075,7 +5796,7 @@ function createComputerControl({
         if (outcome.result.appRequest === "launch" && turn.active() && !current.paused) outcome = await afterLaunch(turn, request, outcome);
         if (!turn.active() || outcome.result.paused) return outcome;
         if (request.screenshot === false && outcome.frames) return outcome;
-        const needsDetails = outcome.result.appRequest || request.windowDetails === true || outcome.result.focusChanged || outcome.result.targetChanged || turn.titleScan;
+        const needsDetails = outcome.result.appRequest || request.windowDetails === true || request.focusedDetails || outcome.result.focusChanged || outcome.result.targetChanged || turn.titleScan;
         if (request.screenshot === false && !driver.controls && !needsDetails) return outcome;
       }
       let observation;
@@ -5122,9 +5843,7 @@ function createComputerControl({
         if (warning) current.screenWarning ||= warning;
       }
       if (request.findApp && turn.active()) {
-        reply.result.installedApps = apps.find(request.findApp).slice(0, 40).map(({ id, name }) => ({
-          id: screenText(id), name: screenText(name),
-        }));
+        reply.result.installedApps = appRows(apps.find(request.findApp).slice(0, 40));
       }
       if (action === "observe" && turn.active() && !current.paused && !pending.size) show("Rem is looking at your screen.");
       if (metadata || (voice?.needsView && action === "observe")) onDelivered(() => {
@@ -5143,22 +5862,26 @@ function createComputerControl({
     if (points.length) {
       const screen = await readScreen(turn);
       if (!screen || !turn.active()) return interrupted(turn, {});
-      let windows;
-      if (points.some((point) => currentRegion(turn, point?.regionRef)?.focus)) {
-        windows = await readWindows(turn);
-        if (!windows || !turn.active()) return interrupted(turn, {});
-      }
+      const windows = await readWindows(turn);
+      if (!windows || !turn.active()) return interrupted(turn, {});
+      const focused = points.some((point) => currentRegion(turn, point?.regionRef)?.focus);
       marks = points.map((point) => teachingMark(turn, screen, point, points.length === 2));
-      if (windows && (screen.version !== driver.screenVersion
+      if (focused && (screen.version !== driver.screenVersion
         || marks.some((mark, i) => focusedTargetChanged(turn, points[i].regionRef, windows, mark)))) {
         return observe(turn, { screenshot: false }, { shown: false, targetChanged: true, stopped: STALE_REGION });
+      }
+      const refusal = await drawingRefusal(turn, windows, marks, { mark: true });
+      if (!turn.active()) return interrupted(turn, {});
+      if (refusal) {
+        log.write({ event: "refused", action });
+        return { result: { shown: false, stopped: refusal } };
       }
     }
     if (driver.origin) {
       for (const mark of marks) { mark.x += driver.origin.x; mark.y += driver.origin.y; }
     }
     if (action === "point") {
-      overlay?.clearDrawings?.();
+      void clearDrawings();
       overlay?.mark(marks.length === 2 ? marks : marks[0]);
       const label = marks.map((mark) => mark.label).join(" and ");
       if (marks.length === 2 && label.length > 40) show("Rem is pointing at two controls.");
@@ -5189,6 +5912,7 @@ function createComputerControl({
     log.write({ event: "answer", kind: item.kind, allowed: item.kind === "question" ? undefined : value === "allow", ...(fromRem ? { by: "rem" } : {}) });
     const { turn } = item;
     const { current } = turn;
+    tell(current.owner, item.kind === "question" ? "question" : "permission", { text: item.text, answer: value.slice(0, 300), by: fromRem ? "rem" : "user" });
     if (item.kind === "question") {
       if (STOP_ANSWER.test(value.trim())) return settle(id, value);
       // Rem's answer never gives control back: only the user ends their own takeover.
@@ -5220,6 +5944,7 @@ function createComputerControl({
     if ((session || voice)?.paused) voice?.queue.touch();
     if (!session && voice?.paused) {
       voice.paused = false;
+      tell(voice.owner, "resumed");
       show();
       return true;
     }
@@ -5227,6 +5952,7 @@ function createComputerControl({
     session.paused = false;
     session.point = null;
     session.userMotion = 0;
+    tell(session.owner, "resumed");
     show("Rem is using your computer.");
     for (const wake of [...(session.resumeWaiters || [])]) wake();
     return true;
@@ -5257,16 +5983,18 @@ function createComputerControl({
 
   // A spoken yes or no from live voice, or a choice's name: answers the first question or
   // approval on the bar, or gives control back after a takeover. Allowing a warning and the
-  // first permission choice need a click, so those come back as needsClick.
+  // first permission choice need a click, so those come back as needsClick, with clickOnly
+  // when no spoken answer counts at all.
   function spokenAnswer(reply, words) {
     const yes = reply === "yes";
     const no = reply === "no";
     const item = pending.values().next().value;
     if (item) {
-      if (item.firstUse) return { answered: "", needsClick: true };
+      if (item.firstUse) return { answered: "", needsClick: true, clickOnly: true };
       if (item.kind === "question") {
         const said = plainWords(words);
         const choice = (said && item.choices.find(label => plainWords(label) === said))
+          || choiceByPlace(said, item.choices)
           || (yes && item.choices.find(label => YES_CHOICE.test(label.trim())))
           || (no && item.choices.find(label => NO_CHOICE.test(label.trim())));
         return choice && answer(item.id, choice) ? { answered: choice } : { answered: "" };
@@ -5300,6 +6028,15 @@ function createComputerControl({
     const ready = phoneReady() || {};
     return {
       ...base,
+      // The bar's line about what it heard, for the phone's card.
+      heard: session || voice ? heardLine(session || voice) : "",
+      // What voice can't answer, so the phone doesn't ask for a spoken yes that won't count:
+      // "allow" for a warning, which can only be refused aloud, "any" for the first permission choice.
+      ...(base.approvals ? { approvals: base.approvals.map(shown => {
+        const item = pending.get(shown.id);
+        const click = item?.firstUse ? "any" : item?.warning ? "allow" : "";
+        return click ? { ...shown, click } : shown;
+      }) } : {}),
       version,
       session: voice?.id || session?.owner || "",
       queue: voice ? voice.queue.view().instructions.map(({ text, state }) => ({ text, state })) : [],
@@ -5308,6 +6045,9 @@ function createComputerControl({
       // Rem's answer in a thread it started with live voice off shows on the phone's card too.
       reply: voice?.reply || session?.reply || "",
       failed: Boolean(voice?.failed),
+      // Tells the same words said twice from words that are still showing.
+      replyNumber: replies,
+      ending: !session && !voice ? phoneEnding : null,
       voiceSource: voice ? voice.source : "",
       canStart: ready.canStart === true && !session && !voice,
       wakeWord: typeof ready.wakeWord === "string" ? ready.wakeWord.slice(0, 40) : "",
@@ -5423,12 +6163,14 @@ function createComputerControl({
 
   async function capturePreview(maxSide, quality) {
     if (typeof driver.capture !== "function" || typeof driver.windows !== "function") return { jpeg: "" };
-    const listed = await driver.windows();
-    if (!Array.isArray(listed)) return { jpeg: "" };
-    const windows = annotate(listed);
+    const before = await driver.windows(GUARD_POPUPS);
+    if (!Array.isArray(before)) return { jpeg: "" };
     const image = await driver.capture();
     if (!image?.data || !image.width || !image.height) return { jpeg: "" };
-    const restricted = windows.filter((window) => deniedKind(window));
+    // A protected window can open or move while the picture is taken: mask both places.
+    const after = await driver.windows(GUARD_POPUPS);
+    if (!Array.isArray(after)) return { jpeg: "" };
+    const restricted = [...annotateListed(before), ...annotateListed(after)].filter((window) => deniedKind(window));
     if (restricted.length) await blackOut(image, restricted, { x: 0, y: 0 });
     const side = Math.max(64, Math.min(LONG_SIDE, Number(maxSide) || PREVIEW_LONG_SIDE));
     const scale = Math.min(1, side / Math.max(image.width, image.height));
@@ -5458,6 +6200,7 @@ module.exports = {
   createComputerControl,
   deniedKind,
   fileDialogRefusal,
+  localPathRefusal,
   processNames,
   desktopShortcut,
   pasteKind,

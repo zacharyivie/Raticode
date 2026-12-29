@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import threading
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -71,6 +72,53 @@ def _inside(path: Path, place: Path) -> bool:
     return path == place or path.is_relative_to(place)
 
 
+def within_open_project(folder: str, roots: Iterable[str]) -> bool:
+    """Whether ``folder`` is one of the open projects' ``roots`` or a folder inside one.
+
+    Compares the paths as written, so it reads no files. ``task_folder_problem`` also
+    checks the folder on disk before a task may work in it.
+    """
+    path = Path(folder)
+    if not path.is_absolute() or ".." in path.parts:
+        return False
+    return any(_inside(path, Path(root)) for root in roots if root)
+
+
+def task_folder_problem(folder: str, roots: Iterable[str], *, data_dir: Path) -> str | None:
+    """Why a task can't work in ``folder`` with these projects open, or None when it can.
+
+    A folder inside an open project belongs to that project: the project's access already
+    covers it. The window lists only a repository's main folder, so a task in a subfolder
+    of it would otherwise lose its project whenever the window sends its list again. A
+    folder that isn't itself listed must be a real one, never a link that leads elsewhere,
+    and none of the places Rem refuses to open.
+    """
+    listed = list(roots)
+    if folder in listed:
+        return None
+    path = Path(folder)
+    if not os.path.lexists(path):
+        return f"This task's project folder no longer exists: {folder}"
+    if not within_open_project(folder, listed):
+        return (
+            f"This task's project folder isn't open in Raticode: {folder}. Open it with "
+            "File > Open Folder, or choose another project for the task."
+        )
+    if not path.is_dir() or str(path.resolve()) != folder:
+        return f"This task's project folder is a file or a link, not a real folder: {folder}"
+    reason = refusal(path, data_dir=data_dir)
+    return f"This task can't work in its project folder. {reason}" if reason else None
+
+
+def repository_folder(folder: str) -> str | None:
+    """The nearest folder at or above ``folder`` that holds a ``.git``, or None."""
+    path = Path(folder)
+    for place in (path, *path.parents):
+        if os.path.lexists(place / ".git"):
+            return str(place)
+    return None
+
+
 def refusal(path: Path, *, data_dir: Path, home: Path | None = None) -> str | None:
     """Why ``path`` (absolute, symlinks resolved) can't be a Rem project, or None."""
     from gofer.ui.rem_home import SENSITIVE_HOME
@@ -89,6 +137,12 @@ def refusal(path: Path, *, data_dir: Path, home: Path | None = None) -> str | No
                 "so Rem won't open it as an agent workspace. If you really want that, open it "
                 "yourself with File > Open Folder."
             )
+    # Names compare without case, since .GIT is the same folder on macOS and Windows.
+    if any(part.casefold() == ".git" for part in path.parts):
+        return (
+            f"{shown} is in a repository's .git folder, which holds Git's own records and "
+            "programs Git runs, not project files. Name the project folder instead."
+        )
     for item in SYSTEM_ROOTS:
         place = Path(item)
         if _inside(path, place):

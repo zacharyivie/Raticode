@@ -1,6 +1,6 @@
 """Recall finds its words through a trigram index, with exactly the scan's answers.
 
-``words_found`` read every message's text for every word on each reply. Once the
+``first_found`` read every message's text for every word on each reply. Once the
 trigram index over ``thread_message_text`` is filled, a rare word is looked up in it and
 confirmed with ``instr`` on the few messages it names; short and common words, and every
 word until an older store's index is filled, are still scanned.
@@ -145,10 +145,25 @@ def statements(db: sqlite3.Connection) -> Iterator[list[str]]:
         db.set_trace_callback(None)
 
 
+def scan(db: sqlite3.Connection, words: list[str]) -> dict[str, int | None]:
+    """``first_found`` the old way: every word looked for in every message."""
+    found = ", ".join("coalesce(max(instr(text, ?) > 0), 0)" for _ in words)
+    rows = db.execute(
+        f"SELECT thread, min(parsed), {found} FROM thread_message_text "
+        "WHERE thread IS NOT NULL GROUP BY thread",
+        words,
+    ).fetchall()
+    return {
+        row[0]: tuple(row[2:]).index(1) if row[1] else None
+        for row in rows
+        if any(row[2:]) or not row[1]
+    }
+
+
 def looked_up(db: sqlite3.Connection, words: list[str]) -> bool:
-    """Whether ``words_found`` asked the index rather than only scanning."""
+    """Whether ``first_found`` asked the index rather than only scanning."""
     with statements(db) as seen:
-        recall_store.words_found(db, words)
+        recall_store.first_found(db, words)
     # Lines starting "--" are FTS5's own statements, the vocabulary's among them.
     return any(" MATCH " in sql and not sql.startswith("--") for sql in seen)
 
@@ -173,7 +188,7 @@ def assert_same_as_scan(store: RemHomeStore) -> None:
     with store.read() as db:
         assert db.execute("SELECT count(*) FROM thread_message_text").fetchone()[0] >= 2000
         for words in WORDS:
-            assert recall_store.words_found(db, words) == recall_store.scan(db, words), words
+            assert recall_store.first_found(db, words) == scan(db, words), words
     with store.connect() as db:
         # The index matches the text table row for row.
         db.execute(
@@ -204,11 +219,11 @@ def test_the_index_finds_the_same_words_as_the_scan_before_and_after_edits(tmp_p
     fill_messages(store)
     with store.read() as db:
         assert recall_store.indexed(db)
-        found = recall_store.words_found(db, ["zephyr"])
-        # Threads holding it, threads without it, NULL's and the unparsed thread.
+        found = recall_store.first_found(db, ["zephyr"])
+        # Threads holding it, and the unparsed thread. Threads without it are left out.
         assert found["thread-04"] is None
-        assert {hits for hits in found.values() if hits} == {(0,), (1,)}
-        assert "None" in found
+        assert {at for at in found.values() if at is not None} == {0}
+        assert len(found) < 30
         # Rare and missing words of three or more letters are looked up; shorter ones
         # and those whose every trigram is in over a quarter of messages are scanned.
         assert looked_up(db, ["zephyr"]) and looked_up(db, ["fifty%off"])
@@ -228,9 +243,9 @@ def test_the_index_takes_a_tenth_of_the_scans_steps_for_a_rare_word(tmp_path: Pa
     fill_messages(store)
     with store.read() as db:
         words = ["zephyr"]
-        assert recall_store.words_found(db, words) == recall_store.scan(db, words)
-        indexed = steps(db, lambda: recall_store.words_found(db, words))
-        scanned = steps(db, lambda: recall_store.scan(db, words))
+        assert recall_store.first_found(db, words) == scan(db, words)
+        indexed = steps(db, lambda: recall_store.first_found(db, words))
+        scanned = steps(db, lambda: scan(db, words))
     assert indexed * 10 <= scanned, (indexed, scanned)
 
 
@@ -244,11 +259,11 @@ def test_an_older_store_scans_until_its_index_is_filled_in_batches(tmp_path: Pat
         assert not recall_store.filled(db)
         words = ["zephyr"]
         assert not looked_up(db, words)
-        assert recall_store.words_found(db, words) == recall_store.scan(db, words)
-        unfilled = steps(db, lambda: recall_store.words_found(db, words))
-        scanned = steps(db, lambda: recall_store.scan(db, words))
-    # The scan, plus reading how far the fill got.
-    assert scanned <= unfilled <= scanned + 50
+        assert recall_store.first_found(db, words) == scan(db, words)
+        unfilled = steps(db, lambda: recall_store.first_found(db, words))
+        scanned = steps(db, lambda: scan(db, words))
+    # Every message is read, not a few.
+    assert unfilled * 2 > scanned
     batches = 0
     while True:
         finished, held = recall_store.index(store, 500)
@@ -266,8 +281,8 @@ def test_an_older_store_scans_until_its_index_is_filled_in_batches(tmp_path: Pat
     with store.read() as db:
         assert recall_store.filled(db)
         assert looked_up(db, words)
-        indexed = steps(db, lambda: recall_store.words_found(db, words))
-        scanned = steps(db, lambda: recall_store.scan(db, words))
+        indexed = steps(db, lambda: recall_store.first_found(db, words))
+        scanned = steps(db, lambda: scan(db, words))
     assert indexed * 10 <= scanned, (indexed, scanned)
     assert_same_as_scan(store)
     edit_messages(store, seed=4)

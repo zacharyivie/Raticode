@@ -39,8 +39,8 @@ REGISTRY_FILE = "workspace-registry.json"
 REGISTRY_LOCK_FILE = "workspace-registry.lock"
 # Request handlers look workflows up many times a second, and reading and
 # validating the registry takes about 11 ms with 80 workflows. A parsed copy is
-# reused while the file is unchanged, for at most this long, so a workspace moved
-# on disk is still noticed (see _read_registry).
+# reused while the file is unchanged. After this long the next read also checks
+# whether a workspace moved on disk (see _read_registry).
 REGISTRY_CACHE_SECONDS = 2.0
 _registry_cache: dict[Path, tuple[tuple[int, int, int], float, dict[str, Any]]] = {}
 _registry_cache_lock = threading.Lock()
@@ -590,19 +590,20 @@ def _read_registry(registry_dir: Path) -> dict[str, Any]:
         return _empty_registry()
     with _registry_cache_lock:
         cached = _registry_cache.get(path)
-    if cached and cached[0] == stamp and time.monotonic() - cached[1] < REGISTRY_CACHE_SECONDS:
-        # Callers may change the document before saving it, so each gets its own copy.
-        return copy.deepcopy(cached[2])
-    document = _load_registry(registry_dir, path)
-    stamp = _registry_stamp(path)
-    if stamp is not None:
-        with _registry_cache_lock:
-            _registry_cache[path] = (stamp, time.monotonic(), copy.deepcopy(document))
+    unchanged = cached is not None and cached[0] == stamp
+    # Callers may change the document before saving it, so each gets its own copy.
+    document = copy.deepcopy(cached[2]) if cached and unchanged else _parse_registry(path)
+    if cached and unchanged and time.monotonic() - cached[1] < REGISTRY_CACHE_SECONDS:
+        return document
+    # A workspace can move on disk while the registry file stays the same.
+    document = _with_moved_paths(registry_dir, document)
+    # Kept under the stamp from before the read: a save meanwhile shows on the next one.
+    with _registry_cache_lock:
+        _registry_cache[path] = (stamp, time.monotonic(), copy.deepcopy(document))
     return document
 
 
-def _load_registry(registry_dir: Path, path: Path) -> dict[str, Any]:
-    document = _parse_registry(path)
+def _with_moved_paths(registry_dir: Path, document: dict[str, Any]) -> dict[str, Any]:
     if not _migrate_legacy_paths(document):
         return document
     # Save the moved paths from a fresh read under the lock, so a registration
@@ -628,8 +629,14 @@ def _migrate_legacy_paths(document: dict[str, Any]) -> bool:
     A project may already have renamed its workspace on disk. Its IDs and creation
     times are kept. A legacy workflow.rad entrypoint is renamed to workflow.rattish.
     """
-    previous = canonical_json_bytes(document)
+    moved = False
     for item in document["workflows"]:
+        before = (item["workflow_root"], item["entrypoint"])
+        if not before[1].lower().endswith(".rad") and not any(
+            directory in before[0].lower() for directory in LEGACY_WORKSPACE_DIRECTORIES
+        ):
+            # Not named the old way: no path to build or look up on disk.
+            continue
         project = Path(item["project_root"])
         for directory in LEGACY_WORKSPACE_DIRECTORIES:
             old_root = project / directory
@@ -647,7 +654,8 @@ def _migrate_legacy_paths(document: dict[str, Any]) -> bool:
             and entrypoint == Path(item["workflow_root"]) / "workflow.rad"
         ):
             item["entrypoint"] = str(migrate_source(entrypoint))
-    return canonical_json_bytes(document) != previous
+        moved = moved or before != (item["workflow_root"], item["entrypoint"])
+    return moved
 
 
 @contextmanager
