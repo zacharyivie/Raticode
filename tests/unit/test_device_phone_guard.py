@@ -619,6 +619,7 @@ def _hand_over(app: Any, peer: str, sequence: int, **task: Any) -> dict[str, Any
         "title": "Find the slowdown",
         "prompt": "Why did startup slow down? Compare last week's logs with today's.",
         "checks": [{"id": "answer", "description": "Name the causes with sources"}],
+        "provider": "codex",
         **task,
     }
     payload = {
@@ -693,6 +694,22 @@ def test_a_locked_desktop_cant_hand_over_tasks_or_send_desktop_work(desktops, tm
     reply = app.handle(peer, _hand_over(app, peer, 951))
     assert reply[-1]["payload"]["state"] == "accepted"
     assert _handed_over(app, peer) == 1
+
+
+def test_a_handed_over_task_that_names_no_provider_is_refused(desktops, tmp_path):
+    """It would run on this computer's own choice, which that desktop may not be allowed."""
+    main, worker = desktops(), desktops()
+    pair(main, worker)
+    project = tmp_path / "work"
+    project.mkdir()
+    host_for(worker, main, project)
+    app, peer = worker.application, identity(main)
+    assert app is not None
+    unnamed = _hand_over(app, peer, 980)
+    del unnamed["payload"]["rem_task"]["provider"]
+    reply = app.handle(peer, unnamed)
+    assert "doesn't allow that provider" in reply[-1]["payload"]["detail"]
+    assert _handed_over(app, peer) == 0
 
 
 def _desktop_turn_on(

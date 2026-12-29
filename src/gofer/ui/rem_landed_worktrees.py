@@ -133,6 +133,19 @@ def _mount_stub(folder: Path, relative: str) -> bool:
     return ("" if parent == "." else parent) in STUB_FOLDERS and is_mount_stub(folder / relative)
 
 
+def new_files(folder: str | Path) -> list[str]:
+    """Files in the worktree git neither tracks nor ignores, without a sandbox's leftovers.
+
+    A commit doesn't hold them, so work that lands doesn't either. Empty when git can't say.
+    """
+    root = Path(folder)
+    try:
+        entries = _status(root)
+    except _GitFailed:
+        return []
+    return [path for code, path in entries if code == "??" and not _mount_stub(root, path)]
+
+
 def remove_landed_worktree(
     worktree: Mapping[str, Any],
     landing_branch: str,

@@ -5,7 +5,8 @@
 // - the release is missing or still a draft: `waiting`, and check:downloads exits 3, so the
 //   deploy holds the old site until the release is public;
 // - the release is public but lacks the APK or checksums, a newer phone release exists, or
-//   its certificate differs from the one the site shows: a problem (exit 1).
+//   its certificate differs from the one the site shows, or the uploaded APK differs
+//   from the file that passed signing checks: a problem (exit 1).
 //
 // checkMobile() takes the manifest entries, a `get(url)` that returns parsed API JSON or null
 // for 404, and a `download(url)` that returns a public release asset's parsed JSON, so it can
@@ -20,6 +21,19 @@ export function fingerprint(value) {
     .toLowerCase()
     .replace(/[\s:]/g, '')
   return /^[0-9a-f]{64}$/.test(text) ? text : null
+}
+
+// GitHub reports the digest of the uploaded asset. Compare it with the bytes
+// checked by apksigner without downloading the whole APK during the site build.
+function matchesCheckedApk(apk, checks) {
+  return (
+    Number.isSafeInteger(checks.apk_size) &&
+    checks.apk_size > 0 &&
+    apk.size === checks.apk_size &&
+    typeof checks.apk_sha256 === 'string' &&
+    /^[a-f0-9]{64}$/.test(checks.apk_sha256) &&
+    apk.digest === `sha256:${checks.apk_sha256}`
+  )
 }
 
 export async function checkMobile({ mobileRelease, mobileApk, mobileSigningCertificate }, get, download) {
@@ -46,12 +60,13 @@ export async function checkMobile({ mobileRelease, mobileApk, mobileSigningCerti
 
   // The publish job writes the APK's signing certificate into apk-checks.json.
   const checksAsset = assets.get(APK_CHECKS)
+  const apk = assets.get(mobileApk.assetName)
   if (!checksAsset) {
     problems.push(`missing on ${mobileRelease.tag}: ${APK_CHECKS}, which records the signing certificate`)
   } else if (expected) {
     const checks = await download(checksAsset.browser_download_url)
     const actual = fingerprint(checks?.certificate_sha256)
-    if (!checks?.signed || !actual) {
+    if (checks?.signed !== true || !actual) {
       problems.push(`${mobileRelease.tag}: ${APK_CHECKS} doesn't record a signed APK`)
     } else if (checks.version !== mobileRelease.version) {
       problems.push(`${mobileRelease.tag}: ${APK_CHECKS} describes version ${checks.version}`)
@@ -60,6 +75,8 @@ export async function checkMobile({ mobileRelease, mobileApk, mobileSigningCerti
         `${mobileRelease.tag} is signed with certificate ${actual}, but data/releases.ts shows ` +
           `${expected}. Fix mobileSigningCertificate.`,
       )
+    } else if (apk && !matchesCheckedApk(apk, checks)) {
+      problems.push(`${mobileRelease.tag}: the APK size or SHA-256 differs from ${APK_CHECKS}`)
     }
   }
 

@@ -57,11 +57,12 @@ export const HOLD_PLACE_MS = 2000;
 // from the chat's top. Earlier messages are added above it without moving it. A message
 // cut off at the top isn't used, because its own height can still change as it lays out,
 // which would move the one you are reading. With none in view, the cut-off one is used.
-export function readingPlace(stream, now = Date.now()) {
+export function readingPlace(stream, now = Date.now(), skipId = null) {
   if (!stream?.getBoundingClientRect) return null;
   const view = stream.getBoundingClientRect();
   let cut = null;
   for (const node of messageRows(stream)) {
+    if (skipId && node.getAttribute("data-message-id") === skipId) continue;
     const box = node.getBoundingClientRect();
     if (box.bottom <= view.top) continue;
     const place = { id: node.getAttribute("data-message-id"), offset: box.top - view.top, until: now + HOLD_PLACE_MS };

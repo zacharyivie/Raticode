@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { PREROLL_SECONDS, PrerollBuffer, createWakeListener, matchWakeWord, stripWakeWord, wakeWordValue } from "./wakeWord.js";
+import { PREROLL_SECONDS, PrerollBuffer, createWakeListener, matchWakeWord, stripWakeWord, wakeWordLater, wakeWordValue } from "./wakeWord.js";
 
 const QUARTER = 8000; // bytes in a quarter second of 16 kHz 16-bit PCM
 
@@ -370,4 +370,15 @@ test("the wake word still wakes the listener while “unmute” does too", async
   now += 250; capture.say(true);
   await settle();
   assert.deepEqual(woken.map(wake => wake.word), ["computer"]);
+});
+
+test("a wake word later in the sentence wasn't said to wake anything, but one misheard or left out may have been", () => {
+  assert.equal(wakeWordLater("My computer is slow today", "computer"), true);
+  assert.equal(wakeWordLater("I told Hey Rem about it", "hey rem"), true);
+  assert.equal(wakeWordLater("Computer, open Mail", "computer"), false);
+  assert.equal(wakeWordLater("Okay, hey computer, open Mail", "computer"), false);
+  // The phone heard the word and the recognizer didn't: the request still counts.
+  assert.equal(wakeWordLater("Commuter open Mail", "computer"), false);
+  assert.equal(wakeWordLater("open Mail", "computer"), false);
+  assert.equal(wakeWordLater("", "computer"), false);
 });

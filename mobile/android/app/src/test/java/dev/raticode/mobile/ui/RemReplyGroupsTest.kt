@@ -142,6 +142,18 @@ class RemReplyGroupsTest {
         assertEquals(5, rowIndex(open, "c"))
     }
 
+    @Test fun aClosedGroupStillShowsAQuestionARunningTaskWaitsOn() {
+        val ask = message("ask", "user", replies = RemReplies(3, listOf("card", "update", "question")))
+        val question = message("question", root = "ask").copy(openQuestion = true)
+        val messages = listOf(ask, message("card", root = "ask"), message("update", root = "ask"), question)
+        assertEquals(listOf("day", "group:ask(3)", "ask>question"), shape(remRows(messages, grouped = true)))
+        // Open, it is one of the replies, once.
+        assertEquals(listOf("day", "group:ask(3,open)", "ask>card", "ask>update", "ask>question", "ask>hide"),
+            shape(remRows(messages, grouped = true, open = setOf("ask"))))
+        // Answered or over, it folds away with the rest.
+        assertEquals(listOf("day", "group:ask(3)"), shape(remRows(messages.dropLast(1) + question.copy(openQuestion = false), grouped = true)))
+    }
+
     @Test fun theRepliesToggleSaysHowManyOrHidesThem() {
         assertEquals("1 reply", repliesLabel(1, open = false))
         assertEquals("4 replies", repliesLabel(4, open = false))

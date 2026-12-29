@@ -45,6 +45,7 @@ function harness(t, { stderr = { write() {} } } = {}) {
     applicationLog: { write: (...args) => entries.push(args) },
     createBackendOutput, path, Date,
     reportPdfService: { env: { RATICODE_REPORT_PDF_URL: 'http://127.0.0.1:1234/pdf', RATICODE_REPORT_PDF_TOKEN: 'pdf-test-token' } },
+    thumbnailService: { env: { GOFER_THUMBNAIL_URL: 'http://127.0.0.1:1235/thumbnail', GOFER_THUMBNAIL_TOKEN: 'thumbnail-test-token' } },
     backendPathGrants: { reset() {} }, loggedPathGrants: new Set(),
     process: { env: {}, stderr: { write() {} } },
     featureEnv,
@@ -72,6 +73,7 @@ function harness(t, { stderr = { write() {} } } = {}) {
     app: { getPath: (name) => (name === 'userData' ? '/profile' : `/${name}`) },
     spawn: (_command, _args, options) => {
       assert.equal(options.env.RATICODE_REPORT_PDF_TOKEN, 'pdf-test-token');
+      assert.equal(options.env.GOFER_THUMBNAIL_TOKEN, 'thumbnail-test-token');
       // The backend alone may grant and revoke Rem's browser access.
       assert.equal(options.env.GOFER_BROWSER_SERVICE_URL, 'http://127.0.0.1:4100/browser');
       assert.equal(options.env.GOFER_BROWSER_ADMIN_TOKEN, 'b'.repeat(64));

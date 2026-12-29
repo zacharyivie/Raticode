@@ -64,11 +64,14 @@
   button.dismiss { width: 20px; height: 20px; padding: 0; border-radius: 50%; border-color: transparent; background: transparent;
     color: #a1a1aa; font-size: 15px; line-height: 18px; }
   button.dismiss:hover { background: rgba(255, 255, 255, .14); color: #f4f4f5; }
-  .approvals { margin-top: 8px; display: grid; gap: 6px; max-height: 120px; overflow: auto; }
+  .approvals { margin-top: 8px; display: grid; gap: 6px; max-height: 220px; overflow: auto; }
   .approval { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 10px; background: rgba(255, 255, 255, .07); }
   .approval.warning { background: #422f18; color: #fde6bc; border: 1px solid #966525; }
   .warning button.allow { color: #ffedc9; background: #593915; border-color: #e9ad50; }
   .approval p { flex: 1; margin: 0; min-width: 0; overflow-wrap: anywhere; }
+  /* A question takes the card's width, with its choices on the row below it. */
+  .approval.question { flex-wrap: wrap; }
+  .approval.question > p, .approval.question > .approval-words { flex: 1 1 100%; }
   .approval-words { flex: 1; min-width: 0; display: grid; gap: 3px; }
   .approval-words p { flex: none; }
   .approval-note { font-size: 12px; line-height: 1.4; color: #c7d2fe; }
@@ -97,7 +100,8 @@
   .reply .h2 { font-size: 15px; }
   .reply .h3 { font-size: 14px; }
   .reply .h4, .reply .h5, .reply .h6 { font-size: 13px; color: #e4e4e7; }
-  .reply ul, .reply ol { padding-left: 20px; }
+  .reply ul { padding-left: 20px; }
+  .reply ol { padding-left: 28px; }
   .reply li { margin: 2px 0; padding-left: 2px; }
   .reply li > p { margin: 0; }
   .reply li > ul, .reply li > ol { margin: 2px 0 0; }
@@ -117,7 +121,8 @@
   .reply hr { border: 0; border-top: 1px solid rgba(255, 255, 255, .14); }
   .reply .table { overflow-x: auto; }
   .reply table { border-collapse: collapse; font-size: 12px; min-width: 60%; }
-  .reply th, .reply td { border: 1px solid rgba(255, 255, 255, .14); padding: 3px 8px; text-align: left; vertical-align: top; }
+  .reply th, .reply td { border: 1px solid rgba(255, 255, 255, .14); padding: 3px 8px; text-align: left; vertical-align: top;
+    overflow-wrap: break-word; }
   .reply th { background: rgba(255, 255, 255, .06); font-weight: 600; }
   button.media-load { display: block; max-width: 100%; margin: 2px 0; text-align: left; overflow-wrap: anywhere;
     font-size: 12px; line-height: 1.4; color: #d4d4d8; border-style: dashed; border-radius: 8px; padding: 5px 10px; }

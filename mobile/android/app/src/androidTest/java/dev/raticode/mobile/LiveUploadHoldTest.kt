@@ -24,7 +24,7 @@ import java.util.Random
 
 /**
  * Pictures of about 600 KB from the paperclip's Downloads, against
- * `live-device-fixture.py --workspace --remote --desktop --slow-files`, whose desktop takes 150 ms per 16 KiB chunk so
+ * `live-device-fixture.py --workspace --remote --desktop --slow-files`, whose desktop takes 400 ms per 16 KiB chunk so
  * each upload is still going when the test acts. The ring fills with the desktop's confirmed share; Send works
  * mid-upload and the message goes once the file arrives; Edit takes a waiting message back with its file; removing
  * a chip cancels its upload; a waiting message survives losing the connection and goes once, after reconnecting. The

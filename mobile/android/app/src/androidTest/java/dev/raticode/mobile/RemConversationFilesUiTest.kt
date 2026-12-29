@@ -31,12 +31,12 @@ class RemConversationFilesUiTest {
         val home = RemHome("idle", "", "", 0, listOf(first), emptyList(), filesThread = "rem",
             replies = true, conversationThreads = listOf(thread))
         val host = AttachmentHost(files = { client.files }, previews = { emptyMap() }, requestPreview = {},
-            openImage = { _, done -> done(null) }, readMedia = { _, done -> done(null) },
+            openImage = { _, done -> done(null) }, openMedia = { _, done -> done(null) },
             readText = { _, done -> done(TextPreview("month,sales\nApril,1250", false)) }, open = { _, _ -> })
         compose.runOnIdle {
             client.publish("desktopControl", true)
             client.publish("desktopViews", mapOf("rem.home" to home))
-            client.publish("files", listOf(LiveClient.LiveFile(csv.id, "rem", csv.name, "available", "upload", csv.size, csv.size),
+            client.publish("storedFiles", listOf(LiveClient.LiveFile(csv.id, "rem", csv.name, "available", "upload", csv.size, csv.size),
                 LiveClient.LiveFile(pdf.id, "rem", pdf.name, "available", "download", pdf.size, pdf.size)))
             client.publish("remQueued", listOf(RemSend.Queued("mine", "", listOf(csv.id), first.id)))
         }

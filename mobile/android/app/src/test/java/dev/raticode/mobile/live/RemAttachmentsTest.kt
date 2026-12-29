@@ -34,25 +34,25 @@ class RemAttachmentsTest {
         val state = JSONObject().put("files", files)
         RemAttachments.remember(state, "a", "old")
         RemAttachments.remember(state, "b", "newer")
-        // 38 MB held; another 1 MB fits in the 40 MB budget, so nothing goes.
-        assertEquals(emptyList<String>(), RemAttachments.evictions(state, 1 * mb))
-        // 5 MB more needs the oldest copy removed, never the upload or the newer copy.
-        assertEquals(listOf("old"), RemAttachments.evictions(state, 5 * mb))
-        assertEquals(listOf("old", "newer"), RemAttachments.evictions(state, 30 * mb))
-        // Even removing every copy leaves too little room beside the upload.
-        assertNull(RemAttachments.evictions(state, 33 * mb))
+        // 30 MB downloaded; another 10 MB fits in the 40 MB budget, so nothing goes. The upload has its own room.
+        assertEquals(emptyList<String>(), RemAttachments.evictions(state, 10 * mb, 40 * mb))
+        // 15 MB more needs the oldest copy removed, never the upload or the newer copy.
+        assertEquals(listOf("old"), RemAttachments.evictions(state, 15 * mb, 40 * mb))
+        assertEquals(listOf("old", "newer"), RemAttachments.evictions(state, 30 * mb, 40 * mb))
+        // A file larger than the whole budget still comes.
+        assertEquals(listOf("old", "newer"), RemAttachments.evictions(state, 50 * mb, 40 * mb))
         // A copy a queued message still needs stays.
         state.put("outbox", JSONArray().put(JSONObject().put("type", "file.request").put("payload", JSONObject().put("file_id", "old")).toString()))
-        assertEquals(listOf("newer"), RemAttachments.evictions(state, 5 * mb))
+        assertEquals(listOf("newer"), RemAttachments.evictions(state, 15 * mb, 40 * mb))
     }
 
     @Test fun roomCountsFilesToo() {
         val files = JSONObject()
         repeat(RemAttachments.COUNT) { files.put("f$it", file(1)) }
         val state = JSONObject().put("files", files)
-        assertNull(RemAttachments.evictions(state, 1))
+        assertEquals(emptyList<String>(), RemAttachments.evictions(state, 1, 40 * mb))
         RemAttachments.remember(state, "a", "f0")
-        assertEquals(listOf("f0"), RemAttachments.evictions(state, 1))
+        assertEquals(listOf("f0"), RemAttachments.evictions(state, 1, 40 * mb))
     }
 
     @Test fun queuedFetchesAreDroppedBeforeConnectingAndNothingElse() {
@@ -76,11 +76,12 @@ class RemAttachmentsTest {
         val gone = RemAttachments.remote("image.png", 1, RemAttachments.failure("not_found", "x"), true, true)
         assertEquals("Not on your computer", gone.meta); assertFalse(gone.fetchable)
         val big = RemAttachments.remote("clip.mp4", FileTransfers.MAX_FILE + 1, null, true, true)
-        assertEquals("Open on your computer", big.meta); assertFalse(big.fetchable)
+        assertEquals("Update your computer", big.meta); assertFalse(big.fetchable)
+        // A computer that streams files sends one of any size.
+        val huge = RemAttachments.remote("clip.mp4", 5L * 1024 * mb, null, true, true, anySize = true)
+        assertEquals("Tap to download", huge.meta); assertTrue(huge.fetchable)
         val refused = RemAttachments.remote("a.png", 1, RemAttachments.failure("unavailable", "The desktop's space is full."), true, true)
         assertEquals("Couldn't download", refused.meta); assertEquals("The desktop's space is full.", refused.note); assertTrue(refused.fetchable)
-        val full = RemAttachments.remote("a.png", 1, RemAttachments.Fetch.NoRoom, true, true)
-        assertEquals("Phone storage full", full.meta); assertTrue(full.fetchable)
     }
 
     @Test fun fetchesHaveTheirOwnRequestKeyAndOp() {

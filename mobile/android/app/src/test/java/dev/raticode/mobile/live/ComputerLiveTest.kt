@@ -12,7 +12,7 @@ class ComputerLiveTest {
     private fun state() = JSONObject().put("supported", true).put("active", true).put("label", "Rem").put("status", "Rem is looking at your screen.")
         .put("session", "voice-7").put("voice", "listening").put("voice_status", "Listening").put("voice_source", "phone")
         .put("queue", JSONArray().put(JSONObject().put("text", "Open Firefox").put("running", true)).put(JSONObject().put("text", "Play deadmau5").put("running", false)))
-        .put("reply", "Firefox is open.").put("failed", false).put("can_start", false).put("wake_word", "computer").put("phone_wake", false).put("preview", true)
+        .put("reply", "Firefox is open.").put("failed", false).put("can_start", false).put("wake_word", "computer").put("preview", true)
 
     @Test fun watchAskForThePreviewOnlyWhileTheCardShows() {
         assertEquals(JSONObject().put("version", 2).put("type", "live.watch").put("computer", true).put("preview", true).toString(),
@@ -28,7 +28,7 @@ class ComputerLiveTest {
         val answer = ComputerLive.control(id, ComputerRemote.answer(ComputerRemote.Approval("a12", "question", "", "Which?", listOf("Yes")), "Yes"), "")
         assertEquals("a12", answer.getString("approval_id"))
         assertFalse(answer.has("session"))
-        for (control in listOf(ComputerRemote.voiceStart(), ComputerRemote.voiceStop(), ComputerRemote.clearQueue(), ComputerRemote.wakeStart(), ComputerRemote.wakeStop()))
+        for (control in listOf(ComputerRemote.voiceStart(), ComputerRemote.voiceStop(), ComputerRemote.clearQueue()))
             assertTrue(ComputerLive.control(id, control, "s").getString("control") in ComputerLive.CONTROLS)
         assertThrows(IllegalArgumentException::class.java) { ComputerLive.control(id, JSONObject().put("control", "click"), "") }
         // Only answer, resume and stop exist for a desktop without the live channel.
@@ -104,8 +104,8 @@ class ComputerLiveTest {
         }
     }
 
-    @Test fun theWakeGateSendsSpeechWithItsLeadAndTailButNotTheQuietRoom() {
-        val gate = ComputerLive.SoundGate(leadChunks = 5, tailChunks = 30)
+    @Test fun theWakeGatePassesSpeechWithItsLeadAndTailButNotTheQuietRoom() {
+        val gate = ComputerLive.SoundGate(leadChunks = 5, tailChunks = 12, floor = 0.006, ratio = 2.0)
         val quiet = tone(0.001)
         repeat(20) { assertTrue(gate.feed(quiet).isEmpty()) }
         val speech = tone(0.2)
@@ -114,42 +114,52 @@ class ComputerLiveTest {
         assertEquals(6, first.size)
         assertSame(speech, first.last())
         assertEquals(1, gate.feed(speech).size)
-        // Three seconds of quiet after it still go out, so the computer hears the pause that ends the phrase.
-        repeat(30) { assertEquals(1, gate.feed(quiet).size) }
+        repeat(12) { assertEquals(1, gate.feed(quiet).size) }
         assertTrue(gate.feed(quiet).isEmpty())
         assertFalse(gate.open)
-        gate.continuous = true
-        assertEquals(1, gate.feed(quiet).size)
     }
 
     @Test fun aNoisyRoomRaisesTheBarForSpeech() {
-        val gate = ComputerLive.SoundGate()
+        val gate = ComputerLive.SoundGate(leadChunks = 5, tailChunks = 12, floor = 0.006, ratio = 2.0)
         repeat(40) { gate.feed(tone(0.05)) }
-        // Not three times louder than the room's noise: still nothing.
+        // Not twice as loud as the room's noise: still nothing.
         assertTrue(gate.feed(tone(0.08)).isEmpty())
         assertFalse(gate.feed(tone(0.3)).isEmpty())
     }
 
-    @Test fun aMicStreamNumbersItsChunksAndStartsANewStreamWhenWakeTurnsIntoLiveVoice() {
-        val stream = ComputerLive.MicStream("wake")
-        assertNull(stream.end())
-        assertTrue(stream.chunk(tone(0.001)).isEmpty())
-        val sent = stream.chunk(tone(0.3))
-        assertEquals(listOf(0L, 1L), sent.map { it.getLong("seq") })
-        val wakeStream = sent.first().getString("stream")
-        val switched = stream.switchTo("voice")
-        assertEquals(1, switched.size)
-        assertTrue(switched.single().getBoolean("end"))
-        assertEquals(wakeStream, switched.single().getString("stream"))
-        val voice = stream.chunk(tone(0.001)).single()
-        assertNotEquals(wakeStream, voice.getString("stream"))
-        assertEquals("voice", voice.getString("purpose"))
-        assertEquals(0L, voice.getLong("seq"))
-        assertTrue(stream.switchTo("voice").isEmpty())
+    @Test fun aWakePhraseWaitsForTheComputerAndThenCatchesUpWithinItsSoundLimit() {
+        val said = (1..12).map { tone(0.02 * it) }
+        val stream = ComputerLive.MicStream(held = true, said = said, keep = ComputerLive.WAKE_CHUNKS)
+        // Eight seconds to reach the computer: everything waits on the phone.
+        val meanwhile = (1..80).map { tone(0.001 * it) }
+        meanwhile.forEach { assertTrue(stream.chunk(it).isEmpty()) }
+        stream.release()
+        val now = tone(0.5)
+        val sent = mutableListOf<List<JSONObject>>()
+        while (sent.isEmpty() || sent.last().size > 1) sent += stream.chunk(now)
+        val all = sent.flatten()
+        assertEquals((said + meanwhile).map(::encoded), all.take(92).map { it.getString("data") })
+        assertEquals(all.indices.map(Int::toLong), all.map { it.getLong("seq") })
+        assertTrue(all.all { it.getString("purpose") == "voice" && it.getString("stream") == all.first().getString("stream") })
+        // phone_live.AUDIO_BYTES_PER_SECOND: ten calls are a second.
+        for (from in sent.indices) assertTrue(sent.drop(from).take(10).sumOf { it.size } * ComputerLive.CHUNK_BYTES <= 128 * 1024)
+        assertTrue(stream.end()!!.getBoolean("end"))
+    }
+
+    @Test fun aWakeIsNamedOnlyForLiveVoice() {
+        val id = java.util.UUID.randomUUID().toString()
+        assertTrue(ComputerLive.control(id, ComputerRemote.voiceWake(), "").getBoolean("wake"))
+        assertFalse(ComputerLive.control(id, ComputerRemote.voiceStart(), "").has("wake"))
+        assertThrows(IllegalArgumentException::class.java) { ComputerLive.control(id, ComputerRemote.stop().put("wake", true), "") }
+    }
+
+    @Test fun mutedLiveVoiceIsKnownByTheComputersOwnWord() {
+        assertFalse(ComputerRemote.parse(state()).muted)
+        assertTrue(ComputerRemote.parse(state().put("voice_status", "Muted")).muted)
     }
 
     @Test fun wordsSaidBeforeTheComputerAnsweredTheTapAreSentFirstOnceItDid() {
-        val stream = ComputerLive.MicStream("voice", held = true)
+        val stream = ComputerLive.MicStream(held = true)
         val said = (1..3).map { tone(0.1 * it) }
         // Recording from the tap, but nothing leaves the phone before the computer took it as its microphone.
         said.forEach { assertTrue(stream.chunk(it).isEmpty()) }
@@ -162,7 +172,7 @@ class ComputerLiveTest {
     }
 
     @Test fun heldSoundKeepsOnlyTheNewestTwoSecondsAndIsDroppedWhenTheTapFails() {
-        val stream = ComputerLive.MicStream("voice", held = true)
+        val stream = ComputerLive.MicStream(held = true)
         val said = (1..ComputerLive.EARLY_CHUNKS + 5).map { tone(0.001 * it) }
         said.forEach { stream.chunk(it) }
         stream.release()
@@ -170,7 +180,7 @@ class ComputerLiveTest {
         assertEquals(ComputerLive.EARLY_CHUNKS + 1, sent.size)
         assertEquals(encoded(said[5]), sent.first().getString("data"))
         // A tap the computer refused: what was held never goes anywhere.
-        val refused = ComputerLive.MicStream("voice", held = true)
+        val refused = ComputerLive.MicStream(held = true)
         refused.chunk(tone(0.3))
         assertNull(refused.end())
         assertTrue(refused.chunk(tone(0.3)).isEmpty())

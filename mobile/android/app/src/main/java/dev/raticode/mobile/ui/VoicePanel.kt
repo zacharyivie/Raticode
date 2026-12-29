@@ -359,7 +359,8 @@ private fun CommandBody(controller: VoiceController, state: VoiceState.Command, 
             }, end = { Pill(if (step.call) "Call now" else "Send now", "voiceCommandNow", onClick = controller::now) })
         }
         is CommandStep.Choose -> {
-            Text("Which " + step.words + "?", style = MaterialTheme.typography.titleMedium)
+            Text(if (step.people.size == 1) "Did you mean this person?" else "Who do you mean?", style = MaterialTheme.typography.titleMedium)
+            if (!step.call) Text(step.body, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.testTag("voiceCommandBody"))
             step.people.forEachIndexed { index, person ->
                 Surface(onClick = { controller.choose(person) }, shape = RoundedCornerShape(16.dp), color = Look.Raised,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("voiceCommandChoice$index")) {
@@ -372,7 +373,8 @@ private fun CommandBody(controller: VoiceController, state: VoiceState.Command, 
         }
         is CommandStep.Pick -> {
             Text("No one is saved as “" + step.words + "” yet.", style = MaterialTheme.typography.titleMedium)
-            Note("Choose them in your contacts. Raticode remembers them as “" + step.words + "”, and the number stays on this phone.")
+            Text("Pick a number to save it as “" + step.words + "”. To search by name, turn on Search Android contacts in More › People Rem can reach.",
+                style = MaterialTheme.typography.bodyMedium, color = Look.Muted)
             Controls(actions, extra = { Tool(VoiceIcons.Chat, "Ask Rem instead", "voiceCommandAskRem") { controller.askRem(state.said) } },
                 end = { Pill("Choose contact", "voiceCommandPick") { actions.pickContact(step.card, true) } })
         }

@@ -27,7 +27,7 @@ The scripts are `scripts/release-candidate.py` (all checks, staging and publicat
 
 A new permission or exported component is a deliberate review point, like the desktop's reviewed licence list. Review the change, then update `scripts/release-policy.json` in the same commit. CI runs this check on every push, so the policy fails early rather than on release day.
 
-`audit` looks up every library in the release runtime classpath (118 at 0.20.0) in [OSV](https://osv.dev). An advisory fails the candidate unless `accepted_advisories` in the policy names it with a reason. A network failure fails the run; it never leaves an earlier clean report behind.
+`audit` looks up every distinct library and version in the release and Play runtime classpaths in [OSV](https://osv.dev). It reads every results page. An advisory fails the candidate unless `accepted_advisories` in the policy names it with a reason. A network failure fails the run and removes any earlier clean report. Regenerate the inventory and audit together. The candidate check compares the inventory's SHA-256 and package count with the audit report.
 
 `device-test` records the instrumented test results and then installs the release APK on the emulator, starts it, waits five seconds and checks that it is still running, did not crash, reports the right version and is not debuggable. An unsigned candidate is installed as a copy signed with a throwaway key, because Android won't install an unsigned APK. The command refuses to run on anything but an emulator, since it uninstalls the app first.
 
@@ -41,12 +41,12 @@ The R8 mapping file is uploaded as the `r8-mapping` Actions artifact for 90 days
 | --- | --- | --- |
 | Tag | `vX.Y.Z` | `mobile-vX.Y.Z`, so the two never collide in their shared repository |
 | Versions | Stable `X.Y.Z` only | Prereleases such as `1.0.0-rc.1` are allowed and published as GitHub prereleases |
-| Unsigned releases | Published by default | Staged as build evidence only. Publication refuses them, because Android can't install an unsigned APK |
-| Signing | Paid Apple and Windows certificates, optional | A key you create yourself with `keytool`, free, and required to publish |
+| Unsigned releases | Allowed on Windows and Linux only | Staged as build evidence only. Publication refuses them, because Android can't install an unsigned APK |
+| Signing | Apple signing and notarization required for publication, Windows signing optional | A key you create yourself with `keytool`, free, and required to publish |
 | Update rules | The updater checks hashes | Android installs an update only with a higher `versionCode` and the same signing key, so staging and publishing compare both with every earlier mobile release |
 | Packages | Linux, Windows and macOS packages, CLIs | One APK plus `apk-checks.json`, `device-tests.json`, checksums and the dependency audit. Signed candidates add the App Bundle for Google Play and `bundle-checks.json` |
 | Runtime tests | Packaged backends start on each OS | Instrumented tests plus a launch of the minified release APK on an emulator |
-| Dependency audit | pip-audit and npm audit of the lockfiles | OSV lookup of the resolved release runtime classpath; Gradle has no lockfile here |
+| Dependency audit | pip-audit and npm audit of the lockfiles | OSV lookup of the resolved release and Play runtime classpaths |
 | Updates on devices | Built-in updater on Windows and Linux | Update Raticode in the app reads the `mobile-v` release, checks the APK against `apk-checks.json` and hands it to Android's installer. Play installs update through Play |
 
 The rest matches the desktop: stage-only candidates, a seven-day limit before first publication, provenance attestation, identical-file checks for squash merges, no asset replacement and safe retries.
@@ -96,7 +96,7 @@ The build job writes the keystore to the runner's temporary folder with owner-on
 
 ## Candidate review and tagging
 
-1. Set the version with `python3 scripts/version.py bump ...` (see [versions and release tags](versioning.md)), then run `npm run set-release -- --mobile` in `website/` so the site's APK download names the same version (with a desktop release, `npm run set-release -- X.Y.Z` does both). Add the README update notes, commit everything in one commit, and push to `origin/stage`. `npm run check` in `website/` fails while the two versions differ. Every stage push prepares a candidate, and each candidate given to testers needs its own higher version code.
+1. Set the version with `python3 scripts/version.py bump ...` (see [versions and release tags](versioning.md)), then run `npm run set-release -- --mobile` in `website/` so the site's APK download names the same version (with a desktop release, `npm run set-release -- X.Y.Z` does both). Add the README update notes, commit everything in one commit, and push to `origin/stage`. `npm run check` in `website/` fails while the two versions differ. A stage push that changes the phone, the shared protocol, the desktop TLS probe or a mobile workflow prepares a candidate. Each candidate given to testers needs its own higher version code.
 2. Wait for the whole **Prepare mobile release candidate** run to succeed. Open the draft linked in the **Stage exact files** job summary. It is named `mobile-candidate-<commit>-<run>-<attempt>`.
 3. Download the draft's files and the `r8-mapping` artifact. Check them:
 
@@ -126,7 +126,7 @@ The build job writes the keystore to the runner's temporary folder with owner-on
 
 7. **Publish mobile release** waits for your approval: open its run in the Actions tab, choose **Review deployments**, tick `mobile-release-publish` and choose **Approve and deploy**. It then checks that the tag equals `mobile-v` plus `versionName`, that the remote tag hasn't moved, and that exactly one ready draft has the tagged commit's files. It then checks the draft's attestation, its successful stage run, its signing certificate against `ANDROID_SIGNING_CERT_SHA256`, its age, every remote SHA-256, and that its version code is higher than, and its key the same as, every earlier mobile release. Only then does it publish the draft. It never replaces a file.
 
-8. The website follows by itself. It always links the APK of the version in `version.properties` (step 1), and its deploy waits until that release is public: `npm run check:downloads` exits 3 while `mobile-vX.Y.Z` is missing or a draft, so the live site keeps its previous version and never links a missing file. When **Publish mobile release** (or the desktop's **Publish release**) finishes, the **Website docs** workflow runs again on `main` and deploys once every release the site links is public. Once public, the check fails (exit 1) if the release lacks `raticode-mobile-X.Y.Z.apk`, `checksums-android.txt` or `apk-checks.json`, if `apk-checks.json` records a different version or a certificate other than `mobileSigningCertificate` in `website/data/releases.ts`, or if a newer mobile release exists.
+8. The website follows by itself. It always links the APK of the version in `version.properties` (step 1), and its deploy waits until that release is public: `npm run check:downloads` exits 3 while `mobile-vX.Y.Z` is missing or a draft, so the live site keeps its previous version and never links a missing file. When **Publish mobile release** (or the desktop's **Publish release**) finishes, the **Website docs** workflow runs again on `main` and deploys once every release the site links is public. Once public, the check fails (exit 1) if the release lacks `raticode-mobile-X.Y.Z.apk`, `checksums-android.txt` or `apk-checks.json`, if `apk-checks.json` records a different version or a certificate other than `mobileSigningCertificate` in `website/data/releases.ts`, if the published APK differs in size or SHA-256 from the signed file in that record, or if a newer mobile release exists.
 9. Once the release is public, replace the frozen protocol copy in `tests/fixtures/protocol-released/` with this release's, as step 7 of Candidate review and tagging in the root `docs/releasing.md` shows. The desktop's tests then check it against what this phone app reads and sends.
 
 Don't use the web **Publish release** button. It skips these checks and would publish the internal candidate name.

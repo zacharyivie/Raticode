@@ -12,7 +12,9 @@ const { waylandDriver } = require("./computer-wayland.cjs");
 const { createKdeConsent } = require("./computer-kde-consent.cjs");
 const { createOverlayMedia } = require("./computer-overlay-media.cjs");
 const { computerApps } = require("./computer-apps.cjs");
+const { createMacDriver, macApps, macHelper } = require("./computer-macos.cjs");
 const { createX11Driver } = require("./computer-x11.cjs");
+const { createWindowsDriver, windowsPixels } = require("./computer-windows.cjs");
 const { linuxSession } = require("./linux-session.cjs");
 
 // most: the tallest the bar grows, for a long message with the queue open.
@@ -28,21 +30,30 @@ const DRAW_FADE_MS = 260;
 const RING_WIDTH = { pointer: 3, circle: 4 };
 const ENDED = "RT Computer Use access ended: the user stopped Rem, or this turn ended. Don't try again; tell the user what you did and what is left.";
 
-// Which driver this desktop gets, or why there is none.
+// Which driver this desktop gets, or why there is none. Each platform's driver has the
+// X11 driver's shape (computer-x11.cjs), so the controller needs no platform checks.
 function driverSupport({ platform = process.platform, env = process.env, ozone = "" } = {}) {
+  // Windows 10 and 11: a helper built with Windows' own .NET Framework (computer-windows.cjs).
+  if (platform === "win32") return { kind: "windows" };
   if (platform === "linux") {
     // The driver talks to the X server itself, so it works while Raticode's own windows are
     // native Wayland too; on a Wayland desktop it reaches only XWayland apps.
     if (env.DISPLAY && ozone !== "wayland") return { kind: linuxSession({ env, ozone }).wayland ? "xwayland" : "x11" };
     return { kind: "unsupported", reason: "RT Computer Use needs X11 in this preview. Start Raticode under X11 or XWayland (an X11 session, or ozone-platform=x11)." };
   }
-  return { kind: "unsupported", reason: `RT Computer Use isn't available on ${platform === "darwin" ? "macOS" : platform === "win32" ? "Windows" : platform} yet in this preview. It runs on Linux with X11.` };
+  // macOS asks for Accessibility and Screen & System Audio Recording on first use
+  // (computer-macos.cjs); the driver says which one is missing when Rem tries.
+  if (platform === "darwin") return { kind: "macos" };
+  return { kind: "unsupported", reason: `RT Computer Use isn't available on ${platform} yet in this preview. It runs on Windows, on macOS and on Linux with X11.` };
 }
 
 // The driver for this desktop, made with driverSupport()'s answer so the Settings status,
 // the app log and the driver's own kind (Rem's XWayland note) always agree.
-function desktopDriver({ platform = process.platform, env = process.env, ozone = "", dataDir, userData } = {}) {
+// electron: { screen, desktopCapturer, systemPreferences } for the macOS driver.
+function desktopDriver({ platform = process.platform, env = process.env, ozone = "", dataDir, userData, electron = {} } = {}) {
   const support = driverSupport({ platform, env, ozone });
+  if (support.kind === "macos") return { support, driver: createMacDriver({ ...electron, helper: macHelper() }) };
+  if (support.kind === "windows") return { support, driver: createWindowsDriver({ folder: path.join(userData || dataDir || ".", "computer-use") }) };
   const kde = /(^|:)KDE(:|$)/i.test(env.XDG_CURRENT_DESKTOP);
   const driver = support.kind === "unsupported" ? null : createX11Driver({ display: env.DISPLAY, kind: support.kind, kde });
   if (driver?.desktopWindows) {
@@ -73,19 +84,33 @@ function jpegEncoder(nativeImage) {
   };
 }
 
-function nativeId(window) {
+// The window's ID as the desktop lists it. On macOS the native handle is an NSView
+// pointer, so the window server's number comes from the media source ID
+// ("window:<CGWindowID>:0").
+function nativeId(window, platform = process.platform) {
   try {
+    if (platform === "darwin") return Number(/^window:(\d+):/.exec(window.getMediaSourceId())?.[1]) || 0;
     const handle = window.getNativeWindowHandle();
     return handle.length >= 4 ? handle.readUInt32LE(0) : 0;
   } catch { return 0; }
 }
 
-// X11 gives physical pixels. Keep the point fixed in DIPs even when the window
+// How the driver's physical pixels map to Electron's DIPs. X11 reports one scale for the
+// whole screen, the primary display's; Windows has one per monitor (windowsPixels).
+function screenPixels(screen) {
+  const scale = () => screen.getPrimaryDisplay().scaleFactor || 1;
+  return {
+    toDip: (point) => ({ x: point.x / scale(), y: point.y / scale() }),
+    scaleAt: scale,
+  };
+}
+
+// The driver gives physical pixels. Keep the point fixed in DIPs even when the window
 // has to move inward, and mirror the arrow and label toward the available space.
-function placeMark(screen, target, other) {
+function placeMark(screen, target, other, pixels = screenPixels(screen)) {
   const primary = screen.getPrimaryDisplay();
-  const scale = primary.scaleFactor || 1;
-  const point = { x: target.x / scale, y: target.y / scale };
+  const scale = pixels.scaleAt(target);
+  const point = pixels.toDip(target);
   // Rounding the last physical pixel up could select the next display.
   const display = screen.getDisplayNearestPoint?.({ x: Math.floor(point.x), y: Math.floor(point.y) }) ?? primary;
   const area = display.bounds ?? display.workArea;
@@ -107,12 +132,13 @@ function placeMark(screen, target, other) {
     const room = start + length - value;
     // Point away from the other control when both sides have room.
     const fitsBothWays = Math.min(value - start, room) >= extent - margin;
-    const reverse = fitsBothWays ? neighbor > coordinate * scale : room < extent - margin && room < value - start;
+    const reverse = fitsBothWays ? neighbor > coordinate : room < extent - margin && room < value - start;
     const origin = value - (reverse ? extent - margin : margin);
     const position = Math.max(start, Math.min(start + length - extent, origin));
     return { position, offset: value - position, sign: reverse ? -1 : 1 };
   }
-  const { position: x, offset: cx, sign: dx } = axis(point.x, area.x, area.width, width, other?.x);
+  const neighbor = other && pixels.toDip(other);
+  const { position: x, offset: cx, sign: dx } = axis(point.x, area.x, area.width, width, neighbor?.x);
   // Near an edge the label may have to face the neighboring control. Keep
   // it above or below the row instead of covering the other ring's centre.
   const across = other && dx * (other.x - target.x) / scale;
@@ -122,7 +148,7 @@ function placeMark(screen, target, other) {
   // Point horizontally if that diagonal runs through the other control.
   const level = arrow && across > 0 && across < 60 && Math.abs(other.y - target.y) / scale >= 20
     && distance < 85 && point.y >= area.y + 16 && point.y <= area.y + area.height - 16;
-  const { position: y, offset: cy, sign: dy } = axis(point.y, area.y, area.height, height, other?.y, level ? MARK.size / 2 : inset);
+  const { position: y, offset: cy, sign: dy } = axis(point.y, area.y, area.height, height, neighbor?.y, level ? MARK.size / 2 : inset);
   const polygon = level ? HORIZONTAL_ARROW : ARROW;
   return {
     bounds: { x, y, width, height },
@@ -136,9 +162,9 @@ function placeMark(screen, target, other) {
 
 // One click-through window, one paint and one lifetime for both marks. Keep
 // each mark's coordinates local so its label still wraps at its display edge.
-function placeMarks(screen, targets) {
+function placeMarks(screen, targets, pixels) {
   const marks = targets.map((target, i) => ({
-    ...target, placement: placeMark(screen, target, targets[1 - i]),
+    ...target, placement: placeMark(screen, target, targets[1 - i], pixels),
   }));
   const boxes = marks.map(({ placement }) => placement.bounds);
   const x = Math.min(...boxes.map((box) => box.x));
@@ -160,12 +186,14 @@ function targetBox({ placement: { bounds, cx, cy } }) {
 // shows a transparent window's empty part black; computer-overlay-shape.cjs).
 // composited: async, whether a compositor runs. Drawings then use see-through fills and
 // a dimmed spotlight; without one they keep to outlines and labels.
-function createOverlay({ BrowserWindow, screen, ipcMain, onAction, shape = process.platform === "linux", composited = async () => !shape }) {
+// pixels: how the driver's pixels map to DIPs (screenPixels, or windowsPixels on Windows).
+function createOverlay({ BrowserWindow, screen, ipcMain, onAction, shape = process.platform === "linux", composited = async () => !shape, pixels = screenPixels(screen) }) {
   let bar = null;
   // Rem's drawings: one click-through window per display they touch.
   const drawWindows = new Map();
   let scenes = [];
   let drawBoxes = [];
+  let protectedAreas = [];
   let drawVersion = 0;
   let drawTimer = null;
   let drawEndsAt = 0;
@@ -253,20 +281,25 @@ function createOverlay({ BrowserWindow, screen, ipcMain, onAction, shape = proce
     if (y === undefined) return;
     if (x !== current.x || y !== current.y || height !== current.height) {
       bar.setBounds({ x, y, width: BAR.width, height });
-      keepBarClear();
+      keepAreasClear();
     }
   }
 
   // Where the bar sits in a drawing window's coordinates: the page leaves it empty, so
-  // nothing Rem draws ever covers Stop.
-  function barArea(bounds) {
-    if (!bar || bar.isDestroyed()) return [];
-    const area = bar.getBounds();
-    return [{ x: area.x - bounds.x, y: area.y - bounds.y, width: area.width, height: area.height }];
+  // nothing Rem draws ever covers Stop,
+  // nor a protected window (protectedAreas, in native pixels).
+  function clearAreas(bounds) {
+    const areas = protectedAreas.map(({ x, y, width, height }) => {
+      const from = pixels.toDip({ x, y });
+      const to = pixels.toDip({ x: x + width, y: y + height });
+      return { x: from.x, y: from.y, width: to.x - from.x, height: to.y - from.y };
+    });
+    if (bar && !bar.isDestroyed()) areas.unshift(bar.getBounds());
+    return areas.map((area) => ({ x: area.x - bounds.x, y: area.y - bounds.y, width: area.width, height: area.height }));
   }
 
-  function keepBarClear() {
-    for (const scene of scenes) send(drawWindows.get(scene.display), { keepClear: barArea(scene.bounds) });
+  function keepAreasClear() {
+    for (const scene of scenes) send(drawWindows.get(scene.display), { keepClear: clearAreas(scene.bounds) });
   }
 
   function drawWindow(display) {
@@ -460,9 +493,8 @@ function createOverlay({ BrowserWindow, screen, ipcMain, onAction, shape = proce
     },
     get markVersion() { return markVersion; },
     protectPointer(action) {
-      const scale = screen.getPrimaryDisplay().scaleFactor || 1;
-      const targets = [{ x: action.x / scale, y: action.y / scale }];
-      if (action.type === "drag") targets.push({ x: action.toX / scale, y: action.toY / scale });
+      const targets = [pixels.toDip({ x: action.x, y: action.y })];
+      if (action.type === "drag") targets.push(pixels.toDip({ x: action.toX, y: action.toY }));
       pointerTargets = targets;
       placeBar();
       return () => {
@@ -475,7 +507,7 @@ function createOverlay({ BrowserWindow, screen, ipcMain, onAction, shape = proce
       markVersion += 1;
       markQuestionId = questionId;
       clearTimeout(markTimer);
-      const group = placeMarks(screen, Array.isArray(target) ? target : [target]);
+      const group = placeMarks(screen, Array.isArray(target) ? target : [target], pixels);
       marks = group.marks;
       if (!mark || mark.isDestroyed()) {
         mark = new BrowserWindow(windowOptions({ title: "RT Computer Use mark", ...group.bounds }));
@@ -508,7 +540,8 @@ function createOverlay({ BrowserWindow, screen, ipcMain, onAction, shape = proce
     hideMarks,
     // items: computer-annotations.cjs's checked drawings in native pixels. They replace
     // earlier drawings and teaching marks, and fade after `seconds`.
-    async draw(items, { seconds, origin = null } = {}) {
+    async draw(items, { seconds, origin = null, keepClear = [] } = {}) {
+      protectedAreas = keepClear;
       markVersion += 1; // A screenshot in progress must not catch them half drawn.
       clearTimeout(markTimer);
       markTimer = null;
@@ -521,7 +554,7 @@ function createOverlay({ BrowserWindow, screen, ipcMain, onAction, shape = proce
       const version = drawVersion;
       drawLingering = false;
       drawHidden = false;
-      const next = drawingScenes(screen, items, origin);
+      const next = drawingScenes(screen, items, origin, pixels);
       // Windows on displays this drawing doesn't use go blank.
       const used = new Set(next.map((scene) => scene.display));
       for (const [display, window] of drawWindows) {
@@ -541,9 +574,15 @@ function createOverlay({ BrowserWindow, screen, ipcMain, onAction, shape = proce
         const window = drawWindow(scene.display);
         window.setBounds(scene.bounds);
         const { width, height } = scene.bounds;
-        send(window, { drawing: { items: scene.items, width, height, keepClear: barArea(scene.bounds), plain, version } });
+        send(window, { drawing: { items: scene.items, width, height, keepClear: clearAreas(scene.bounds), plain, version } });
       }
       scheduleFade(seconds * 1000);
+    },
+    // The protected windows moved while drawings are up.
+    keepClear(areas) {
+      if (!scenes.length || JSON.stringify(areas) === JSON.stringify(protectedAreas)) return;
+      protectedAreas = areas;
+      keepAreasClear();
     },
     clearDrawings,
     restoreDrawings,
@@ -556,11 +595,11 @@ function createOverlay({ BrowserWindow, screen, ipcMain, onAction, shape = proce
       if (drawEndsAt - Date.now() > lingerMs) scheduleFade(lingerMs);
     },
     ids() {
-      return [bar, mark, ...liveDrawWindows()].filter((window) => window && !window.isDestroyed()).map(nativeId);
+      return [bar, mark, ...liveDrawWindows()].filter((window) => window && !window.isDestroyed()).map((window) => nativeId(window));
     },
     // Click-through windows: never a target and never a cover.
     markIds() {
-      return [mark, ...liveDrawWindows()].filter((window) => window && !window.isDestroyed()).map(nativeId);
+      return [mark, ...liveDrawWindows()].filter((window) => window && !window.isDestroyed()).map((window) => nativeId(window));
     },
     view: () => lastView,
     close() {
@@ -604,14 +643,23 @@ function phoneRequest(body, { control, support, phoneReady, onPhone }) {
   if (!control) return { ok: false, detail: support.reason || WINDOW_CLOSED };
   let payload = { event };
   if (event === "start") {
-    if (control.status().active) return { ok: false, detail: "Stop the current RT Computer Use session first." };
-    if (phoneReady()?.canStart !== true) return { ok: false, detail: PHONE_CANT_START };
+    const now = control.status();
+    // The phone heard the wake word: its sound starts with that phrase. While its live voice
+    // is muted, that unmutes it, as the wake word on this computer's microphone does.
+    const wake = body.wake === true;
+    if (!(wake && now.active && now.muted && now.voiceSource === "phone")) {
+      if (now.active) return { ok: false, detail: "Stop the current RT Computer Use session first." };
+      if (phoneReady()?.canStart !== true) return { ok: false, detail: PHONE_CANT_START };
+    }
+    if (wake) payload = { event, wake };
   } else if (event === "audio") {
     const data = typeof body.data === "string" ? body.data : "";
     const stream = typeof body.stream === "string" ? body.stream.slice(0, 64) : "";
     if (data.length > PHONE_AUDIO_CHARS || !/^[A-Za-z0-9_-]*$/.test(data) || !stream) return { ok: false, detail: "Invalid phone audio." };
     payload = { event, data, stream, purpose: body.purpose === "wake" ? "wake" : "voice", end: body.end === true };
   } else if (event === "wake") payload = { event, on: body.on === true };
+  // The phone's connection dropped: nobody pressed Stop.
+  else if (event === "stop" && body.lost === true) payload = { event, lost: true };
   return onPhone(payload) ? { ok: true } : { ok: false, detail: WINDOW_CLOSED };
 }
 
@@ -706,10 +754,14 @@ function clamped(value, low, high, fallback) {
 
 async function startComputerUse({
   BrowserWindow, globalShortcut, ipcMain, nativeImage, screen, userData, dataDir, onVoiceState, permissions, actionLimit,
+  // macOS: pictures of the screen and its privacy permissions (computer-macos.cjs).
+  desktopCapturer = null, systemPreferences = null,
   ozone = "", env = process.env, platform = process.platform, driver: suppliedDriver = null,
   createControl = createComputerControl,
   // The paired phone: what the window reported it can do, and how to hand it phone audio and taps.
   phoneReady = () => ({}), onPhone = () => false,
+  // Whether this computer's screen is locked, for someone who starts live voice from the phone.
+  screenLocked = async () => false,
   // Rem's instructions for RT Computer Use when no live voice session holds a queue:
   // resolves to { ok, detail, owner }, whether the window started RT Computer Use's thread
   // and the owner of that thread's Computer access.
@@ -717,15 +769,19 @@ async function startComputerUse({
   // Links in the bar's message open like chat's, and its images and video previews load
   // through the backend (main.js's backendRequest).
   openLink = () => {}, backendRequest = null,
+  // Rem needs the user before RT Computer Use can go on ({ title, body }): the app that covers
+  // Raticode may be the one waiting for them, so main.js shows a notification.
+  onNeedsUser = () => {},
 }) {
   const { support, driver, consent } = suppliedDriver ? { support: { kind: suppliedDriver.kind }, driver: suppliedDriver }
-    : desktopDriver({ platform, env, ozone, dataDir, userData });
+    : desktopDriver({ platform, env, ozone, dataDir, userData, electron: { screen, desktopCapturer, systemPreferences } });
   const capabilities = createCapabilityRegistry();
-  const apps = computerApps({ env });
+  const apps = support.kind === "macos" ? macApps() : computerApps({ env });
   const media = backendRequest && createOverlayMedia({ request: backendRequest });
   let control = null;
   const overlay = createOverlay({
     BrowserWindow, screen, ipcMain, shape: platform === "linux",
+    ...(driver?.kind === "windows" && typeof screen.screenToDipPoint === "function" ? { pixels: windowsPixels(screen, driver) } : {}),
     // A Wayland desktop always composites XWayland windows; plain X11 may not.
     composited: async () => support.kind !== "x11" || Boolean(await driver?.compositing?.()),
     onAction: ({ action, id, value }) => {
@@ -750,14 +806,25 @@ async function startComputerUse({
       permissions,
       actionLimit,
       phoneReady,
+      screenLocked,
       // RT Computer Use's questions in a session Rem directs go to Rem first.
       onQuestion: backendRequest ? (question) => backendRequest("POST", "/api/computer/rem-answer", question) : null,
-      onTurnEnded: backendRequest ? (turn) => backendRequest("POST", "/api/computer/rem-check", turn) : null,
+      onTurnEnded: backendRequest ? async (turn) => {
+        const result = await backendRequest("POST", "/api/computer/rem-check", turn);
+        const { title, body } = result?.notice || {};
+        if (typeof title === "string" && title && typeof body === "string") onNeedsUser({ title, body });
+        return result;
+      } : null,
       // The user stopped RT Computer Use: Rem's goal for it ends too, even between its turns.
       onGoalStop: backendRequest ? (why) => backendRequest("POST", "/api/computer/goal-stop", { why }) : null,
+      // What happened on the bar goes into Rem's record of what RT Computer Use did.
+      onActivity: backendRequest ? (activity) => backendRequest("POST", "/api/computer/activity", activity) : null,
       revokeOwner: (owner) => capabilities.revokeOwner(owner),
-      ownWindows: () => new Set([...BrowserWindow.getAllWindows().map(nativeId), ...overlay.ids()].filter(Boolean)),
+      ownWindows: () => new Set([...BrowserWindow.getAllWindows().map((window) => nativeId(window)), ...overlay.ids()].filter(Boolean)),
+      // /proc tells a window's program on Linux; the macOS driver knows it from the window list.
+      ...(typeof driver.programNames === "function" ? { programNames: driver.programNames } : {}),
       passThrough: () => new Set(overlay.markIds()),
+      overlayWindows: () => new Set(overlay.ids()),
       ownPid: process.pid,
       log: createActionLog(path.join(userData, "computer-use", "actions.jsonl")),
     });

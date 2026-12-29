@@ -3,6 +3,7 @@ package dev.raticode.mobile.live
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import dev.raticode.mobile.browser.VideoFullscreenRules
 import org.json.JSONObject
 
 /**
@@ -22,6 +23,11 @@ object ComputerRemote {
     const val UPDATE_DESKTOP = "Update Raticode on your computer, and turn on RT Computer Use in its Feature Preview, to answer Rem from here."
     /** How often the phone asks while the app is on screen: an approval waits two minutes on the computer. */
     const val INTERVAL_MS = 3000L
+    /** How long an error takes the place of Rem's status on the banner's one line. */
+    const val ERROR_LINE_MS = 8000L
+
+    /** Every page of a paired phone has the banner except the Browser, where the web page (or its full-screen video) gets the room. */
+    fun showsBanner(paired: Boolean, page: String): Boolean = paired && page != VideoFullscreenRules.BROWSER_PAGE
 
     /** Main thread. Reserve each tap before the next one can arrive, even before the card redraws. */
     internal class Requests {
@@ -71,7 +77,9 @@ object ComputerRemote {
     }
 
     /** One OK Rem waits for: an app ("app"), a risky action ("action") or a question with [choices] ("question"). */
-    data class Approval(val id: String, val kind: String, val app: String, val text: String, val choices: List<String>) {
+    data class Approval(val id: String, val kind: String, val app: String, val text: String, val choices: List<String>,
+                        /** What needs a tap or click instead of a spoken answer: [ALLOW] for a warning, [ANY] for the first permission choice. */
+                        val click: String = "") {
         val question get() = kind == "question"
     }
 
@@ -83,19 +91,26 @@ object ComputerRemote {
      * `computer_live`), and also in its `computer.status` answers; an older desktop leaves them at their defaults.
      * [session] names the session the state belongs to, so a late Stop can't end a newer one. [voiceSource] is "phone"
      * while this phone's microphone feeds live voice, "desktop" for the computer's own. [wakeWord] is the computer's
-     * wake word, empty while it's off; [phoneWake] says the computer listens for it in this phone's sound.
+     * wake word, empty while it's off.
      */
     data class View(val supported: Boolean, val reason: String, val active: Boolean, val label: String, val status: String,
                     val paused: Boolean, val steps: Int, val approvals: List<Approval>, val threadId: String?,
                     val session: String = "", val voice: String = "", val voiceStatus: String = "", val voiceSource: String = "",
                     val queue: List<Instruction> = emptyList(), val reply: String = "", val failed: Boolean = false,
-                    val canStart: Boolean = false, val wakeWord: String = "", val phoneWake: Boolean = false,
-                    val preview: Boolean = false) {
+                    val canStart: Boolean = false, val wakeWord: String = "",
+                    val preview: Boolean = false,
+                    /** Goes up with every [reply], so the same words said twice are two replies; 0 from an older desktop. */
+                    val replyNumber: Long = 0) {
         /** This phone's microphone feeds live voice now. */
         val phoneListening get() = voiceSource == PHONE
+        /** Live voice is muted: the computer drops what it hears until "unmute" or the wake word. */
+        val muted get() = voiceStatus == MUTED
     }
 
     const val PHONE = "phone"
+    const val ALLOW = "allow"
+    const val ANY = "any"
+    private const val MUTED = "Muted"
     val VOICES = setOf("", "starting", "listening", "waiting-for-silence")
     val SOURCES = setOf("", "desktop", PHONE)
 
@@ -111,7 +126,8 @@ object ComputerRemote {
                 (0 until minOf(array.length(), 4)).map { array.optString(it).trim().take(40) }.filter { it.isNotEmpty() }
             }.orEmpty()
             Approval(id, kind, item.optString("app").take(60), item.optString("text").take(300),
-                if (kind == "question") choices.ifEmpty { listOf("Continue", "Stop") } else emptyList())
+                if (kind == "question") choices.ifEmpty { listOf("Continue", "Stop") } else emptyList(),
+                item.optString("click").takeIf { it == ALLOW || it == ANY }.orEmpty())
         }
         return View(json.optBoolean("supported", true), json.optString("reason").take(300), json.optBoolean("active"),
             json.optString("label").take(60).ifBlank { "Rem" }, json.optString("status").take(200), json.optBoolean("paused"),
@@ -124,8 +140,8 @@ object ComputerRemote {
                 }
             }.orEmpty(),
             reply = json.optString("reply").take(2000), failed = json.optBoolean("failed"), canStart = json.optBoolean("can_start"),
-            wakeWord = json.optString("wake_word").trim().take(40), phoneWake = json.optBoolean("phone_wake"),
-            preview = json.optBoolean("preview"))
+            wakeWord = json.optString("wake_word").trim().take(40),
+            preview = json.optBoolean("preview"), replyNumber = json.optLong("reply_number").coerceAtLeast(0))
     }
 
     private fun canonicalThread(id: String) = id.isNotBlank() && id.all { it.isLetterOrDigit() || it == '-' || it == '_' }
@@ -140,10 +156,10 @@ object ComputerRemote {
 
     /** Controls only a desktop with `computer_live` takes, sent as `live.control`: this phone's microphone and the queue. */
     fun voiceStart(): JSONObject = JSONObject().put("control", "voice_start")
+    /** Live voice from a phrase that starts with the wake word this phone heard, for a desktop with `computer_wake`. */
+    fun voiceWake(): JSONObject = voiceStart().put("wake", true)
     fun voiceStop(): JSONObject = JSONObject().put("control", "voice_stop")
     fun clearQueue(): JSONObject = JSONObject().put("control", "clear_queue")
-    fun wakeStart(): JSONObject = JSONObject().put("control", "wake_start")
-    fun wakeStop(): JSONObject = JSONObject().put("control", "wake_stop")
     /** What `computer.control` takes from any desktop; the rest go only as `live.control`. */
     val REMOTE_CONTROLS = setOf("answer", "resume", "stop")
 }

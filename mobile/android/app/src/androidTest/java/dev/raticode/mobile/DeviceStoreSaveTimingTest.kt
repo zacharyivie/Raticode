@@ -23,9 +23,9 @@ import javax.crypto.SecretKey
  * It only measures, so it runs on request:
  * `am instrument -w -e storeTiming true -e class dev.raticode.mobile.DeviceStoreSaveTimingTest ...`
  * Each size logs one "StoreTiming" line with the median and slowest of five runs: the
- * whole save and load, then the save's parts (JSON text, AES-GCM with the
- * AndroidKeyStore key as DeviceStore does it, the same with a key held in the app's
- * memory, and writing the file). `-e storeTimingMaxBytes N` skips larger sizes.
+ * whole save and load, then its possible parts: Android's own JSON text, AES-GCM with
+ * the AndroidKeyStore key (how DeviceStore sealed files before DataSeal), the same with
+ * a key held in the app's memory (how it does now), and writing the file. `-e storeTimingMaxBytes N` skips larger sizes.
  */
 class DeviceStoreSaveTimingTest {
     private fun state(target: Int): JSONObject {

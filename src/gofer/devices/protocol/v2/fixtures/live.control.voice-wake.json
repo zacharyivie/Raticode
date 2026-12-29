@@ -1,0 +1,7 @@
+{
+  "version": 2,
+  "type": "live.control",
+  "id": "9c4d5e6f-7081-4c9d-aebf-2a3b4c5d6e7f",
+  "control": "voice_start",
+  "wake": true
+}

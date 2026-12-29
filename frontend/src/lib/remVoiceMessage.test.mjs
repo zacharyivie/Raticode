@@ -78,3 +78,12 @@ test("every phrase names its live voice session, so Rem keeps the session in one
     ]);
   });
 });
+
+test("a phone turn goes with the screened voice message and stays out of later messages", async () => {
+  await withStore(async (store, backend) => {
+    await store.refreshRemHome();
+    await store.sendRemVoiceMessage("call my brother", { replyTimeoutMs: 20, session: "session-a", phoneTurn: "one" });
+    await store.sendRemVoiceMessage("hello", { replyTimeoutMs: 20, session: "session-a" });
+    assert.deepEqual(backend.sent.map(message => message.phone_turn), ["one", undefined]);
+  });
+});

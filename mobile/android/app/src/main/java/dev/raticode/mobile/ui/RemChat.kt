@@ -1,5 +1,6 @@
 package dev.raticode.mobile.ui
 
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
@@ -259,7 +260,8 @@ internal fun groupExtras(extras: List<RemMessage>, loaded: List<RemMessage>, fil
 /**
  * Day labels and stamps as on the desktop. A message without a usable date stays with its neighbors.
  * With [grouped], replies gather under their root message as one [GroupRow], placed where the group's newest message
- * is, so a group with a new reply moves to the end like a Teams channel; the replies of a group in [open] follow it.
+ * is, so a group with a new reply moves to the end like a Teams channel; the replies of a group in [open] follow it, and
+ * under a closed group only what still waits on the user ([RemMessage.openQuestion]).
  * [extras] are the groups' messages from outside [messages].
  */
 internal fun remRows(messages: List<RemMessage>, today: LocalDate = LocalDate.now(), use24Hour: Boolean = false,
@@ -296,14 +298,15 @@ internal fun remRows(messages: List<RemMessage>, today: LocalDate = LocalDate.no
         val isOpen = key in open
         rows.add(GroupRow(lead, maxOf(summary?.count ?: 0, replies.size), summary?.tasks.orEmpty(), summary?.files.orEmpty(), isOpen,
             first, stamp(lead), follows = !first && lead.role != "user"))
-        if (isOpen) {
+        val shown = if (isOpen) replies else replies.filter { it.openQuestion }
+        if (shown.isNotEmpty()) {
             var before: RemMessage? = null
-            for (reply in replies) {
+            for (reply in shown) {
                 val starts = before == null || Rems.startsRun(before.role, before.remId, reply.role, reply.remId)
                 rows.add(MessageRow(reply, starts, stamp(reply), follows = !starts && reply.role != "user", quote = true, group = key))
                 before = reply
             }
-            if (replies.isNotEmpty()) rows.add(GroupEndRow(key))
+            if (isOpen) rows.add(GroupEndRow(key))
         }
         previous = replies.lastOrNull() ?: lead
     }
@@ -347,6 +350,7 @@ internal fun messagesAfter(messages: List<RemMessage>, seenId: String): Int =
 internal fun RemConversation(client: LiveClient, home: RemHome, onTask: (String) -> Unit, onThread: (String) -> Unit, onSuggest: (String) -> Unit,
                              onFollowUp: ((String) -> Unit)? = null, onReply: ((RemReference) -> Unit)? = null,
                              showRequest: Pair<String, Int>? = null, onEditHeld: ((LiveClient.RemHeld) -> Unit)? = null,
+                             onEditUnsent: ((LiveClient.RemUnsent) -> Unit)? = null,
                              foundRequest: Pair<String, Int>? = null, foundWords: List<String> = emptyList(),
                              onHiddenResult: (String) -> Unit = {},
                              onEdit: ((RemRich.Edit) -> Unit)? = null, onEditUnread: ((RemMessage) -> Unit)? = null,
@@ -393,7 +397,7 @@ internal fun RemConversation(client: LiveClient, home: RemHome, onTask: (String)
     // Edit under your last message whose reply you cancelled, while nothing of yours waits on this phone.
     val editable = if (onEdit != null && client.remUnsent.isEmpty() && client.remHeld == null) RemRich.editableCancelledRequest(messages, home) else ""
     val save = rememberRemFileSaver(client)
-    val open = rememberFileOpener(client, save)
+    val open = rememberFileOpener(client, onSave = save)
     // Follow new messages only while you're at the end; reading further up is never interrupted.
     // Saved with the scroll position, so coming back from Tasks or a task finds the chat where you left it.
     var pinned by rememberSaveable { mutableStateOf(true) }
@@ -438,9 +442,10 @@ internal fun RemConversation(client: LiveClient, home: RemHome, onTask: (String)
     // as opening it from Conversations does: once per new message, so Mark as unread sticks until the next one.
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
     val foreground = lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
-    val groupOfRow = remember(rows, groups, home.conversationThreads) {
+    val groupOfRow = remember(rows, groups, opened, home.conversationThreads) {
         val threads = home.conversationThreads.orEmpty().associateBy { it.id }
-        val openedReplies = rows.filterIsInstance<MessageRow>().filter { it.group.isNotBlank() }
+        // A closed group's open question is on screen without the replies before it, so it marks nothing read.
+        val openedReplies = rows.filterIsInstance<MessageRow>().filter { it.group in opened }
             .groupBy({ it.group }, { it.message })
         buildMap {
             for ((id, replies) in openedReplies) {
@@ -459,6 +464,8 @@ internal fun RemConversation(client: LiveClient, home: RemHome, onTask: (String)
         RemConversations.readInChat(home.conversationThreads.orEmpty(), shownGroups, seenThreads, foreground).forEach(mark)
     }
     KeepEndOnShrink(list, pinned, last)
+    // The list's first item is the row above the messages.
+    NearbyThumbnails(client, list) { index -> when (val row = rows.getOrNull(index - 1)) { is MessageRow -> row.message; is GroupRow -> row.root; else -> null } }
     // Where the message with [id] is, opening the group of replies it is in first; -1 when it isn't in the phone's part.
     val reveal: suspend (String) -> Int = { id ->
         val key = if (grouped) groups.keyOf(id)?.takeIf { it != id } else null
@@ -602,7 +609,7 @@ internal fun RemConversation(client: LiveClient, home: RemHome, onTask: (String)
         }
         items(pending, key = { "queued-" + it.id }) { message ->
             val unsent = refused[message.id]
-            if (unsent != null) RemUnsentRow(client, unsent, onSuggest, onReply, onEdit)
+            if (unsent != null) RemUnsentRow(client, unsent, home.filesThread, onEditUnsent)
             else RemQueuedRow(message.text, message.fileIds.map { id -> client.files.firstOrNull { it.id == id }?.name ?: "Attachment" },
                 message.refersTo?.let { id -> home.messages.firstOrNull { it.id == id } }?.let(RemRich::replyTarget), RemSend.queuedNote(client.connected))
         }
@@ -719,8 +726,7 @@ private fun RemReadNow(client: LiveClient, home: RemHome) {
 /** A message the desktop refused stays here with the reason, Try again and Edit, instead of disappearing. */
 @RequiresApi(29)
 @Composable
-private fun RemUnsentRow(client: LiveClient, unsent: LiveClient.RemUnsent, onSuggest: (String) -> Unit, onReply: ((RemReference) -> Unit)?,
-                         onEdit: ((RemRich.Edit) -> Unit)?) {
+private fun RemUnsentRow(client: LiveClient, unsent: LiveClient.RemUnsent, thread: String?, onEdit: ((LiveClient.RemUnsent) -> Unit)?) {
     val message = unsent.message
     var retrying by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(top = 10.dp).semantics { isTraversalGroup = true }, horizontalAlignment = Alignment.End) {
@@ -728,27 +734,25 @@ private fun RemUnsentRow(client: LiveClient, unsent: LiveClient.RemUnsent, onSug
             shape = RoundedCornerShape(18.dp, 18.dp, 6.dp, 18.dp), modifier = Modifier.fillMaxWidth(.82f).wrapContentWidth(Alignment.End)) {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 unsent.replyTo?.let { ReplyQuote(it) }
-                Text(message.text.ifBlank { "Attached files" }, style = MaterialTheme.typography.bodyLarge)
+                if (message.text.isNotBlank()) Text(message.text, style = MaterialTheme.typography.bodyLarge)
+                message.fileIds.forEach { id ->
+                    Text(client.files.firstOrNull { it.id == id }?.name ?: "Attachment", style = MaterialTheme.typography.labelMedium)
+                }
             }
         }
         Text("Didn't send: ${unsent.detail}", Modifier.padding(top = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
             style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
         Row {
             // Files that didn't finish uploading are gone from this phone, so only Edit can send it again.
-            val retry = message.fileIds.all { id -> client.files.any { it.id == id && it.state == "available" } }
+            val retry = RemSend.availableFiles(message.fileIds, client.files, thread) == message.fileIds
             // Offline it waits on this phone, like any message sent from the box.
             if (retry) TextButton(enabled = !retrying, onClick = {
                 retrying = true
                 client.sendRemMessage(message.text, message.fileIds, replyTo = unsent.replyTo, edit = unsent.edit,
                     onCommitted = { client.dismissRemUnsent(message.id) }, onFailed = { retrying = false })
             }) { Text("Try again") }
-            // Edit keeps the reply link, and the earlier message it edits, with the words.
-            TextButton(enabled = !retrying, onClick = {
-                onSuggest(message.text)
-                unsent.replyTo?.let { onReply?.invoke(it) }
-                unsent.edit?.let { onEdit?.invoke(it) }
-                client.dismissRemUnsent(message.id)
-            }) { Text("Edit") }
+            // Edit waits for an empty message box, so the next draft is never mixed into this message.
+            if (onEdit != null) TextButton(enabled = !retrying, onClick = { onEdit(unsent) }) { Text("Edit") }
         }
     }
 }
@@ -908,6 +912,7 @@ private fun RemMessageRow(client: LiveClient, home: RemHome, row: MessageRow, on
                 val reportStats = message.selfWorkReport?.takeIf { it.stats.isNotEmpty() }
                 if (reportStats != null) SelfWorkReportStats(reportStats)
                 else if (body.isNotBlank()) FoldableText(startOpen = newest, toggleColor = MaterialTheme.colorScheme.primary, onFolded = onFolded, reveal = reveal) { SelectionContainer { ChatMarkdown(body, source = source, mentions = message.fileMentions, images = message.imageMode) } }
+                message.computerStep?.let { RemComputerStepCard(client, message.id, it) }
                 RemDetails(message.details, source, message.fileMentions)
                 // From Usage › Verified work, on the card only: the report's text, which Rem reads back, leaves it out.
                 message.selfWorkReport?.takeIf { it.stats.isEmpty() }?.verifiedLine?.takeIf { it.isNotBlank() }?.let {
@@ -1199,7 +1204,7 @@ private fun MessageStampText(stamp: MessageStamp, modifier: Modifier = Modifier)
 
 /** [onOpen], when set, makes the name and size a button that opens the file. */
 @Composable
-internal fun FileChip(name: String, size: Long, onOpen: (() -> Unit)? = null, trailing: @Composable RowScope.() -> Unit = {}) {
+internal fun FileChip(name: String, size: Long, onOpen: (() -> Unit)? = null, thumbnail: androidx.compose.ui.graphics.ImageBitmap? = null, trailing: @Composable RowScope.() -> Unit = {}) {
     Surface(shape = RoundedCornerShape(6.dp), color = LocalContentColor.current.copy(alpha = .07f),
         border = androidx.compose.foundation.BorderStroke(1.dp, LocalContentColor.current.copy(alpha = .22f))) {
         Row(Modifier.padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1208,7 +1213,9 @@ internal fun FileChip(name: String, size: Long, onOpen: (() -> Unit)? = null, tr
                     .testTag("remFileName") else Modifier)
                 .padding(start = 8.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Icon(ThreadIcons.FileText, null, Modifier.size(14.dp))
+                if (thumbnail != null) androidx.compose.foundation.Image(thumbnail, null, Modifier.size(56.dp).clip(RoundedCornerShape(5.dp)).testTag("remFileThumbnail"),
+                    contentScale = androidx.compose.ui.layout.ContentScale.Crop, alignment = Alignment.TopCenter)
+                else Icon(ThreadIcons.FileText, null, Modifier.size(14.dp))
                 Text(name, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     textDecoration = if (onOpen != null) TextDecoration.Underline else null)
                 Text(fileBytes(size), style = MaterialTheme.typography.labelSmall, color = LocalContentColor.current.copy(alpha = .7f))
@@ -1234,24 +1241,28 @@ internal fun rememberRemFileSaver(client: LiveClient): (String, String) -> Unit 
 @RequiresApi(29)
 @Composable
 internal fun RemReplyFiles(client: LiveClient, sent: List<RemFile>, save: (String, String) -> Unit, open: (String, String) -> Unit) {
-    val files = ChatMedia.group(sent, { it.name }) { file -> client.files.firstOrNull { it.id == file.id }?.state }
+    LaunchedEffect(sent, client.fileStreams) { client.showReplies(sent) }
+    // A tapped name plays or shows the file here while it loads; another app is one more tap away.
+    val view = rememberFileOpener(client, showMedia = true, onSave = save)
+    val files = ChatMedia.group(sent, { it.name }) { file -> client.files.firstOrNull { it.id == file.id }?.state ?: file.reply?.let { "available" } }
     if (files.pictures.size > 1) RemPictureGrid(client, files.pictures, save, open)
-    else files.pictures.forEach { file -> RemMediaFile(client, file, MediaKind.IMAGE, open) { OfferedFile(client, file, save, open) } }
+    else files.pictures.forEach { file -> RemMediaFile(client, file, MediaKind.IMAGE, open) { OfferedFile(client, file, save, view, thumbnail = false) } }
     files.rows.forEach { file ->
         val kind = ChatMedia.kind(file.name)
-        if (kind != null) RemMediaFile(client, file, kind, open) { OfferedFile(client, file, save, open) }
-        else OfferedFile(client, file, save, open)
+        if (kind != null) RemMediaFile(client, file, kind, open) { OfferedFile(client, file, save, view, thumbnail = false) }
+        else OfferedFile(client, file, save, view)
     }
     if (files.gone.isNotEmpty()) GoneFilesLine(files.gone.map { it.name })
 }
 
 /**
  * A file Rem sent to this phone. Tapping its name downloads it when needed and then opens it; Download,
- * Save and Open stay beside it. A file that has expired or failed can't be opened and says so.
+ * Save and Open stay beside it. A file that has expired or failed can't be opened and says so. [thumbnail] is off under
+ * a picture or video, which already shows it.
  */
 @RequiresApi(29)
 @Composable
-private fun OfferedFile(client: LiveClient, file: RemFile, onSave: (String, String) -> Unit, onOpen: (String, String) -> Unit) {
+private fun OfferedFile(client: LiveClient, file: RemFile, onSave: (String, String) -> Unit, onOpen: (String, String) -> Unit, thumbnail: Boolean = true) {
     val local = client.files.firstOrNull { it.id == file.id }
     val state = local?.state
     // Held only while the row is on screen, so a file never opens later out of the blue.
@@ -1264,7 +1275,11 @@ private fun OfferedFile(client: LiveClient, file: RemFile, onSave: (String, Stri
         }
     }
     val tap = SentFileTap.of(state)
-    FileChip(file.name, file.size, onOpen = tap?.let { action -> {
+    val drawn = thumbnail && local?.streamed == true
+    val preview = if (drawn) client.mediaPreviews[file.id] else null
+    LaunchedEffect(file.id, drawn, preview == null) { if (drawn && preview == null) client.requestMediaPreview(file.id) }
+    val poster = (preview as? MediaPreview.Ready)?.poster
+    FileChip(file.name, file.size, thumbnail = remember(poster) { poster?.asImageBitmap() }, onOpen = tap?.let { action -> {
         if (action == SentFileTap.DOWNLOAD) client.requestFile(file.id)
         if (action == SentFileTap.OPEN) onOpen(file.id, file.name) else openWhenReady = true
     } }) {
@@ -1468,7 +1483,7 @@ internal fun workStatus(work: RemWork, task: RemTask?, use24Hour: Boolean = fals
 internal fun fileBytes(size: Long): String = when {
     size < 1024 -> "$size B"
     size < 1024 * 1024 -> "${size / 1024} KB"
-    else -> String.format(java.util.Locale.US, "%.1f MB", size / (1024.0 * 1024))
+    else -> FileExplorer.size(size)
 }
 
 /**
@@ -1482,7 +1497,7 @@ internal fun interface RemSender {
 /** The app's [RemSender]. */
 @RequiresApi(29)
 internal fun LiveClient.remSender() = RemSender { text, files, replyTo, edit, onCommitted, onFailed ->
-    sendRemMessage(text, files, replyTo = replyTo, hold = true, edit = edit, onCommitted = onCommitted, onFailed = onFailed)
+    sendRemMessage(text, files, toolSource = "chat", replyTo = replyTo, hold = true, edit = edit, onCommitted = onCommitted, onFailed = onFailed)
 }
 
 /**
@@ -1498,6 +1513,7 @@ internal fun LiveClient.remSender() = RemSender { text, files, replyTo, edit, on
 @Composable
 internal fun RemComposer(client: LiveClient, home: RemHome?, draft: String, replyTo: RemReference? = null, onReplyTo: (RemReference?) -> Unit = {},
                          onShowReply: (String) -> Unit = {}, restored: List<String> = emptyList(), onRestored: () -> Unit = {},
+                         recover: LiveClient.RemUnsent? = null, onRecoveryHandled: () -> Unit = {},
                          handoff: RemHandoff? = null, onHandoffTaken: () -> Unit = {}, edit: RemRich.Edit? = null,
                          onEdit: (RemRich.Edit?) -> Unit = {}, focusRequest: Int = 0, threadReply: RemReference? = null,
                          sender: RemSender = remember(client) { client.remSender() }, onDraft: (String) -> Unit) {
@@ -1604,9 +1620,41 @@ internal fun RemComposer(client: LiveClient, home: RemHome?, draft: String, repl
         runCatching { focus.requestFocus() }
     }
     val replying = home?.turnState == "replying" || "rem.home" in client.desktopBusy
-    // Read when the send is committed, so a reply chosen meanwhile isn't cleared.
-    val currentReply by rememberUpdatedState(replyTo)
-    val currentEdit by rememberUpdatedState(edit)
+    // Check the entire box when Edit arrives, including files on their way from another screen.
+    val occupied = RemSend.hasDraft(draft, attachments,
+        reader.waiting.isNotEmpty() || restored.isNotEmpty() || handoff != null, replyTo, edit)
+    fun restore(message: LiveClient.RemHeld) {
+        onDraft(message.text)
+        attachments = message.fileIds
+        onReplyTo(message.replyTo?.takeUnless { it == threadReply })
+        onEdit(message.edit)
+    }
+    LaunchedEffect(recover) {
+        val unsent = recover ?: return@LaunchedEffect
+        onRecoveryHandled()
+        val id = unsent.message.id
+        if (client.remUnsent[id] !== unsent) return@LaunchedEffect
+        val recovered = RemSend.forEdit(unsent, occupied, client.files, home?.filesThread)
+        if (recovered == null) {
+            notice = AttachNotice("Send or clear your draft, then tap Edit again on the message that didn't send.")
+            return@LaunchedEffect
+        }
+        notice = if (recovered.fileIds == unsent.message.fileIds) null else AttachNotice("Some files are unavailable. Attach them again before sending.")
+        restore(recovered)
+        client.dismissRemUnsent(id)
+    }
+    // A queue failure can arrive before the box has redrawn after Send. Check the new draft after that redraw.
+    var notQueued by remember { mutableStateOf<LiveClient.RemHeld?>(null) }
+    LaunchedEffect(notQueued) {
+        val message = notQueued ?: return@LaunchedEffect
+        notQueued = null
+        if (occupied || recover != null) {
+            client.keepRemUnsent(message, "Couldn't queue this message.")
+            notice = AttachNotice("Send or clear your draft, then tap Edit in Rem's chat to recover the other message.")
+        } else {
+            restore(message)
+        }
+    }
     val canAttach = home?.filesThread != null && client.connected && room > 0
     // Files still uploading don't hold up Send; one that stopped has to be removed or attached again first.
     val ready = attachments.all { id -> client.files.any { it.id == id && it.state in setOf("offered", "receiving", "available") } }
@@ -1682,12 +1730,8 @@ internal fun RemComposer(client: LiveClient, home: RemHome?, draft: String, repl
                     sender.send(words, sent, target, outgoing,
                         onCommitted = { sending = sending - sent.toSet() },
                         onFailed = {
-                            // Not queued: it comes back ahead of anything typed since, so nothing is lost.
                             sending = sending - sent.toSet()
-                            onDraft(RemSend.restoredDraft(words, latestDraft))
-                            attachments = RemSend.restoredFiles(sent, attachments, AttachPlan.MAX_FILES)
-                            if (currentReply == null && linked != null) onReplyTo(linked)
-                            if (currentEdit == null && edited != null) onEdit(edited)
+                            notQueued = LiveClient.RemHeld(words, sent, target, edited)
                         })
                 }, enabled = RemSend.canSend(held, ready, reader.waiting.isNotEmpty(), editNotice?.canSend != false,
                     draft.isNotBlank() || attachments.isNotEmpty() || kept.isNotEmpty()),

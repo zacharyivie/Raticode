@@ -319,6 +319,22 @@ def test_every_semver_copy_has_the_range_redos_fix_and_the_shipped_one_a_review(
     assert reviews.get(f"semver@{shipped}", {}).get("version") == shipped
 
 
+def test_the_build_tools_axios_has_its_december_fix():
+    """GHSA-6746-99mh-37fc (CVE-2026-139876, 22 December 2026): axios before 1.21.0 can throw
+    an uncaught exception while it cleans up a fetch signal. Only wait-on uses it, in the
+    development scripts, but the release audit counts build tools too."""
+    lock = json.loads((ROOT / "frontend/package-lock.json").read_text())
+    copies = {
+        path: entry
+        for path, entry in lock["packages"].items()
+        if path.endswith("node_modules/axios")
+    }
+    assert copies
+    for path, entry in copies.items():
+        assert tuple(int(part) for part in entry["version"].split(".")) >= (1, 21, 0), path
+        assert entry.get("dev") is True, f"{path} ships now, so it needs a license review"
+
+
 def test_the_shipped_filelock_has_its_december_lock_fixes_and_a_review():
     """filelock before 4.3.0 has 30 advisories published 4 December 2026 (CVE-2026-144333 to
     CVE-2026-144405), several of them another local account turning a lock into a write or

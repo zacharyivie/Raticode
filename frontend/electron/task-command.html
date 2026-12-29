@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>Review command · Raticode</title>
+  <link rel="stylesheet" href="../node_modules/@xterm/xterm/css/xterm.css">
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 26px 28px; font: 14px/1.5 system-ui,sans-serif; color: #202737; background: white; }
+    h1 { margin: 0; font-size: 20px; letter-spacing: -.02em; }
+    p { color: #475569; margin: 8px 0 16px; }
+    code { display: block; padding: 14px; border-radius: 7px; background: #f1f5f9; border: 1px solid #d7dee8; font: 15px/1.6 monospace; font-variant-ligatures: none; white-space: break-spaces; overflow-wrap: anywhere; }
+    #program { margin: 12px 0 0; font-size: 13px; }
+    #program span { font-family: monospace; color: #202737; overflow-wrap: anywhere; }
+    footer { display: flex; align-items: center; gap: 10px; margin-top: 20px; }
+    #status { margin-right: auto; color: #475569; font-size: 13px; overflow-wrap: anywhere; }
+    button { font: 600 14px system-ui; padding: 8px 18px; border: 1px solid #d7dee8; background: white; border-radius: 7px; cursor: pointer; color: inherit; }
+    #run { color: white; background: #4f46e5; border-color: #4f46e5; }
+    button:hover { filter: brightness(.94); }
+    button:disabled { opacity: .5; cursor: default; }
+    #terminal { margin-top: 16px; padding: 12px; border-radius: 7px; background: #101827; }
+    body:has(#terminal:not([hidden])) :is(h1,p) { display: none; }
+  </style>
+</head>
+<body>
+  <h1>Run this command as you?</h1>
+  <p>Raticode will run it in your home folder with your account’s permissions, outside the worker’s sandbox. Only the exit status goes back to the task.</p>
+  <code dir="ltr"></code>
+  <p id="program">Program: <span dir="ltr"></span></p>
+  <div id="terminal" hidden></div>
+  <footer>
+    <span id="status" role="status"></span>
+    <button id="cancel" autofocus>Cancel</button>
+    <button id="run" disabled>Run</button>
+  </footer>
+  <script src="../node_modules/@xterm/xterm/lib/xterm.js"></script>
+  <script src="task-terminal.js"></script>
+</body>
+</html>

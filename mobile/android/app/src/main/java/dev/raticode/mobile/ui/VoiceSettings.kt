@@ -12,6 +12,8 @@ import android.speech.RecognitionSupportCallback
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.toggleable
@@ -28,6 +30,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.raticode.mobile.R
+import dev.raticode.mobile.live.ComputerMicService
+import dev.raticode.mobile.live.ComputerRemote
 import dev.raticode.mobile.live.LiveClient
 import dev.raticode.mobile.voice.AssistantSupport
 import dev.raticode.mobile.voice.RemSpeaker
@@ -47,6 +51,10 @@ import java.util.Locale
 internal fun VoiceAssistantSettings(client: LiveClient) {
     val context = LocalContext.current
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    if (client.paired) {
+        WakeWordSettings(client)
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    }
     if (Build.VERSION.SDK_INT < 31) {
         Text("Voice mode needs Android 12 or newer, for speech recognition that stays on the phone.", style = MaterialTheme.typography.bodyMedium)
         return
@@ -121,15 +129,44 @@ internal fun VoiceAssistantSettings(client: LiveClient) {
     else Text("Edit your Quick Settings and drag in the Talk to Rem tile.", style = MaterialTheme.typography.bodySmall, color = muted)
 }
 
+/** RT Computer Use by voice alone: listening for the computer's wake word on this phone, and its updates read aloud. */
+@RequiresApi(29)
 @Composable
-private fun VoiceSwitch(title: String, detail: String, checked: Boolean, tag: String, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag(tag).toggleable(checked, role = Role.Switch, onValueChange = onChange),
-        verticalAlignment = Alignment.CenterVertically) {
+private fun WakeWordSettings(client: LiveClient) {
+    val context = LocalContext.current
+    val word = client.computerWakeWord
+    val microphone = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { if (it) client.startComputerWake() }
+    Text("Wake word", style = MaterialTheme.typography.titleSmall)
+    VoiceSwitch(if (word.isEmpty()) "Listen for the wake word" else "Listen for “$word”", if (word.isEmpty())
+        "Turn on the wake word on your computer first, in Settings > Developer > Feature Preview > RT Computer Use. This phone uses the same word."
+        else "Say it and your request to talk to Rem on your computer, even with the screen off or the phone locked. This phone listens for the word itself, so nothing you say leaves it before the word.",
+        client.computerWakeOn, "wakeListen", enabled = client.computerWakeOn || word.isNotEmpty()) { on ->
+        if (!on) client.stopComputerListening()
+        else if (ComputerMicService.permitted(context)) client.startComputerWake()
+        else microphone.launch(android.Manifest.permission.RECORD_AUDIO)
+    }
+    client.desktopErrors[ComputerRemote.STATUS]?.let {
+        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.testTag("wakeError"))
+    }
+    VoiceSwitch(READ_UPDATES, READ_UPDATES_DETAIL, client.computerReadUpdates, "wakeReadUpdates", onChange = client::chooseReadUpdates)
+    if (client.computerReadUpdates) VoiceOutputStatus()
+    if (Build.VERSION.SDK_INT >= 31) VoiceSwitch("Use a Bluetooth headset's microphone",
+        "While this phone listens, music in the headset sounds like a phone call. Off: the phone's own microphone listens, which hears less from a pocket.",
+        client.computerHeadsetMic, "wakeHeadsetMic", onChange = client::chooseHeadsetMic)
+}
+
+internal const val READ_UPDATES = "Read updates aloud"
+internal const val READ_UPDATES_DETAIL = "While this phone listens or talks, it speaks RT Computer Use's short messages and questions, and says when it's done, through your headset when one is connected. Also while the phone is locked."
+
+@Composable
+internal fun VoiceSwitch(title: String, detail: String, checked: Boolean, tag: String, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag(tag).toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = onChange),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.bodyLarge)
             Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Switch(checked, null)
+        Switch(checked, null, enabled = enabled)
     }
 }
 

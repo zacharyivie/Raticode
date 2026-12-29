@@ -10,6 +10,8 @@ on-screen approvals through the same admin route the phone uses, and every quest
 is recorded.
 
 With --reaction, time the first correct click on a newly revealed square instead.
+With --voice, time each of four queued live voice instructions from Rem taking it to its
+first input.
 See benchmarks/README.md for trial outputs and timing boundaries.
 
 usage: .venv/bin/python benchmarks/computer_use_live.py [options] OUTDIR PROVIDER[:MODEL] ...
@@ -40,6 +42,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(ROOT / "src"))
 
 from benchmarks import computer_reaction as reaction  # noqa: E402
+from benchmarks import computer_voice_steps as voice_steps  # noqa: E402
 from gofer.core.provider_groups import ACP_PERMISSION_MODE_PROVIDERS  # noqa: E402
 from gofer.ui import chat  # noqa: E402
 from gofer.ui.computer_tools import (  # noqa: E402
@@ -49,7 +52,7 @@ from gofer.ui.computer_tools import (  # noqa: E402
     SERVICE_URL_ENV,
     UNAVAILABLE,
 )
-from gofer.ui.desktop_grants import post  # noqa: E402
+from gofer.ui.desktop_grants import post, thread_owner  # noqa: E402
 
 ELECTRON = ROOT / "frontend" / "node_modules" / "electron" / "dist" / "electron"
 HOST = ROOT / "frontend" / "electron" / "tests" / "computer-host.cjs"
@@ -65,13 +68,40 @@ PROMPT = os.environ.get("RATICODE_COMPUTER_LIVE_PROMPT") or (
 )
 
 
+def own_display() -> tuple[subprocess.Popen[bytes], str]:
+    """An Xvfb on a number Xvfb itself picked as free. The browser tests search upward from
+    1000 and two can land on one display; a model must never see or click another test."""
+    read, write = os.pipe()
+    options = ["-displayfd", str(write), "-screen", "0", "1920x1080x24", "-nolisten", "tcp"]
+    server = subprocess.Popen(["Xvfb", *options], pass_fds=[write], stderr=subprocess.DEVNULL)
+    os.close(write)
+    with os.fdopen(read) as pipe:
+        number = pipe.readline().strip()
+    if not number:
+        raise RuntimeError("Xvfb didn't start")
+    return server, f":{number}"
+
+
 class Host:
     def __init__(self, out: Path) -> None:
         self.file = out / "host.json"
         self.file.unlink(missing_ok=True)
-        env = {**os.environ, "RATICODE_TEST_COMPUTER_HOST_FILE": str(self.file)}
+        self.display, display = own_display()
+        env = {
+            **os.environ,
+            "RATICODE_TEST_COMPUTER_HOST_FILE": str(self.file),
+            # As background-display.cjs sets for its own display: no desktop session.
+            "RATICODE_TEST_BACKGROUND_DISPLAY": "1",
+            "DISPLAY": display,
+            "XDG_SESSION_TYPE": "x11",
+            "NO_AT_BRIDGE": "1",
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent/raticode-test-session-bus",
+        }
+        for name in ("WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_PID"):
+            env.pop(name, None)
+        electron = [str(ELECTRON), "--no-sandbox", "--disable-gpu", "--ozone-platform=x11"]
         self.process = subprocess.Popen(
-            [str(ELECTRON), "--no-sandbox", "--disable-gpu", str(HOST)],
+            [*electron, "--password-store=basic", str(HOST)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=(out / "host.log").open("w"),
@@ -81,6 +111,8 @@ class Host:
         deadline = time.monotonic() + 60
         while not self.file.exists():
             if self.process.poll() is not None or time.monotonic() > deadline:
+                self.process.kill()
+                self.display.terminate()
                 raise RuntimeError(f"The computer host didn't start; see {out / 'host.log'}")
             time.sleep(0.2)
         time.sleep(0.3)
@@ -112,6 +144,8 @@ class Host:
             self.process.wait(timeout=15)
         except subprocess.TimeoutExpired:
             self.process.kill()
+        self.display.terminate()
+        self.display.wait(timeout=15)
 
 
 def approve(host: Host, stop: threading.Event, asked: list[dict[str, Any]]) -> None:
@@ -145,7 +179,12 @@ def gof_shim(out: Path) -> Path:
 
 
 async def turn(
-    provider: str, model: str, project: Path, data: Path, reaction_start: Path | None = None
+    provider: str,
+    model: str,
+    project: Path,
+    data: Path,
+    reaction_start: Path | None = None,
+    voice: tuple[Host, int] | None = None,
 ) -> list[dict[str, Any]]:
     workflow: dict[str, Any] = {
         "projectRoot": str(project),
@@ -158,6 +197,14 @@ async def turn(
     if reaction_start is not None:
         prompt = reaction.PROMPT
         reaction_start.touch()
+    if voice is not None:
+        host, seed = voice
+        prompt = voice_steps.MESSAGE
+        queue = {
+            "owner": thread_owner(workflow),
+            "instructions": voice_steps.instructions(seed),
+        }
+        workflow.update(remComputerVoice=True, remVoicePlan=host.send({"voice": queue})["plan"])
     async for event in chat.stream_workflow_chat(
         provider,
         model,
@@ -175,7 +222,12 @@ async def turn(
 
 
 def _run_trial(
-    provider: str, model: str, folder: Path, host: Host, seed: int | None = None
+    provider: str,
+    model: str,
+    folder: Path,
+    host: Host,
+    seed: int | None = None,
+    voice: bool = False,
 ) -> dict[str, Any]:
     project = folder / "project"
     data = folder / "data"
@@ -189,13 +241,14 @@ def _run_trial(
         host.send({"target": ["/usr/bin/python3", str(TARGET), str(result), code]})
         time.sleep(2)
     else:
-        host.send({"target": ["/usr/bin/python3", reaction.__file__, str(result), str(seed)]})
+        script = voice_steps.__file__ if voice else reaction.__file__
+        host.send({"target": ["/usr/bin/python3", script, str(result), str(seed)]})
         deadline = time.monotonic() + 10
         while not result.exists():
             if time.monotonic() >= deadline:
                 raise RuntimeError("The blank reaction target did not open")
             time.sleep(0.01)
-        reaction_start = result.with_suffix(".start")
+        reaction_start = None if voice else result.with_suffix(".start")
     shim = gof_shim(folder)
     chat.ensure_local_gofer_cli = lambda _data: shim  # type: ignore[assignment]
     asked: list[dict[str, Any]] = []
@@ -207,7 +260,8 @@ def _run_trial(
     events: list[dict[str, Any]] = []
     timed_out = False
     try:
-        task = turn(provider, model, project, data, reaction_start)
+        speaking = (host, seed) if voice and seed is not None else None
+        task = turn(provider, model, project, data, reaction_start, speaking)
         events = asyncio.run(asyncio.wait_for(task, TURN_SECONDS))
     except Exception as exc:  # noqa: BLE001 - recorded in the summary
         timed_out = isinstance(exc, TimeoutError)
@@ -215,6 +269,8 @@ def _run_trial(
     ended = time.monotonic()
     stop.set()
     computer_calls = host.send({"timings": True})["calls"]
+    if voice:
+        host.send({"voiceEnd": True})
     approver.join(timeout=2)
     errors.extend(str(e.get("error")) for e in events if e.get("type") == "error")
     try:
@@ -247,6 +303,9 @@ def _run_trial(
     if seed is None:
         typed = json.loads(result.read_text()).get("typed") if result.exists() else None
         summary.update(code=code, typed=typed, passed=typed == code, reply_has_code=code in reply)
+    elif voice:
+        summary.update(voice_steps.score(computer_calls, json.loads(result.read_text()), seed))
+        summary["seed"] = seed
     else:
         summary["seed"] = seed
         cutoff = min(ended, started + TURN_SECONDS)
@@ -258,17 +317,24 @@ def _run_trial(
 
 
 def run(
-    provider: str, model: str, out: Path, host: Host, *, seed: int | None = None, trials: int = 1
+    provider: str,
+    model: str,
+    out: Path,
+    host: Host,
+    *,
+    seed: int | None = None,
+    trials: int = 1,
+    voice: bool = False,
 ) -> dict[str, Any]:
     folder = out / (f"{provider}-{model.replace('/', '_')}" if model else provider)
     shutil.rmtree(folder, ignore_errors=True)
     if seed is None:
         return _run_trial(provider, model, folder, host)
     samples = [
-        _run_trial(provider, model, folder / f"trial-{i + 1}", host, seed + i)
+        _run_trial(provider, model, folder / f"trial-{i + 1}", host, seed + i, voice)
         for i in range(trials)
     ]
-    summary = reaction.summarize(samples)
+    summary = voice_steps.summarize(samples) if voice else reaction.summarize(samples)
     summary["trials"] = samples
     (folder / "summary.json").write_text(json.dumps(summary, indent=2))
     return summary
@@ -279,16 +345,20 @@ def main() -> None:
         description="Live RT Computer Use check. Uses provider allowance.", allow_abbrev=False
     )
     parser.add_argument("--reaction", action="store_true", help="time clicks on a new square")
-    parser.add_argument("--seed", type=int, help="first reaction seed (default 0)")
-    parser.add_argument("--trials", type=int, help="reaction turns per selection (default 1)")
+    parser.add_argument("--voice", action="store_true", help="time queued live voice instructions")
+    parser.add_argument("--seed", type=int, help="first seed (default 0)")
+    parser.add_argument("--trials", type=int, help="turns per selection (default 1)")
     parser.add_argument("outdir", type=Path)
     parser.add_argument("providers", nargs="+", metavar="PROVIDER[:MODEL]")
     args = parser.parse_args()
-    if not args.reaction and (args.seed is not None or args.trials is not None):
-        parser.error("--seed and --trials require --reaction")
+    if args.reaction and args.voice:
+        parser.error("--reaction and --voice are separate runs")
+    timed = args.reaction or args.voice
+    if not timed and (args.seed is not None or args.trials is not None):
+        parser.error("--seed and --trials require --reaction or --voice")
     if args.trials is not None and args.trials < 1:
         parser.error("--trials must be positive")
-    seed = (args.seed or 0) if args.reaction else None
+    seed = (args.seed or 0) if timed else None
     out = args.outdir.resolve()
     out.mkdir(parents=True, exist_ok=True)
     os.environ[FEATURE_ENV] = "1"
@@ -299,8 +369,10 @@ def main() -> None:
     try:
         for item in args.providers:
             provider, _, model = item.partition(":")
-            summary = run(provider, model, out, host, seed=seed, trials=args.trials or 1)
-            if args.reaction:
+            summary = run(
+                provider, model, out, host, seed=seed, trials=args.trials or 1, voice=args.voice
+            )
+            if timed:
                 print(json.dumps({k: v for k, v in summary.items() if k != "trials"}), flush=True)
             else:
                 keys = ("provider", "passed", "typed", "code", "seconds", "errors")

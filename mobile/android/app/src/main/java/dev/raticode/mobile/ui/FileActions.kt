@@ -1,5 +1,11 @@
 package dev.raticode.mobile.ui
 
+import androidx.compose.ui.platform.testTag
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -54,22 +60,31 @@ private data class OpenProblem(val id: String, val name: String, val message: St
  */
 @androidx.annotation.RequiresApi(29)
 @Composable
-internal fun rememberFileOpener(client: LiveClient, onSave: (String, String) -> Unit): (String, String) -> Unit {
+internal fun rememberFileOpener(client: LiveClient, showMedia: Boolean = false, onSave: (String, String) -> Unit): (String, String) -> Unit {
     val context = LocalContext.current
     var problem by remember { mutableStateOf<OpenProblem?>(null) }
     var inApp by remember { mutableStateOf<Pair<String, String>?>(null) }
-    inApp?.let { (id, name) -> InAppFileDialog(client, id, name, onClose = { inApp = null }, onSave = { inApp = null; onSave(id, name) }) }
+    // A file shown here that the user wants in another app instead.
+    var elsewhere by remember { mutableStateOf<Pair<String, String>?>(null) }
+    inApp?.let { (id, name) -> InAppFileDialog(client, id, name, onClose = { inApp = null }, onSave = { inApp = null; onSave(id, name) },
+        onElsewhere = if (client.streams(id)) ({ inApp = null; elsewhere = id to name }) else null) }
+    var getting by remember { mutableStateOf<Pair<String, String>?>(null) }
+    getting?.let { (id, name) -> client.copying[id]?.let { GettingFile(name, it) { client.stopCopy(id); getting = null } } }
     problem?.let { current ->
         AlertDialog(onDismissRequest = { problem = null }, title = { Text("Can't open ${current.name}") }, text = { Text(current.message) },
             confirmButton = { TextButton(onClick = { problem = null; onSave(current.id, current.name) }) { Text("Save instead") } },
             dismissButton = { TextButton(onClick = { problem = null }) { Text("Close") } })
     }
-    return remember(client, context) {
-        { id, name ->
+    val open = remember(client, context) {
+        { id: String, name: String, here: Boolean ->
             if (OpenedFiles.isInstaller(name))
                 problem = OpenProblem(id, name, "Raticode can't install apps. Save the file, then open it from your Files app to install it.")
             else if (FileExplorer.inAppFirst(name, OpenedFiles.mimeType(name))) inApp = id to name
-            else client.openFile(id) { result ->
+            // A streamed file shows its first part at once here; another app needs the whole file first.
+            else if (here && client.streams(id) && FileExplorer.viewer(name).let { it == FileViewer.PDF || it == FileViewer.AUDIO ||
+                    showMedia && (it == FileViewer.IMAGE || it == FileViewer.VIDEO) }) inApp = id to name
+            else { getting = id to name; client.openFile(id) { result ->
+                getting = null
                 val file = result.getOrNull()
                 problem = when {
                     // The download finished after a lock came on: nothing opens over the lock.
@@ -84,7 +99,20 @@ internal fun rememberFileOpener(client: LiveClient, onSave: (String, String) -> 
                         OpenProblem(id, name, "No app on this phone can open $kind. Save it instead, or install an app that opens it.")
                     }
                 }
-            }
+            } }
         }
     }
+    LaunchedEffect(elsewhere) { elsewhere?.let { (id, name) -> elsewhere = null; open(id, name, false) } }
+    return remember(open) { { id, name -> open(id, name, true) } }
+}
+
+/** A large file on its way to another app, which can only open it once it is whole. */
+@Composable
+private fun GettingFile(name: String, progress: Float, onStop: () -> Unit) {
+    AlertDialog(onDismissRequest = onStop, modifier = Modifier.testTag("gettingFile"), title = { Text(name) }, text = {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Getting the whole file for another app, ${percent(progress)}")
+            LinearProgressIndicator({ progress }, Modifier.fillMaxWidth())
+        }
+    }, confirmButton = { TextButton(onClick = onStop) { Text("Stop") } })
 }

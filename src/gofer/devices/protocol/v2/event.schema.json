@@ -574,7 +574,7 @@
               "size": {
                 "type": "integer",
                 "minimum": 0,
-                "maximum": 10485760
+                "maximum": 9007199254740991
               },
               "sha256": {
                 "type": "string",
@@ -2639,7 +2639,7 @@
             } } } }
           },
           {
-            "$comment": "With conversation_search, rem.history can read one conversation by root_id. Use the first returned reply ID as before to read omitted replies. This does not advance the chat history cursor.",
+            "$comment": "With conversation_search, rem.history can read one conversation by root_id. Use the first returned reply ID as before to read omitted replies. This does not advance the chat history cursor. With conversation_pages, each page contains the root and up to 50 replies, oldest first. earlier counts omitted replies. When conversation_id changes after Clear history, discard loaded pages and pending reads. reply_seq orders replies and previous_reply_seq identifies the preceding visible reply or zero at the start.",
             "if": { "properties": { "payload": { "properties": {
               "op": { "const": "rem.history" }, "params": { "required": ["root_id"] }
             } } } },
@@ -3159,6 +3159,7 @@
                   "rem.run.retry_review",
                   "rem.run.wake",
                   "rem.send_to",
+                  "rem.computer_continue",
                   "rem.take_back",
                   "rem.task.create",
                   "rem.task.delete",
@@ -4809,6 +4810,7 @@
                   "rem.run.wake",
                   "rem.search",
                   "rem.send_to",
+                  "rem.computer_continue",
                   "rem.take_back",
                   "rem.task",
                   "rem.task.create",

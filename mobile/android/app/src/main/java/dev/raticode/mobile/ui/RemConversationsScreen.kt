@@ -10,6 +10,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -18,6 +19,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
@@ -83,7 +85,10 @@ internal fun ColumnScope.RemConversationsScreen(client: LiveClient, home: RemHom
     val threads = home?.conversationThreads.orEmpty()
     var query by rememberSaveable { mutableStateOf("") }
     var selected by rememberSaveable(stateSaver = SelectedConversationSaver) { mutableStateOf<RemConversationThread?>(null) }
-    val open = openId?.let { id -> selected?.takeIf { it.id == id } ?: threads.firstOrNull { it.id == id } ?: RemConversationThread(id, "Conversation") }
+    val openedHistory = if (openId != null && home != null) rememberSaveable(openId) { home.historyId } else null
+    val cleared = openedHistory != null && openedHistory != home?.historyId
+    LaunchedEffect(cleared) { if (cleared) { selected = null; onOpen(null) } }
+    val open = openId?.takeUnless { cleared }?.let { id -> selected?.takeIf { it.id == id } ?: threads.firstOrNull { it.id == id } ?: RemConversationThread(id, "Conversation") }
     fun canChange() = client.connected && client.desktopControl
     // Closed sections, by name, kept while threads open and close and across a rotation.
     var closed by rememberSaveable { mutableStateOf("") }
@@ -94,7 +99,7 @@ internal fun ColumnScope.RemConversationsScreen(client: LiveClient, home: RemHom
     // A Rem the desktop no longer lists shows everyone, as in the chat.
     val remId = remFilter?.takeIf { id -> home == null || (home.severalRems && home.rems.any { it.id == id }) }
     val words = if (home?.conversationSearch != false) query.trim() else ""
-    val results = remember(words, mine, remId) { ConversationResults() }
+    val results = remember(home?.historyId, words, mine, remId) { ConversationResults() }
     // Re-read the same number of pages after recreation. Never put a growing result list in the saved state.
     var pages by rememberSaveable(words, mine, remId) { mutableIntStateOf(1) }
     val position = key(words, mine, remId) { rememberLazyListState() }
@@ -129,7 +134,7 @@ internal fun ColumnScope.RemConversationsScreen(client: LiveClient, home: RemHom
     Box(Modifier.weight(1f)) {
         DesktopGate(client, "rem.home", "Loading Rem's conversations from your desktop…") {
             if (home == null) return@DesktopGate
-            if (open != null) saved.SaveableStateProvider("conversation-${open.id}") {
+            if (open != null) saved.SaveableStateProvider("conversation-${home.historyId}-${open.id}") {
                 ConversationThreadView(client, home, open, onTask, onRead = { read ->
                     onChange(RemConversations.change(read, read = true))
                     if (selected?.id == read.id) selected = read.copy(unread = false, forYou = false)
@@ -413,18 +418,24 @@ internal fun ConversationThreadView(client: LiveClient, home: RemHome, thread: R
                                     writable: Boolean = client.desktopControl, sender: RemSender? = null,
                                     onRead: (RemConversationThread) -> Unit = {}) {
     // Each thread keeps its own draft, quote, files and place.
-    key(thread.id) { ConversationThreadBody(client, home, thread, onTask, writable && home.replies, sender, onRead) }
+    key(home.historyId, thread.id) { ConversationThreadBody(client, home, thread, onTask, writable && home.replies, sender, onRead) }
 }
+
+private class ConversationPosition(val list: LazyListState, val followEnd: Boolean)
 
 @RequiresApi(29)
 @Composable
 private fun ConversationThreadBody(client: LiveClient, home: RemHome, thread: RemConversationThread, onTask: (String) -> Unit,
-                                   canReply: Boolean, sender: RemSender?, onRead: (RemConversationThread) -> Unit) {
+                                   canReply: Boolean, sender: RemSender?,
+                                   onRead: (RemConversationThread) -> Unit) {
+    val pages = client.loadedConversation(home.historyId, thread.id)
+    var loading by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
     var direct by remember { mutableStateOf(emptyList<RemMessage>()) }
     var earlier by remember { mutableIntStateOf(0) }
     var loadingEarlier by remember { mutableStateOf(false) }
     var earlierFailed by remember { mutableStateOf(false) }
-    val cached = client.remEarlierExtras + client.remEarlier + home.replyExtras + home.messages
+    val cached = pages.messages + client.remEarlierExtras + client.remEarlier + home.replyExtras + home.messages
     val messages = remember(thread.id, cached, direct) { RemConversations.messages(thread.id, cached, direct) }
     // Some replies before the direct page may already be on the phone. Keep the desktop's
     // cursor for the next request, but offer only the number of replies still missing.
@@ -437,14 +448,16 @@ private fun ConversationThreadBody(client: LiveClient, home: RemHome, thread: Re
     // Keep the sequence paired with the message selected at open, even across a refresh during Retry.
     val selected = remember { thread }
     val target = remember(messages) { RemConversations.readTarget(selected, messages) }
-    val incomplete = home.conversationSearch && direct.isEmpty() && messages.size <= selected.replies
-    val missing = messages.isEmpty() || incomplete || (selected.unread && target == null && earlier == 0)
+    val incomplete = !home.conversationPages && home.conversationSearch && direct.isEmpty() && messages.size <= selected.replies
+    val missing = messages.isEmpty() || incomplete ||
+        (selected.unread && target == null && earlier == 0 && pages.messages.isEmpty())
     var requested by remember(client.connected, missing) { mutableStateOf(false) }
     var attempt by remember { mutableIntStateOf(0) }
     val load = { requested = false; attempt += 1 }
     LaunchedEffect(missing, client.connected, attempt) {
         if (missing && client.connected) {
-            if (home.conversationSearch) {
+            if (home.conversationPages) client.loadConversationPage(home.historyId, thread.id, "")
+            else if (home.conversationSearch) {
                 client.conversationMessages(selected.id)?.let { page ->
                     earlier = page.earlier
                     direct = page.messages
@@ -466,6 +479,9 @@ private fun ConversationThreadBody(client: LiveClient, home: RemHome, thread: Re
         ConversationThreadWaiting(thread, client.connected, error, load)
         return
     }
+    // Page-only tickets live as long as these replies. Prefer fresh titles from the chat.
+    val currentTickets = LocalRemTickets.current
+    val tickets = remember(pages.tickets, currentTickets) { pages.tickets + currentTickets }
     val first = messages.first()
     val inThread = remember(messages) { messages.mapTo(HashSet()) { it.id } }
     // Your messages to this thread still in this phone's outbox, until the computer's chat has them.
@@ -473,8 +489,28 @@ private fun ConversationThreadBody(client: LiveClient, home: RemHome, thread: Re
         val known = cached.mapTo(HashSet()) { it.id } + inThread
         client.remQueued.filter { it.refersTo in inThread && it.id !in known }
     }
-    val last = messages.size + queued.size - 1
-    val list = rememberLazyListState(initialFirstVisibleItemIndex = last)
+    val before = remember(thread, messages, home.conversationPages) {
+        if (home.conversationPages) RemConversations.before(thread, messages) else null
+    }
+    val rows = remember(messages, before) { if (before == null) messages else listOf(first, null) + messages.drop(1) }
+    val last = rows.size + queued.size - 1
+    // The earlier replies button or a page above the reader can change while a task is open.
+    // Save the actual message and its pixel offset, resolving its new row only on return.
+    val position = rememberSaveable(saver = listSaver<ConversationPosition, Any>(
+        save = { position ->
+            val state = position.list
+            val item = state.layoutInfo.visibleItemsInfo.firstOrNull {
+                it.index >= state.firstVisibleItemIndex && it.key != "earlier-replies"
+            }
+            if (item == null || !state.canScrollForward) emptyList() else listOf(item.key, item.offset)
+        },
+        restore = { (id, offset) ->
+            val index = rows.indexOfFirst { it?.id == id }
+            // A saved anchor means there was more to read, even within the final row.
+            if (index < 0) null else ConversationPosition(LazyListState(index, -(offset as Int)), followEnd = false)
+        }
+    )) { ConversationPosition(LazyListState(last), followEnd = true) }
+    val list = position.list
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
     val foreground = lifecycle.isAtLeast(Lifecycle.State.RESUMED)
     val visible by remember(list, target) { derivedStateOf { list.layoutInfo.visibleItemsInfo.any { it.key == target } } }
@@ -486,30 +522,65 @@ private fun ConversationThreadBody(client: LiveClient, home: RemHome, thread: Re
         }
     }
     // Follow new messages only while you're at the end; reading further up is never interrupted.
-    var pinned by rememberSaveable { mutableStateOf(true) }
+    var pinned by remember(list) { mutableStateOf(position.followEnd) }
     LaunchedEffect(list) {
         snapshotFlow { list.isScrollInProgress to !list.canScrollForward }.collect { (scrolling, atEnd) -> if (scrolling || atEnd) pinned = atEnd }
     }
     val newest = queued.lastOrNull()?.id ?: messages.last().id
     LaunchedEffect(newest) { if (pinned) scrollToEnd(list, last) }
     KeepEndOnShrink(list, pinned, last)
+    NearbyThumbnails(client, list) { rows.getOrNull(it) }
     var draft by rememberSaveable { mutableStateOf("") }
     // The message the next one quotes; none replies to the thread's first message.
     var replyTo by rememberSaveable(stateSaver = ReplyTargetSaver) { mutableStateOf<RemReference?>(null) }
     var focusRequest by remember { mutableIntStateOf(0) }
     val reply: (RemMessage) -> Unit = { message -> replyTo = RemRich.replyTarget(message).takeIf { message.id != first.id }; focusRequest += 1 }
     val scope = rememberCoroutineScope()
+    var place by remember { mutableStateOf<Pair<Any, Int>?>(null) }
+    // Resolve the key after Compose has installed the new list, so a refresh
+    // during the request can't leave an index pointing at the wrong reply.
+    LaunchedEffect(pages) {
+        val (id, offset) = place ?: return@LaunchedEffect
+        place = null
+        val index = rows.indexOfFirst { it?.id == id }
+        if (index > 0) list.scrollToItem(index, -offset)
+    }
+    fun earlier() {
+        if (before == null || loading) return
+        pinned = false
+        loading = true
+        failed = false
+        scope.launch {
+            failed = !client.loadConversationPage(home.historyId, thread.id, before)
+            loading = false
+            if (failed) return@launch
+            // Keep the first visible reply at its pixel offset, even with the root
+            // and the button above it. The user may have scrolled while we loaded.
+            place = list.layoutInfo.visibleItemsInfo.firstOrNull { it.index >= 2 }?.let { it.key to it.offset }
+        }
+    }
     // The box's quote scrolls up to the message it quotes.
     val show: (String) -> Unit = { id ->
-        messages.indexOfFirst { it.id == id }.takeIf { it >= 0 }?.let { index -> pinned = false; scope.launch { list.animateScrollToItem(index) } }
+        rows.indexOfFirst { it?.id == id }.takeIf { it >= 0 }?.let { index ->
+            pinned = false
+            scope.launch { list.animateScrollToItem(index) }
+        }
     }
     val save = rememberRemFileSaver(client)
-    val open = rememberFileOpener(client, save)
+    val open = rememberFileOpener(client, onSave = save)
     val appSender = remember(client) { client.remSender() }
     Column(Modifier.fillMaxSize()) {
         LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("remConversationThread"), state = list, contentPadding = PaddingValues(12.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            items(messages, key = { it.id }) { message ->
+            items(rows, key = { it?.id ?: "earlier-replies" }) { message ->
+                if (message == null) {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        TextButton(onClick = ::earlier, enabled = !loading, modifier = Modifier.testTag("conversationEarlier")) {
+                            Text(if (loading) "Loading earlier replies…" else if (failed) "Retry loading earlier replies" else "Load earlier replies")
+                        }
+                    }
+                    return@items
+                }
                 val person = if (message.role == "user") null else Rems.byId(home.rems, Rems.authorOf(message.remId), home.remsFormer)
                 val author = person?.name ?: "You"
                 // Yours on a soft tint of your bubble colour, as on the desktop.
@@ -527,7 +598,7 @@ private fun ConversationThreadBody(client: LiveClient, home: RemHome, thread: Re
                             SelectionContainer {
                                 if (person == null) Text(body, style = MaterialTheme.typography.bodyMedium)
                                 // The size of the text before, as shared threads draw Markdown.
-                                else CompositionLocalProvider(LocalMarkdownStyle provides threadMarkdownStyle()) {
+                                else CompositionLocalProvider(LocalMarkdownStyle provides threadMarkdownStyle(), LocalRemTickets provides tickets) {
                                     ChatMarkdown(body, source = source, mentions = message.fileMentions, images = message.imageMode)
                                 }
                             }

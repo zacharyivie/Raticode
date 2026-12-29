@@ -1,6 +1,7 @@
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermission
+import java.security.MessageDigest
 import java.util.Properties
 
 plugins {
@@ -166,11 +167,30 @@ tasks.withType<Test>().configureEach {
     systemProperty("user.country", "US")
 }
 
+// sherpa-onnx comes from a GitHub release rather than a signed Maven repository, so its exact bytes are pinned here.
+val sherpaOnnxSha256 = "7744a3a8f08f017d59c2d8ed8d9b700345561f5abe9f4e06dc6eaef3a0b977b4"
+val checkSherpaOnnx by tasks.registering {
+    val library = configurations.detachedConfiguration(dependencies.create("com.k2fsa.sherpa.onnx:sherpa-onnx-static-link-onnxruntime:${libs.versions.sherpaOnnx.get()}@aar"))
+    val expected = sherpaOnnxSha256
+    inputs.files(library)
+    doLast {
+        val digest = MessageDigest.getInstance("SHA-256")
+        inputs.files.singleFile.inputStream().use { stream ->
+            val buffer = ByteArray(1 shl 16)
+            while (true) { val count = stream.read(buffer); if (count < 0) break; digest.update(buffer, 0, count) }
+        }
+        val actual = digest.digest().joinToString("") { "%02x".format(it) }
+        check(actual == expected) { "sherpa-onnx's Android library has SHA-256 $actual, not the reviewed $expected." }
+    }
+}
+tasks.named("preBuild") { dependsOn(checkSherpaOnnx) }
+
 dependencies {
     // CVE-2026-102554: Guava before 33.7.2 can be made to allocate gigabytes while deserializing. GeckoView brings in 33.3.1.
     constraints { implementation(libs.guava) { because("CVE-2026-102554 is fixed in 33.7.2") } }
     implementation(libs.geckoview)
     implementation(libs.androidx.webkit)
+    implementation(libs.sherpa.onnx) { artifact { type = "aar" } }
     implementation(libs.gson)
     implementation(libs.commonmark)
     implementation(libs.commonmark.tables)

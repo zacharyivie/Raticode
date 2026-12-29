@@ -197,7 +197,12 @@ def resume_run(
         run = home.store.get(db, "runs", identity)
         config = home.store.setting(db, "config")
         if run["state"] == "paused":
-            home.authorize(config, run.get("pending_recipe") or run["recipe"])
+            recipe = dict(run.get("pending_recipe") or run["recipe"])
+            task = home.store.get(db, "tasks", run["task_id"])
+            recipe["project_dir"] = home.store.edited_project(db, run, task) or recipe.get(
+                "project_dir"
+            )
+            home.authorize(config, recipe)
         return {"run": home.store.resume_paused(db, run, config, by=by)}
 
     return home.store.command(f"run.resume:{identity}", payload, operation, db=db)
@@ -346,22 +351,25 @@ def instruct(
         if task.get("deleted_at"):
             raise ValueError("This task was deleted")
         config = home.store.setting(db, "config")
-        home.authorize(config, task)
+        stopped = run["state"] in {"blocked", "cancelled", "paused"}
         source = (
             (run.get("pending_recipe") or run["recipe"])
-            if run["state"] in ACTIVE | {"blocked", "cancelled", "paused"}
+            if stopped or run["state"] in ACTIVE
             else task
         )
         recipe = {k: source[k] for k in Recipe.model_fields if k in source}
+        previous_project = run["recipe"].get("project_dir")
+        if stopped and (edited := home.store.edited_project(db, run, task)):
+            recipe["project_dir"] = edited
         patch = dict(recipe_patch or {})
         if set(patch) - set(Recipe.model_fields):
             raise ValueError("Unknown follow-up task fields")
-        # A thread works in one folder. Work moved to another project, such as
-        # implementing what a research task proposed, continues in a new thread
-        # there, as a task edit that changes the project already does.
-        moved = "project_dir" in patch and patch["project_dir"] != recipe.get("project_dir")
+        # A thread works in one folder. Work moved to another project, by this patch
+        # or by an edit since the run, continues in a new thread there, such as
+        # implementing what a research task proposed.
         changed_kind = patch.get("type", recipe["type"]) != recipe["type"]
         recipe.update(patch)
+        moved = recipe.get("project_dir") != previous_project
         if changed_kind:
             recipe["prompt"] = body.strip()
             recipe["execution_mode"] = "work"
@@ -379,6 +387,8 @@ def instruct(
             follow_ups = [*previous, body.strip()][-MAX_FOLLOW_UPS:]
             recipe["prompt"] = follow_up_prompt(base, follow_ups)
         updated = Recipe.model_validate(recipe, context=saved_schedule(source)).model_dump()
+        # What this follow-up will run, never the saved task: a follow-up that names a
+        # usable project was refused for the folder it replaces.
         home.authorize(config, updated)
         # A repeating task changes only through an explicit task update. A
         # follow-up's patch applies to this run, so a one-off question asked
@@ -454,9 +464,8 @@ def instruct(
             begin_cycle(run, "work", config=config)
             home.store.restore_self_work_pass(db, run)
             if moved:
-                run["thread_id"] = str(uuid4())
-                run.pop("verification_thread_id", None)
-                home.store.provision_thread(db, run, "execute")
+                run["project_revision"] = task["revision"]
+                home.store.start_in_project(db, run, previous_project)
             home.store.put(db, "runs", run)
         else:
             run = home.store.add_run(

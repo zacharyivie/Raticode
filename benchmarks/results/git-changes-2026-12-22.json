@@ -1,0 +1,871 @@
+{
+ "date": "2026-12-22",
+ "baseline": "61c52bdec581",
+ "machine": "16 cores, Linux, Xvfb with software graphics, load average 30-65 from other work",
+ "method": "production builds, old and new run at the same moment, 3 rounds a size; a build that hit its 80 s limit has only the steps it reached",
+ "sizes": {
+  "0": {
+   "arrow key, folders closed, ms": {
+    "before": {
+     "median": 44.8,
+     "rounds": [
+      51.5,
+      44.8,
+      28.7
+     ]
+    },
+    "after": {
+     "median": 25.2,
+     "rounds": [
+      50.5,
+      25.2,
+      23.7
+     ]
+    }
+   },
+   "arrow key, folders closed, renderer CPU ms": {
+    "before": {
+     "median": 23,
+     "rounds": [
+      26,
+      23,
+      21
+     ]
+    },
+    "after": {
+     "median": 22,
+     "rounds": [
+      22,
+      23,
+      20
+     ]
+    }
+   },
+   "busy ms per second, Workflows view, idle": {
+    "before": {
+     "median": 56.8,
+     "rounds": [
+      69.3,
+      56.8,
+      32
+     ]
+    },
+    "after": {
+     "median": 57.5,
+     "rounds": [
+      57.5,
+      63,
+      40
+     ]
+    }
+   },
+   "open a 300-file folder, ms": {
+    "before": {
+     "median": 230.3,
+     "rounds": [
+      428.4,
+      230.3,
+      176.5
+     ]
+    },
+    "after": {
+     "median": 216,
+     "rounds": [
+      453.7,
+      216,
+      212.9
+     ]
+    }
+   },
+   "arrow key, 331 rows, ms": {
+    "before": {
+     "median": 85.6,
+     "rounds": [
+      105.8,
+      85.6,
+      83.7
+     ]
+    },
+    "after": {
+     "median": 91.9,
+     "rounds": [
+      91.9,
+      60.6,
+      93.2
+     ]
+    }
+   },
+   "arrow key, 331 rows, renderer CPU ms": {
+    "before": {
+     "median": 49,
+     "rounds": [
+      49,
+      49,
+      49
+     ]
+    },
+    "after": {
+     "median": 49,
+     "rounds": [
+      49,
+      53,
+      49
+     ]
+    }
+   },
+   "busy ms per second, Files view, idle": {
+    "before": {
+     "median": 122.6,
+     "rounds": [
+      124.4,
+      82.4,
+      122.6
+     ]
+    },
+    "after": {
+     "median": 105.5,
+     "rounds": [
+      105.5,
+      94,
+      166.6
+     ]
+    }
+   },
+   "open Changes, ms": {
+    "before": {
+     "median": 121.5,
+     "rounds": [
+      121.5,
+      91.2,
+      225.9
+     ]
+    },
+    "after": {
+     "median": 129.4,
+     "rounds": [
+      98.4,
+      129.4,
+      142.3
+     ]
+    }
+   },
+   "page elements with Changes open": {
+    "before": {
+     "median": 3895,
+     "rounds": [
+      3895,
+      3895,
+      3895
+     ]
+    },
+    "after": {
+     "median": 3895,
+     "rounds": [
+      3895,
+      3895,
+      3895
+     ]
+    }
+   },
+   "stage one file, ms": {
+    "before": null,
+    "after": null
+   },
+   "stage one file, renderer CPU ms": {
+    "before": null,
+    "after": null
+   },
+   "heap MB": {
+    "before": {
+     "median": 26.5,
+     "rounds": [
+      24.5,
+      31.2,
+      26.5
+     ]
+    },
+    "after": {
+     "median": 25.3,
+     "rounds": [
+      33.5,
+      25.3,
+      23
+     ]
+    }
+   },
+   "jump to the last change": {
+    "after": [
+     null,
+     null,
+     null
+    ]
+   }
+  },
+  "200": {
+   "arrow key, folders closed, ms": {
+    "before": {
+     "median": 45.4,
+     "rounds": [
+      31.9,
+      73.7,
+      45.4
+     ]
+    },
+    "after": {
+     "median": 25.4,
+     "rounds": [
+      19.5,
+      31.3,
+      25.4
+     ]
+    }
+   },
+   "arrow key, folders closed, renderer CPU ms": {
+    "before": {
+     "median": 37,
+     "rounds": [
+      37,
+      39,
+      34
+     ]
+    },
+    "after": {
+     "median": 23,
+     "rounds": [
+      16,
+      25,
+      23
+     ]
+    }
+   },
+   "busy ms per second, Workflows view, idle": {
+    "before": {
+     "median": 94.3,
+     "rounds": [
+      132.5,
+      94.3,
+      37
+     ]
+    },
+    "after": {
+     "median": 57.2,
+     "rounds": [
+      73.5,
+      57.2,
+      23.9
+     ]
+    }
+   },
+   "open a 300-file folder, ms": {
+    "before": {
+     "median": 568.5,
+     "rounds": [
+      1574.4,
+      568.5,
+      311.4
+     ]
+    },
+    "after": {
+     "median": 314.2,
+     "rounds": [
+      314.2,
+      469.4,
+      153.8
+     ]
+    }
+   },
+   "arrow key, 331 rows, ms": {
+    "before": {
+     "median": 402.6,
+     "rounds": [
+      524.9,
+      402.6,
+      172.4
+     ]
+    },
+    "after": {
+     "median": 70.3,
+     "rounds": [
+      148.4,
+      70.3,
+      37.5
+     ]
+    }
+   },
+   "arrow key, 331 rows, renderer CPU ms": {
+    "before": {
+     "median": 275,
+     "rounds": [
+      282,
+      275,
+      203
+     ]
+    },
+    "after": {
+     "median": 48,
+     "rounds": [
+      53,
+      48,
+      46
+     ]
+    }
+   },
+   "busy ms per second, Files view, idle": {
+    "before": {
+     "median": 383.6,
+     "rounds": [
+      421.1,
+      383.6,
+      185.1
+     ]
+    },
+    "after": {
+     "median": 121.3,
+     "rounds": [
+      181.7,
+      121.3,
+      54.6
+     ]
+    }
+   },
+   "open Changes, ms": {
+    "before": {
+     "median": 1009.2,
+     "rounds": [
+      1802.1,
+      1009.2,
+      425.5
+     ]
+    },
+    "after": {
+     "median": 351.8,
+     "rounds": [
+      416.8,
+      351.8,
+      94.1
+     ]
+    }
+   },
+   "page elements with Changes open": {
+    "before": {
+     "median": 7335,
+     "rounds": [
+      7335,
+      7335,
+      7335
+     ]
+    },
+    "after": {
+     "median": 4790,
+     "rounds": [
+      4790,
+      4790,
+      4790
+     ]
+    }
+   },
+   "stage one file, ms": {
+    "before": {
+     "median": 506,
+     "rounds": [
+      506,
+      935.4,
+      242.3
+     ]
+    },
+    "after": {
+     "median": 154.8,
+     "rounds": [
+      194.7,
+      154.8,
+      71.2
+     ]
+    }
+   },
+   "stage one file, renderer CPU ms": {
+    "before": {
+     "median": 784,
+     "rounds": [
+      784,
+      894,
+      716
+     ]
+    },
+    "after": {
+     "median": 174,
+     "rounds": [
+      174,
+      174,
+      144
+     ]
+    }
+   },
+   "heap MB": {
+    "before": {
+     "median": 42.8,
+     "rounds": [
+      18.7,
+      48.7,
+      42.8
+     ]
+    },
+    "after": {
+     "median": 37.7,
+     "rounds": [
+      38.9,
+      29.8,
+      37.7
+     ]
+    }
+   },
+   "jump to the last change": {
+    "after": [
+     {
+      "ms": 232,
+      "rowsInView": 8,
+      "lastRow": "folder-17/archive/threads/thread-000199.md",
+      "sameHeight": true,
+      "rowsDrawn": 50
+     },
+     {
+      "ms": 97,
+      "rowsInView": 8,
+      "lastRow": "folder-17/archive/threads/thread-000199.md",
+      "sameHeight": true,
+      "rowsDrawn": 50
+     },
+     {
+      "ms": 25,
+      "rowsInView": 8,
+      "lastRow": "folder-17/archive/threads/thread-000199.md",
+      "sameHeight": true,
+      "rowsDrawn": 50
+     }
+    ]
+   }
+  },
+  "2000": {
+   "arrow key, folders closed, ms": {
+    "before": {
+     "median": 250.7,
+     "rounds": [
+      369.1,
+      250.7,
+      182
+     ]
+    },
+    "after": {
+     "median": 32.6,
+     "rounds": [
+      35.6,
+      32.6,
+      29.1
+     ]
+    }
+   },
+   "arrow key, folders closed, renderer CPU ms": {
+    "before": {
+     "median": 192,
+     "rounds": [
+      234,
+      192,
+      148
+     ]
+    },
+    "after": {
+     "median": 22,
+     "rounds": [
+      25,
+      22,
+      21
+     ]
+    }
+   },
+   "busy ms per second, Workflows view, idle": {
+    "before": {
+     "median": 279.1,
+     "rounds": [
+      346.8,
+      200.6,
+      279.1
+     ]
+    },
+    "after": {
+     "median": 67.1,
+     "rounds": [
+      87.6,
+      67.1,
+      52
+     ]
+    }
+   },
+   "open a 300-file folder, ms": {
+    "before": {
+     "median": 3310.1,
+     "rounds": [
+      3310.1,
+      3063.7,
+      4197.4
+     ]
+    },
+    "after": {
+     "median": 187.9,
+     "rounds": [
+      348.4,
+      187.9,
+      146.6
+     ]
+    }
+   },
+   "arrow key, 331 rows, ms": {
+    "before": {
+     "median": 2043.7,
+     "rounds": [
+      2664.2,
+      2043.7,
+      1681.9
+     ]
+    },
+    "after": {
+     "median": 86.7,
+     "rounds": [
+      108.5,
+      74.6,
+      86.7
+     ]
+    }
+   },
+   "arrow key, 331 rows, renderer CPU ms": {
+    "before": {
+     "median": 1913,
+     "rounds": [
+      1880,
+      1913,
+      2737
+     ]
+    },
+    "after": {
+     "median": 51,
+     "rounds": [
+      51,
+      52,
+      50
+     ]
+    }
+   },
+   "busy ms per second, Files view, idle": {
+    "before": {
+     "median": 1000.7,
+     "rounds": [
+      1000.7,
+      1002,
+      999.4
+     ]
+    },
+    "after": {
+     "median": 122.2,
+     "rounds": [
+      122.2,
+      85.7,
+      146.2
+     ]
+    }
+   },
+   "open Changes, ms": {
+    "before": {
+     "median": 12702.6,
+     "rounds": [
+      16856.7,
+      8548.6
+     ]
+    },
+    "after": {
+     "median": 281.4,
+     "rounds": [
+      217,
+      281.4,
+      292.8
+     ]
+    }
+   },
+   "page elements with Changes open": {
+    "before": {
+     "median": 37971,
+     "rounds": [
+      37971
+     ]
+    },
+    "after": {
+     "median": 4862,
+     "rounds": [
+      4862,
+      4862,
+      4862
+     ]
+    }
+   },
+   "stage one file, ms": {
+    "before": null,
+    "after": {
+     "median": 148.4,
+     "rounds": [
+      148.4,
+      171.4,
+      138.8
+     ]
+    }
+   },
+   "stage one file, renderer CPU ms": {
+    "before": null,
+    "after": {
+     "median": 184,
+     "rounds": [
+      194,
+      174,
+      184
+     ]
+    }
+   },
+   "heap MB": {
+    "before": null,
+    "after": {
+     "median": 32.7,
+     "rounds": [
+      32.7,
+      34,
+      26.1
+     ]
+    }
+   },
+   "jump to the last change": {
+    "after": [
+     {
+      "ms": 135,
+      "rowsInView": 8,
+      "lastRow": "folder-17/archive/threads/thread-001999.md",
+      "sameHeight": true,
+      "rowsDrawn": 50
+     },
+     {
+      "ms": 147,
+      "rowsInView": 8,
+      "lastRow": "folder-17/archive/threads/thread-001999.md",
+      "sameHeight": true,
+      "rowsDrawn": 50
+     },
+     {
+      "ms": 74,
+      "rowsInView": 8,
+      "lastRow": "folder-17/archive/threads/thread-001999.md",
+      "sameHeight": true,
+      "rowsDrawn": 50
+     }
+    ]
+   }
+  },
+  "11687": {
+   "arrow key, folders closed, ms": {
+    "before": {
+     "median": 2026.4,
+     "rounds": [
+      4279.4,
+      2026.4,
+      711.5
+     ]
+    },
+    "after": {
+     "median": 27.8,
+     "rounds": [
+      16.5,
+      34.2,
+      27.8
+     ]
+    }
+   },
+   "arrow key, folders closed, renderer CPU ms": {
+    "before": {
+     "median": 1627,
+     "rounds": [
+      2010,
+      1627,
+      1223
+     ]
+    },
+    "after": {
+     "median": 22,
+     "rounds": [
+      22,
+      22,
+      25
+     ]
+    }
+   },
+   "busy ms per second, Workflows view, idle": {
+    "before": {
+     "median": 914.6,
+     "rounds": [
+      999.8,
+      914.6,
+      704.6
+     ]
+    },
+    "after": {
+     "median": 83.5,
+     "rounds": [
+      126.3,
+      83.5,
+      33.6
+     ]
+    }
+   },
+   "open a 300-file folder, ms": {
+    "before": {
+     "median": 26036.3,
+     "rounds": [
+      26036.3,
+      26396,
+      9047
+     ]
+    },
+    "after": {
+     "median": 227.3,
+     "rounds": [
+      464.2,
+      227.3,
+      147.8
+     ]
+    }
+   },
+   "arrow key, 331 rows, ms": {
+    "before": {
+     "median": 7596.2,
+     "rounds": [
+      9207.4,
+      5985
+     ]
+    },
+    "after": {
+     "median": 71,
+     "rounds": [
+      153.7,
+      71,
+      43.5
+     ]
+    }
+   },
+   "arrow key, 331 rows, renderer CPU ms": {
+    "before": {
+     "median": 7942.5,
+     "rounds": [
+      8510,
+      7375
+     ]
+    },
+    "after": {
+     "median": 56,
+     "rounds": [
+      59,
+      46,
+      56
+     ]
+    }
+   },
+   "busy ms per second, Files view, idle": {
+    "before": {
+     "median": 1001.4,
+     "rounds": [
+      1001.4
+     ]
+    },
+    "after": {
+     "median": 193.9,
+     "rounds": [
+      193.9,
+      194.1,
+      74.5
+     ]
+    }
+   },
+   "open Changes, ms": {
+    "before": null,
+    "after": {
+     "median": 363.4,
+     "rounds": [
+      577.2,
+      363.4,
+      118.6
+     ]
+    }
+   },
+   "page elements with Changes open": {
+    "before": null,
+    "after": {
+     "median": 5250,
+     "rounds": [
+      5250,
+      5250,
+      5250
+     ]
+    }
+   },
+   "stage one file, ms": {
+    "before": null,
+    "after": {
+     "median": 233.1,
+     "rounds": [
+      339.7,
+      233.1,
+      79.2
+     ]
+    }
+   },
+   "stage one file, renderer CPU ms": {
+    "before": null,
+    "after": {
+     "median": 300,
+     "rounds": [
+      300,
+      320,
+      236
+     ]
+    }
+   },
+   "heap MB": {
+    "before": null,
+    "after": {
+     "median": 45.8,
+     "rounds": [
+      45.8,
+      42,
+      53.3
+     ]
+    }
+   },
+   "jump to the last change": {
+    "after": [
+     {
+      "ms": 138,
+      "rowsInView": 8,
+      "lastRow": "folder-17/archive/threads/thread-011686.md",
+      "sameHeight": true,
+      "rowsDrawn": 37
+     },
+     {
+      "ms": 158,
+      "rowsInView": 8,
+      "lastRow": "folder-17/archive/threads/thread-011686.md",
+      "sameHeight": true,
+      "rowsDrawn": 37
+     },
+     {
+      "ms": 35,
+      "rowsInView": 8,
+      "lastRow": "folder-17/archive/threads/thread-011686.md",
+      "sameHeight": true,
+      "rowsDrawn": 37
+     }
+    ]
+   }
+  }
+ }
+}

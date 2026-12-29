@@ -165,6 +165,7 @@ object RemSearch {
      */
     fun keepEarlier(earlier: List<RemMessage>, previous: RemHome?, current: RemHome): List<RemMessage> {
         if (earlier.isEmpty()) return earlier
+        if (previous != null && previous.historyId != current.historyId) return emptyList()
         if (current.earlier == 0 && current.messages.isNotEmpty() || current.messages.isEmpty()) return emptyList()
         val before = previous?.messages ?: return earlier
         val ids = current.messages.mapTo(HashSet()) { it.id }

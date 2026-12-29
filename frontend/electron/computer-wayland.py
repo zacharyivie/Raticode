@@ -107,7 +107,9 @@ def start(remember=False, restore_token=""):
 # cursor position. Take a one-shot compositor snapshot, then unload it.
 # KWin lists an app's menus and panels (xdg_popup) as their own windows above
 # it. It sets their parent from the protocol, which a client can't point at
-# another client's surface.
+# another client's surface. An X11 app's menus (override-redirect windows, such
+# as Steam's) are listed too, but KWin never gives them a parent. managed is
+# false for those alone, and their pid comes from the X server, not the app.
 SCRIPT = """
 const windows = workspace.stackingOrder.filter(w => !w.minimized &&
     (!w.desktops.length || w.desktops.includes(workspace.currentDesktopForScreen(w.output))) &&
@@ -117,7 +119,7 @@ const data = {
     windows: windows.map(w => ({
         id: String(w.internalId), active: w === workspace.activeWindow,
         frame: w.frameGeometry, pid: w.pid, app: String(w.resourceClass),
-        popup: w.popupWindow === true,
+        popup: w.popupWindow === true, unmanaged: w.managed === false,
         parent: w.transientFor ? String(w.transientFor.internalId) : ""
     }))
 };

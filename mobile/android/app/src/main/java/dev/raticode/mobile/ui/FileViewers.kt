@@ -2,7 +2,6 @@ package dev.raticode.mobile.ui
 
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
-import android.graphics.ImageDecoder
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.pdf.PdfRenderer
@@ -55,6 +54,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import dev.raticode.mobile.live.ChatImageMode
 import dev.raticode.mobile.live.CodeHighlight
 import dev.raticode.mobile.live.FileExplorer
+import dev.raticode.mobile.live.PdfSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -267,19 +267,10 @@ internal fun WebPreview(html: String, label: String, modifier: Modifier = Modifi
 /** A picture with pinch and double-tap zoom. Animated GIF and WebP pictures play. */
 @RequiresApi(29)
 @Composable
-internal fun PictureView(load: ((ByteArray?) -> Unit) -> Unit, label: String, onProblem: () -> Unit, modifier: Modifier = Modifier) {
+internal fun PictureView(load: ((Drawable?) -> Unit) -> Unit, label: String, onProblem: () -> Unit, modifier: Modifier = Modifier) {
     var drawable by remember { mutableStateOf<Drawable?>(null) }
     var failed by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        load { bytes ->
-            if (bytes == null) { failed = true; return@load }
-            // Decoding big pictures takes a moment; keep the screen responsive.
-            Thread({
-                val decoded = try { runCatching { decodePicture(bytes) }.getOrNull() } finally { bytes.fill(0) }
-                android.os.Handler(android.os.Looper.getMainLooper()).post { if (decoded == null) failed = true else drawable = decoded }
-            }, "file-picture").apply { isDaemon = true; start() }
-        }
-    }
+    LaunchedEffect(Unit) { load { decoded -> if (decoded == null) failed = true else drawable = decoded } }
     DisposableEffect(drawable) { val d = drawable; (d as? AnimatedImageDrawable)?.start(); onDispose { (d as? AnimatedImageDrawable)?.stop() } }
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
@@ -304,19 +295,6 @@ internal fun PictureView(load: ((ByteArray?) -> Unit) -> Unit, label: String, on
     }
 }
 
-/** Decodes with Android's own decoder, at most about 2,048 pixels on the longer side. HEIC and AVIF need a phone that reads them. */
-@RequiresApi(29)
-private fun decodePicture(bytes: ByteArray): Drawable {
-    val source = ImageDecoder.createSource(java.nio.ByteBuffer.wrap(bytes.copyOf()))
-    return ImageDecoder.decodeDrawable(source) { decoder, info, _ ->
-        val side = maxOf(info.size.width, info.size.height)
-        var sample = 1
-        while (side / sample > 2048) sample *= 2
-        decoder.setTargetSampleSize(sample)
-        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-    }
-}
-
 /** What a PDF view is showing. */
 private sealed interface PdfState {
     data object Loading : PdfState
@@ -331,20 +309,26 @@ private sealed interface PdfState {
  */
 @RequiresApi(29)
 @Composable
-internal fun PdfView(load: ((ByteArray?) -> Unit) -> Unit, label: String, onProblem: () -> Unit, modifier: Modifier = Modifier) {
+internal fun PdfView(load: ((PdfSource?) -> Unit) -> Unit, label: String, onProblem: () -> Unit, modifier: Modifier = Modifier) {
     val context = androidx.compose.ui.platform.LocalContext.current
     var state by remember { mutableStateOf<PdfState>(PdfState.Loading) }
+    var gone by remember { mutableStateOf(false) }
+    DisposableEffect(Unit) { onDispose { gone = true } }
     LaunchedEffect(Unit) {
-        load { bytes ->
-            if (bytes == null) { state = PdfState.Failed("This PDF couldn't be read on this phone."); return@load }
-            state = try { openPdf(context.cacheDir, bytes) } catch (_: SecurityException) {
-                PdfState.Failed("This PDF is protected with a password. Open it in another app.")
-            } catch (_: Exception) { PdfState.Failed("This phone can't show this PDF.") } finally { bytes.fill(0) }
+        load { source ->
+            if (source == null) { state = PdfState.Failed("This PDF couldn't be read. Check that your computer is connected."); return@load }
+            // A streamed PDF is read from the computer here, so not on the main thread.
+            Thread({
+                val opened = try { openPdf(context.cacheDir, source) } catch (_: SecurityException) {
+                    PdfState.Failed("This PDF is protected with a password. Open it in another app.")
+                } catch (_: Exception) { PdfState.Failed("This phone can't show this PDF.") } finally { (source as? PdfSource.Bytes)?.bytes?.fill(0) }
+                android.os.Handler(android.os.Looper.getMainLooper()).post { if (gone) close(opened) else state = opened }
+            }, "file-pdf").apply { isDaemon = true; start() }
         }
     }
     DisposableEffect(state) {
-        val open = state as? PdfState.Ready
-        onDispose { open?.let { synchronized(it.renderer) { it.renderer.close() }; it.descriptor.close() } }
+        val open = state
+        onDispose { close(open) }
     }
     var zoomed by remember { mutableStateOf<Bitmap?>(null) }
     zoomed?.let { page -> MediaImageViewer(page.asImageBitmap(), label, onClose = { zoomed = null }) }
@@ -371,8 +355,20 @@ internal fun PdfView(load: ((ByteArray?) -> Unit) -> Unit, label: String, onProb
 }
 
 @RequiresApi(29)
-private fun openPdf(cache: java.io.File, bytes: ByteArray): PdfState.Ready {
-    val descriptor = if (Build.VERSION.SDK_INT >= 30) {
+private fun openPdf(cache: java.io.File, source: PdfSource): PdfState.Ready {
+    val descriptor = when (source) { is PdfSource.Open -> source.descriptor; is PdfSource.Bytes -> bytesDescriptor(cache, source.bytes) }
+    return try { PdfState.Ready(PdfRenderer(descriptor), descriptor) } catch (error: Exception) { descriptor.close(); throw error }
+}
+
+/** Closed away from the main thread: a page being drawn may still wait for the computer. */
+private fun close(state: PdfState) {
+    val open = state as? PdfState.Ready ?: return
+    Thread({ synchronized(open.renderer) { open.renderer.close() }; open.descriptor.close() }, "file-pdf-close").apply { isDaemon = true; start() }
+}
+
+@RequiresApi(29)
+private fun bytesDescriptor(cache: java.io.File, bytes: ByteArray): ParcelFileDescriptor =
+    if (Build.VERSION.SDK_INT >= 30) {
         val fd = android.system.Os.memfd_create("raticode-pdf", 0)
         java.io.FileOutputStream(fd).use { it.write(bytes) }
         android.system.Os.lseek(fd, 0, android.system.OsConstants.SEEK_SET)
@@ -382,8 +378,6 @@ private fun openPdf(cache: java.io.File, bytes: ByteArray): PdfState.Ready {
         val file = java.io.File(folder, java.util.UUID.randomUUID().toString())
         try { file.writeBytes(bytes); ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY) } finally { file.delete() }
     }
-    return try { PdfState.Ready(PdfRenderer(descriptor), descriptor) } catch (error: Exception) { descriptor.close(); throw error }
-}
 
 private fun renderPage(renderer: PdfRenderer, index: Int, width: Int): Bitmap? = synchronized(renderer) {
     runCatching {
@@ -417,10 +411,11 @@ internal fun codeLanguage(name: String) = FileExplorer.language(name)
  */
 @RequiresApi(29)
 @Composable
-internal fun InAppFileDialog(client: dev.raticode.mobile.live.LiveClient, id: String, name: String, onClose: () -> Unit, onSave: () -> Unit) {
+internal fun InAppFileDialog(client: dev.raticode.mobile.live.LiveClient, id: String, name: String, onClose: () -> Unit, onSave: () -> Unit,
+                             onElsewhere: (() -> Unit)? = null) {
     val viewer = FileExplorer.viewer(name)
     if (viewer == dev.raticode.mobile.live.FileViewer.VIDEO || viewer == dev.raticode.mobile.live.FileViewer.AUDIO) {
-        VideoPlayerDialog(name, null, load = { done -> client.readMedia(id, done) }, onClose = onClose, onOpenElsewhere = null,
+        VideoPlayerDialog(name, null, load = { done -> client.openMedia(id, done) }, onClose = onClose, onOpenElsewhere = onElsewhere,
             audio = viewer == dev.raticode.mobile.live.FileViewer.AUDIO)
         return
     }
@@ -430,7 +425,8 @@ internal fun InAppFileDialog(client: dev.raticode.mobile.live.LiveClient, id: St
         Surface(Modifier.fillMaxSize().testTag("inAppFile")) {
             Column(Modifier.fillMaxSize().statusBarsPadding()) {
                 val text = FileExplorer.readsText(viewer)
-                Header(name, "On this phone", onClose) {
+                Header(name, if (onElsewhere == null) "On this phone" else "On your computer", onClose) {
+                    if (onElsewhere != null) TextButton(onClick = onElsewhere) { Text("Open in") }
                     if (text && viewer != dev.raticode.mobile.live.FileViewer.TEXT) IconButton(onClick = { preview = !preview }) {
                         Icon(if (preview) ThreadIcons.Code else ThreadIcons.Eye, if (preview) "Show source" else "Show preview")
                     }
@@ -441,16 +437,13 @@ internal fun InAppFileDialog(client: dev.raticode.mobile.live.LiveClient, id: St
                 }
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     when (viewer) {
-                        dev.raticode.mobile.live.FileViewer.IMAGE -> PictureView({ done -> client.readMedia(id, done) }, name, onSave)
-                        dev.raticode.mobile.live.FileViewer.PDF -> PdfView({ done -> client.readMedia(id, done) }, name, onSave)
+                        dev.raticode.mobile.live.FileViewer.IMAGE -> PictureView({ done -> client.openDrawable(id, done) }, name, onSave)
+                        dev.raticode.mobile.live.FileViewer.PDF -> PdfView({ done -> client.openPdf(id, done) }, name, onSave)
                         else -> {
                             var loaded by remember { mutableStateOf(false) }
                             var content by remember { mutableStateOf<String?>(null) }
                             LaunchedEffect(id) {
-                                client.readMedia(id) { bytes ->
-                                    content = try { bytes?.let { dev.raticode.mobile.live.FileKinds.previewText(it, it.size)?.text } } finally { bytes?.fill(0) }
-                                    loaded = true
-                                }
+                                client.readWholeText(id) { content = it; loaded = true }
                             }
                             val shown = content
                             val lines = remember(shown) { shown?.let(CodeLines::split).orEmpty() }

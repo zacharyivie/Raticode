@@ -81,4 +81,10 @@ class ComputerRemoteTest {
         assertTrue(requests.finish("retry", true))
         assertFalse(requests.busy)
     }
+
+    @Test fun theBannerShowsOnEveryPageOfAPairedPhoneButTheBrowser() {
+        for (page in listOf("Rem", "Threads", "Chat", "Files", "Kanban", "More", "Desktop")) assertTrue(page, ComputerRemote.showsBanner(paired = true, page))
+        assertFalse(ComputerRemote.showsBanner(paired = true, "Browser"))
+        assertFalse(ComputerRemote.showsBanner(paired = false, "Rem"))
+    }
 }

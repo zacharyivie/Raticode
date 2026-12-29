@@ -47,7 +47,7 @@ When one of Rem's messages links to a file on your computer, the file also shows
 - Nothing is copied or moved. The tile points at the file where it is: click it to preview the file, as with your own attachments. A file you've since deleted is listed under **No longer available**; see [How a message's files are laid out](#how-a-message-s-files-are-laid-out).
 - In a work thread, only the worker's replies get tiles, not the instructions from Rem or you. A file deleted since the reply also says it's no longer available.
 - The files a ticket's workers link are also collected on the ticket, under [Evidence](./board.md#evidence), so you can review them later with the rest of the ticket.
-- On the phone, the same files show under the message, as chips in Rem's chat and the Conversations screen with **Show previews** for tiles, and as tiles under a worker's reply in a work thread. A chip fetches nothing until you tap it (*changed in Raticode Mobile 0.42.0*). Tapping one fetches the file from the computer the same way tapping its link does, with the same checks. A work thread's file has to be inside an open project or the evidence folder of that thread's task. Linked pictures and videos are fetched that way by themselves, at most 10 MB each, so they show as thumbnails; other files wait for a tap (*new in Raticode Mobile 0.39.0*). See [Rem on the phone](../mobile/rem.md).
+- With Raticode 0.8.1 and Raticode Mobile 0.43.0, [linked files](../mobile/rem.md#files-from-your-computer) appear as tiles with thumbnails on the phone. Tap a tile to open the file as it loads. Choose **Hide previews** to show just the names. A work thread's file must be in an open project or the evidence folder of that thread's task. Older versions show names first in chat and only open files up to 10 MB.
 
 ### How a message's files are laid out
 
@@ -68,7 +68,7 @@ On the desktop, PNG, JPEG, GIF, WebP, AVIF, BMP, ICO and SVG pictures show as th
 - An SVG is shown as a picture only. Scripts in it never run, and it can't load anything from the network or from other files.
 - Raticode on the desktop can't draw HEIC, HEIF and TIFF pictures or 3GP videos, such as photos from an iPhone. Each one keeps its place in the grid as a tile with its file type and size, such as **HEIC · 2.1 MB**. Clicking it says Raticode can't show that kind of picture here and offers **Open in its app** and **Open in editor**.
 - A file is listed under **No longer available** only when it's no longer on this computer. A file Raticode can't preview, or can't open for another reason, keeps its tile.
-- On the phone, JPEG, PNG, GIF, WebP, BMP, HEIC and HEIF pictures and MP4, M4V, WebM, 3GP, MKV and MOV videos show as thumbnails. Other pictures, such as TIFF and SVG, show as a tile with their file type.
+- On the phone, JPEG, PNG, GIF, WebP, BMP, HEIC and HEIF pictures and MP4, M4V, WebM, 3GP, MKV and MOV videos show as thumbnails. Raticode 0.8.1 and Raticode Mobile 0.43.0 add thumbnails for SVG and AVIF pictures, PDFs, web pages and text files. Other formats such as TIFF show their file type.
 
 ### Look through a message's pictures
 
@@ -209,6 +209,8 @@ The phone follows the same rule ([Rem on the phone](../mobile/rem.md#replies)). 
 2. Use the composer's microphone button, or Ctrl+Alt+V (Cmd+Alt+V on macOS). To dictate to Rem while you're in another app, see [Dictate from any app](#dictate-from-any-app).
 3. Check names, code and commands in the text before sending.
 
+Dictation writes down every word you say. *"Mute"*, *"pause"* and *"stop"* are spoken controls only in [RT Computer Use's live voice](./computer-use.md#start-live-voice).
+
 In **Settings > Devices**:
 
 - **Dictation** chooses **Press to start and stop** or **Hold to talk**.
@@ -216,7 +218,7 @@ In **Settings > Devices**:
 
 *New in Raticode 0.8.0.* If you set a two-key sequence for **Dictate a message** in **Settings > Keybindings**, use **Hold to talk** by holding the second key while you speak. Release it or switch windows to stop. With **Press to start and stop**, repeat the whole sequence to stop.
 
-**Settings > Rem > Chat and threads > Tidy voice messages** (off by default) sends the heard text to a fast model from your chosen provider. It fixes punctuation, filler words and misheard names before you see it. Sending the message uses your AI provider either way.
+**Settings > Rem > Chat and threads > Tidy voice messages** (off by default) sends the heard text to a fast model from your chosen provider. It fixes punctuation, filler words and misheard names before you see it. Sending the message uses your AI provider either way. A tidied text that adds or drops a *don't*, *not* or *never* is thrown away, and you get the words as heard (*new in Raticode 0.8.1*).
 
 *Fixed in Raticode 0.8.0.* When you switch providers, the **Model** menu stays disabled until the new provider's models load. If they don't load, choose **Retry**. Raticode keeps the provider you picked.
 

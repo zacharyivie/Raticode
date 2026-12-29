@@ -73,6 +73,39 @@ object ChatLinks {
      */
     fun web(value: String?): String? = (value?.let(::classify) as? ChatLink.Web)?.url
 
+    // Characters that reorder the text around them, so "https://evil.com/moc.knab//:sptth" can read "https://bank.com/…".
+    private val reordering = Regex("[\\u061C\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069]")
+    // Characters nobody sees in a name: format and control characters, hair-thin spaces, fillers, and marks that join
+    // the letter before. One beside the dot of "bank.com" would stop it from being read as a site.
+    private val unseen = Regex("[\\p{Cf}\\p{Cc}\\p{M}\\u115F\\u1160\\u2000-\\u200A\\u202F\\u205F\\u3164\\uFFA0]")
+    private const val OCTET = "(?:25[0-5]|2[0-4][0-9]|[01]?[0-9]?[0-9])"
+    // The sites a label can name: whatever follows http(s)://, a name such as "bank.com", and an IP address.
+    private val afterScheme = Regex("https?://([\\p{L}\\p{N}._~%:@\\[\\]-]+)")
+    private val namedSite = Regex("(?:[\\p{L}\\p{N}-]+\\.)+\\p{L}[\\p{L}\\p{N}-]+")
+    private val ipv4 = Regex("(?<![0-9.])(?:$OCTET\\.){3}$OCTET(?!\\.?[0-9])")
+    private val ipv6 = Regex("(?<![\\p{L}\\p{N}:])(?:[0-9a-f:]*::[0-9a-f:.]*|(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4})(?![\\p{L}\\p{N}:])")
+
+    /** [text] without the characters that change the order later ones are drawn in; a link must read as it is. */
+    fun inOrder(text: String): String = if (reordering.containsMatchIn(text)) text.replace(reordering, "") else text
+
+    /**
+     * The site [link] opens, when its [label] names another one, so "https://bank.com" can't open evil.com unseen.
+     * The label is read as it looks: without characters nobody sees, and with wide or look-alike dots, letters and
+     * digits as plain ones. Null when they agree or the label names no site: then the browser's address bar shows
+     * where it went.
+     */
+    fun otherSite(label: String, link: ChatLink): String? {
+        val host = (link as? ChatLink.Web)?.let { runCatching { java.net.URI(it.url).host }.getOrNull() }?.lowercase() ?: return null
+        val read = java.text.Normalizer.normalize(label.replace(unseen, ""), java.text.Normalizer.Form.NFKC)
+            .replace(unseen, "").replace('\u3002', '.').lowercase()
+        val named = afterScheme.findAll(read).map { it.groupValues[1].substringAfterLast('@').replace(Regex(":[0-9]*$"), "") } +
+            listOf(namedSite, ipv4, ipv6).asSequence().flatMap { it.findAll(read) }.map { it.value }
+        val opened = siteName(host)
+        return host.takeIf { named.map(::siteName).filter { site -> site.any(Char::isLetterOrDigit) }.any { site -> opened != site && !opened.endsWith(".$site") } }
+    }
+
+    private fun siteName(host: String): String = host.trim('[', ']').trimEnd('.').removePrefix("www.")
+
     private fun webAddress(value: String): Boolean = runCatching {
         val uri = java.net.URI(value)
         !uri.host.isNullOrBlank() && uri.rawUserInfo == null

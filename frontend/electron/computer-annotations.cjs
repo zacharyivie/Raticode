@@ -145,17 +145,21 @@ function anchor(item) {
   return item.width ? { x: item.x + item.width / 2, y: item.y + item.height / 2 } : { x: item.x, y: item.y };
 }
 
-// One scene per display, in that display's DIPs from its top left. Native pixels are
-// divided by the primary display's scale, as X11 reports one scale for the whole screen.
+// One scene per display, in that display's DIPs from its top left. Native pixels map to
+// DIPs through pixels (computer-desktop.cjs): divided by the primary display's scale, as
+// X11 reports one scale for the whole screen, or by each monitor's own scale on Windows.
 // The window covers the display less its last row, so a window manager never treats it
 // as a full-screen app.
-function drawingScenes(screen, items, origin = null) {
-  const scale = screen.getPrimaryDisplay().scaleFactor || 1;
+function drawingScenes(screen, items, origin = null, pixels = null) {
   const shift = origin ? { x: origin.x, y: origin.y } : { x: 0, y: 0 };
+  const primaryScale = () => screen.getPrimaryDisplay().scaleFactor || 1;
+  const toDip = pixels ? pixels.toDip : (point) => ({ x: point.x / primaryScale(), y: point.y / primaryScale() });
   const scenes = new Map();
   for (const item of items) {
     const at = anchor({ ...item, x: item.x + shift.x, y: item.y + shift.y });
-    const display = screen.getDisplayNearestPoint({ x: Math.floor(at.x / scale), y: Math.floor(at.y / scale) }) ?? screen.getPrimaryDisplay();
+    const scale = pixels ? pixels.scaleAt(at) : primaryScale();
+    const dipAt = toDip(at);
+    const display = screen.getDisplayNearestPoint({ x: Math.floor(dipAt.x), y: Math.floor(dipAt.y) }) ?? screen.getPrimaryDisplay();
     const area = display.bounds;
     if (!scenes.has(display.id)) {
       scenes.set(display.id, {
@@ -164,7 +168,10 @@ function drawingScenes(screen, items, origin = null) {
         items: [],
       });
     }
-    const local = (x, y) => ({ x: (x + shift.x) / scale - area.x, y: (y + shift.y) / scale - area.y });
+    const local = (x, y) => {
+      const point = toDip({ x: x + shift.x, y: y + shift.y });
+      return { x: point.x - area.x, y: point.y - area.y };
+    };
     const placed = { type: item.type, color: item.color, label: item.label, ...local(item.x, item.y) };
     if (item.width) Object.assign(placed, { width: item.width / scale, height: item.height / scale });
     if (item.type === "circle") placed.radius = item.radius ? item.radius / scale : DEFAULT_RADIUS;

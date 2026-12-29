@@ -78,6 +78,22 @@ class RemsTest {
         assertEquals("rem.home", DesktopViews.key(RemHome.SEND_TO, JSONObject()))
     }
 
+    @Test fun remsLineCarriesWhatRtComputerUseWaitsForAndContinueRefreshesTheChat() {
+        val waiting = JSONObject().put("label", "What you need to do").put("step", "Sign in to Steam.").put("open", true).put("note", "")
+        val home = DesktopViews.parse("rem.home", JSONObject().put("messages", JSONArray()
+            .put(JSONObject().put("id", "computer-check-1").put("role", "rem").put("body", "RT Computer Use needs you.").put("open_question", true).put("computer_step", waiting))
+            // Only Rem's own lines carry one.
+            .put(JSONObject().put("id", "mine").put("role", "user").put("body", "Hi").put("computer_step", waiting))
+            .put(JSONObject().put("id", "plain").put("role", "rem").put("body", "Hello")))) as RemHome
+        val (line, mine, plain) = home.messages
+        assertEquals(RemComputerStep("What you need to do", "Sign in to Steam.", true, ""), line.computerStep)
+        assertTrue(line.openQuestion && mine.computerStep == null && plain.computerStep == null)
+        // src/gofer/devices/protocol/v2/fixtures/desktop.action.rem-computer-continue.json
+        assertEquals("rem.computer_continue", RemHome.COMPUTER_CONTINUE)
+        assertTrue(RemHome.COMPUTER_CONTINUE in DesktopViews.ACTIONS && RemHome.COMPUTER_CONTINUE !in DesktopViews.READS)
+        assertEquals("rem.home", DesktopViews.key(RemHome.COMPUTER_CONTINUE, JSONObject()))
+    }
+
     @Test
     fun initialPictureUsesAnAvailableColourForBothFurAndBackground() {
         val row = JSONObject().put("id", "pax").put("name", "Pax")

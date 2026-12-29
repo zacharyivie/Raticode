@@ -22,7 +22,7 @@ import re
 import sqlite3
 from typing import Any
 
-from gofer.ui.rem_home_store import hidden_in_run
+from gofer.ui.rem_chat_replies import VISIBLE
 
 MAX_QUERY = 200
 MAX_TERMS = 8
@@ -133,10 +133,10 @@ def search_messages(
         if _PLAIN.fullmatch(term) and '"' not in term and "\\" not in term:
             where.append("instr(lower(body), ?) > 0")
             args.append(term.lower())
-    sql = "SELECT seq, body FROM messages"
-    if where:
-        sql += " WHERE " + " AND ".join(where)
-    sql += " ORDER BY seq DESC"
+    # The chat leaves out a request edited and sent again, its cancelled note and
+    # legacy duplicate start notices.
+    where.append(VISIBLE)
+    sql = "SELECT seq, body FROM messages WHERE " + " AND ".join(where) + " ORDER BY seq DESC"
     pattern = _pattern(terms)
     total = 0
     results: list[dict[str, Any]] = []
@@ -144,9 +144,7 @@ def search_messages(
     for seq, body in db.execute(sql, args):
         message = json.loads(body)
         fields = _fields(message)
-        # The chat leaves out a request edited and sent again, its cancelled note and
-        # legacy duplicate start notices.
-        if not _matches(fields, terms) or hidden_in_run(db, message):
+        if not _matches(fields, terms):
             continue
         total += 1
         if before is not None and seq >= before:

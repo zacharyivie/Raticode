@@ -25,8 +25,8 @@ Tap a file to open it full screen:
 
 Files is read-only.
 
-- Large text files show their first 256 KB. **Show all** fetches the rest, up to 10 MB.
-- Other files over 10 MB can't come to the phone.
+- Large text files show their first 256 KB. **Show all** fetches the rest, up to 24 MB.
+- With Raticode 0.8.1 and Raticode Mobile 0.43.0, files open at any size. Videos, sound and PDFs start as they load. If either app is older, the limit is 10 MB. See [Files from your computer](./rem.md#files-from-your-computer).
 - Files that look like secrets, such as `.env`, show a lock and never leave the computer. Templates such as `.env.example`, public SSH keys (`.pub`) and `.pem` files that hold only certificates open as usual. *Fixed in Raticode 0.8.0: before, these showed a lock too.*
 
 ### Folders on this phone
@@ -37,7 +37,7 @@ Files is read-only.
 2. Choose a folder, such as Documents or a folder inside Download, and tap **Use this folder**, then **Allow**. Android doesn't let apps have the whole of Download or the top of the phone's storage.
 3. The folder stays in the list. Tap it to browse one level at a time, folders first, with a trail of folder names at the top.
 
-Tap a file to open it in the same viewer as [files from other apps](#open-files-from-other-apps): text and code, Markdown, HTML and SVG previews, PDFs, pictures, video and sound, up to 50 MB. **⋮ › Open in another app** hands the file to another app.
+Tap a file to open it in the same viewer as [files from other apps](#open-files-from-other-apps): text and code, Markdown, HTML and SVG previews, PDFs, pictures, video and sound of any size. **⋮ › Open in another app** hands the file to another app.
 
 - It's read-only. Raticode can't change, move or delete anything in these folders.
 - Raticode sees only the folders you add. It asks for no storage permission; Android's picker grants each folder.
@@ -66,10 +66,22 @@ The same default applies to **Open** on a file Rem or your computer sent, such a
 
 What you open this way is treated as untrusted:
 
-- The file opens in a viewer of its own, read only, up to 50 MB. Text shows its first 2 MB. The viewer stops above Android's navigation bar, so the end of the file isn't hidden behind it.
+- The file opens in a viewer of its own, read only, with no size limit. Text shows its first 2 MB. The viewer stops above Android's navigation bar, so the end of the file isn't hidden behind it.
 - Web pages and SVG drawings show without running their scripts, loading anything from the internet or reading other files, like HTML previews in **Files**.
 - The viewer has no **Ask Rem**. Nothing you open this way goes to Rem, a thread or your computer.
 - Raticode reads only the file the other app gave it, with Android's one-time permission for that file. It asks for no storage permission, so apps that hand over a plain file path instead of sharing the file can't open it in Raticode.
+
+## Storage
+
+*New in Raticode Mobile 0.43.0. No desktop update needed.*
+
+**More › Storage** shows what Raticode keeps on the phone and lets you choose how much room it may take.
+
+- **Storage limit** is **No limit** at first: Raticode can use all the free space and leaves 512 MB for the phone. Drag the slider to set a limit from 512 MB up to what fits on your phone. At the limit, the files you opened longest ago make way for new ones by themselves. If you choose less than Raticode uses now, it asks before it removes anything.
+- **Files** lists every file kept here, largest first, with when you opened it. Tap the bin beside one to remove it, or **Remove all**. Nothing on your computer changes, and the file opens from there again.
+- **Everything else** shows the room thumbnails and copies made for other apps take, each with **Clear**, and the rest of Raticode: the app, its browser and voice models. The limit doesn't count that last part; **Settings** opens Android's page for it.
+
+Files you haven't opened for two weeks are removed by themselves, and Android may clear them when the phone runs out of space. Copies of files you sent from the phone stay about a day, or less when the limit needs the room.
 
 ## Source control
 
@@ -363,6 +375,25 @@ The phone has your trust here, as at the computer, so a tap is your approval. Re
 | **Raticode (gecko)** | Mozilla's engine | Profiles, tracking protection and Firefox extensions under **Extensions**. **Import from Firefox** brings over extensions, settings and bookmarks (not passwords or your Mozilla account). |
 
 In Raticode (gecko), **Profiles** in the menu lists your profiles. Each has its own tabs, favorites, history, sign-ins and site data. **Delete** on a profile asks first: **Delete profile** removes all of that from the phone for good, and **Keep** leaves it. The built-in **Personal** profile can't be deleted.
+
+The address bar, with **Reload** and **Tabs**, keeps its full size at the top of the page while you read, scroll or leave the phone alone. While a page loads, **Reload** is a stop button. The bar makes room only for the address field while you type an address, and for a full-screen video. *In Raticode Mobile 0.42.0 and earlier, the bar shrank to a thin strip without those buttons when you scrolled down or left it for a few seconds.*
+
+### Links that open other apps
+
+*New in Raticode Mobile 0.43.0. In earlier versions, Raticode (gecko) refused these links, and Raticode (chromium) asked before each one and opened map pages itself.*
+
+Tap **Call**, an email address or a street address on a page, and the app on your phone that handles it opens. It works the same in both built-in browsers:
+
+| Link you tap | What happens |
+| --- | --- |
+| Phone number, text message, email or `geo:` place | Your phone, messages, mail or maps app opens at once, with the number, message or place filled in. Nothing is called or sent until you do it there. |
+| Google Maps or Waze page | The maps app opens. Without one that takes the link, or on Android 10, the page opens in the browser. A link inside a map page you're already reading stays in the browser. |
+| Any other app's link, such as an app store, a chat app or an `intent:` link | Raticode asks **Open another app?** and shows the link first. An `intent:` link that is only a phone number, message, email or place opens at once, like the first two rows. |
+
+- A page can't open an app by itself. Without your tap, Raticode stops it and says so.
+- A phone number with `*` or `#` in it never opens at once, because phones read some of those as commands. Raticode (chromium) asks first, and Raticode (gecko)'s engine ignores the tap.
+- In a private tab every app link asks first, since the other app keeps what it's given. Map pages stay in the tab.
+- A page can't choose which part of an app opens, or give an app access to files. If no app opens the link, Raticode shows the web page the link names, or says that no app opens it.
 
 ### Tabs and the default browser
 

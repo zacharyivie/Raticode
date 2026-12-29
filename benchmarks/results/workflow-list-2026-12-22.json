@@ -1,0 +1,277 @@
+{
+  "before_commit": "61c52bde",
+  "copy_of_a_real_registry": {
+    "registered": 190,
+    "listed": 112,
+    "broken": 45,
+    "pairs": 6,
+    "same_answers": true,
+    "median": {
+      "ready_ms": {
+        "before": 1631.3,
+        "after": 2427.0
+      },
+      "first_list_ms": {
+        "before": 4184.4,
+        "after": 162.3
+      },
+      "first_list_cpu_ms": {
+        "before": 3210.0,
+        "after": 170.0
+      },
+      "other_request_worst_ms_at_launch": {
+        "before": 116.7,
+        "after": 9.4
+      },
+      "poll_ms": {
+        "before": 382.8,
+        "after": 74.0
+      },
+      "cpu_ms_per_poll_interval": {
+        "before": 402.5,
+        "after": 180.0
+      },
+      "other_request_p95_ms_while_polling": {
+        "before": 19.3,
+        "after": 5.3
+      },
+      "other_request_worst_ms_while_polling": {
+        "before": 35.7,
+        "after": 12.3
+      }
+    },
+    "samples": {
+      "before": [
+        {
+          "ready_ms": 3207.0,
+          "first_list_ms": 8354.4,
+          "first_list_cpu_ms": 3720.0,
+          "other_request_worst_ms_at_launch": 224.0,
+          "poll_ms": 469.8,
+          "cpu_ms_per_poll_interval": 405.0,
+          "other_request_p95_ms_while_polling": 29.2,
+          "other_request_worst_ms_while_polling": 40.4
+        },
+        {
+          "ready_ms": 2054.3,
+          "first_list_ms": 3109.3,
+          "first_list_cpu_ms": 2800.0,
+          "other_request_worst_ms_at_launch": 72.4,
+          "poll_ms": 327.5,
+          "cpu_ms_per_poll_interval": 400.0,
+          "other_request_p95_ms_while_polling": 14.3,
+          "other_request_worst_ms_while_polling": 25.8
+        },
+        {
+          "ready_ms": 1244.9,
+          "first_list_ms": 4698.6,
+          "first_list_cpu_ms": 3250.0,
+          "other_request_worst_ms_at_launch": 309.6,
+          "poll_ms": 420.3,
+          "cpu_ms_per_poll_interval": 380.0,
+          "other_request_p95_ms_while_polling": 23.7,
+          "other_request_worst_ms_while_polling": 63.1
+        },
+        {
+          "ready_ms": 1496.7,
+          "first_list_ms": 3670.2,
+          "first_list_cpu_ms": 3170.0,
+          "other_request_worst_ms_at_launch": 94.3,
+          "poll_ms": 345.3,
+          "cpu_ms_per_poll_interval": 425.0,
+          "other_request_p95_ms_while_polling": 14.9,
+          "other_request_worst_ms_while_polling": 30.4
+        },
+        {
+          "ready_ms": 1625.8,
+          "first_list_ms": 3428.5,
+          "first_list_cpu_ms": 3110.0,
+          "other_request_worst_ms_at_launch": 80.2,
+          "poll_ms": 289.1,
+          "cpu_ms_per_poll_interval": 360.0,
+          "other_request_p95_ms_while_polling": 5.7,
+          "other_request_worst_ms_while_polling": 31.0
+        },
+        {
+          "ready_ms": 1636.9,
+          "first_list_ms": 5509.7,
+          "first_list_cpu_ms": 3540.0,
+          "other_request_worst_ms_at_launch": 139.0,
+          "poll_ms": 668.4,
+          "cpu_ms_per_poll_interval": 445.0,
+          "other_request_p95_ms_while_polling": 41.4,
+          "other_request_worst_ms_while_polling": 83.0
+        }
+      ],
+      "after": [
+        {
+          "ready_ms": 2530.8,
+          "first_list_ms": 159.4,
+          "first_list_cpu_ms": 170.0,
+          "other_request_worst_ms_at_launch": 4.3,
+          "poll_ms": 78.7,
+          "cpu_ms_per_poll_interval": 180.0,
+          "other_request_p95_ms_while_polling": 8.7,
+          "other_request_worst_ms_while_polling": 12.9
+        },
+        {
+          "ready_ms": 1680.0,
+          "first_list_ms": 145.8,
+          "first_list_cpu_ms": 160.0,
+          "other_request_worst_ms_at_launch": 5.2,
+          "poll_ms": 69.6,
+          "cpu_ms_per_poll_interval": 180.0,
+          "other_request_p95_ms_while_polling": 4.8,
+          "other_request_worst_ms_while_polling": 11.6
+        },
+        {
+          "ready_ms": 2528.0,
+          "first_list_ms": 248.9,
+          "first_list_cpu_ms": 190.0,
+          "other_request_worst_ms_at_launch": 23.4,
+          "poll_ms": 78.4,
+          "cpu_ms_per_poll_interval": 240.0,
+          "other_request_p95_ms_while_polling": 9.7,
+          "other_request_worst_ms_while_polling": 18.7
+        },
+        {
+          "ready_ms": 1587.0,
+          "first_list_ms": 145.1,
+          "first_list_cpu_ms": 140.0,
+          "other_request_worst_ms_at_launch": 5.5,
+          "poll_ms": 79.9,
+          "cpu_ms_per_poll_interval": 180.0,
+          "other_request_p95_ms_while_polling": 4.8,
+          "other_request_worst_ms_while_polling": 15.0
+        },
+        {
+          "ready_ms": 3414.3,
+          "first_list_ms": 165.2,
+          "first_list_cpu_ms": 170.0,
+          "other_request_worst_ms_at_launch": 18.6,
+          "poll_ms": 54.6,
+          "cpu_ms_per_poll_interval": 180.0,
+          "other_request_p95_ms_while_polling": 2.9,
+          "other_request_worst_ms_while_polling": 7.6
+        },
+        {
+          "ready_ms": 2326.0,
+          "first_list_ms": 217.5,
+          "first_list_cpu_ms": 200.0,
+          "other_request_worst_ms_at_launch": 13.4,
+          "poll_ms": 62.6,
+          "cpu_ms_per_poll_interval": 170.0,
+          "other_request_p95_ms_while_polling": 5.8,
+          "other_request_worst_ms_while_polling": 10.9
+        }
+      ]
+    }
+  },
+  "generated_200": {
+    "registered": 200,
+    "listed": 200,
+    "broken": 25,
+    "pairs": 3,
+    "same_answers": true,
+    "median": {
+      "ready_ms": {
+        "before": 7322.5,
+        "after": 8903.8
+      },
+      "first_list_ms": {
+        "before": 47802.9,
+        "after": 757.1
+      },
+      "first_list_cpu_ms": {
+        "before": 12810.0,
+        "after": 230.0
+      },
+      "other_request_worst_ms_at_launch": {
+        "before": 468.1,
+        "after": 59.1
+      },
+      "poll_ms": {
+        "before": 3003.6,
+        "after": 340.5
+      },
+      "cpu_ms_per_poll_interval": {
+        "before": 810.0,
+        "after": 205.0
+      },
+      "other_request_p95_ms_while_polling": {
+        "before": 62.2,
+        "after": 31.2
+      },
+      "other_request_worst_ms_while_polling": {
+        "before": 103.6,
+        "after": 64.0
+      }
+    },
+    "samples": {
+      "before": [
+        {
+          "ready_ms": 4062.4,
+          "first_list_ms": 18859.9,
+          "first_list_cpu_ms": 10040.0,
+          "other_request_worst_ms_at_launch": 161.5,
+          "poll_ms": 1365.9,
+          "cpu_ms_per_poll_interval": 695.0,
+          "other_request_p95_ms_while_polling": 47.6,
+          "other_request_worst_ms_while_polling": 108.5
+        },
+        {
+          "ready_ms": 7322.5,
+          "first_list_ms": 55005.0,
+          "first_list_cpu_ms": 12990.0,
+          "other_request_worst_ms_at_launch": 559.4,
+          "poll_ms": 3003.6,
+          "cpu_ms_per_poll_interval": 810.0,
+          "other_request_p95_ms_while_polling": 69.6,
+          "other_request_worst_ms_while_polling": 103.6
+        },
+        {
+          "ready_ms": 7327.5,
+          "first_list_ms": 47802.9,
+          "first_list_cpu_ms": 12810.0,
+          "other_request_worst_ms_at_launch": 468.1,
+          "poll_ms": 3546.1,
+          "cpu_ms_per_poll_interval": 865.0,
+          "other_request_p95_ms_while_polling": 62.2,
+          "other_request_worst_ms_while_polling": 88.7
+        }
+      ],
+      "after": [
+        {
+          "ready_ms": 4629.6,
+          "first_list_ms": 464.2,
+          "first_list_cpu_ms": 200.0,
+          "other_request_worst_ms_at_launch": 43.2,
+          "poll_ms": 257.3,
+          "cpu_ms_per_poll_interval": 165.0,
+          "other_request_p95_ms_while_polling": 22.4,
+          "other_request_worst_ms_while_polling": 68.7
+        },
+        {
+          "ready_ms": 8903.8,
+          "first_list_ms": 862.5,
+          "first_list_cpu_ms": 280.0,
+          "other_request_worst_ms_at_launch": 59.3,
+          "poll_ms": 366.6,
+          "cpu_ms_per_poll_interval": 205.0,
+          "other_request_p95_ms_while_polling": 33.7,
+          "other_request_worst_ms_while_polling": 64.0
+        },
+        {
+          "ready_ms": 11352.5,
+          "first_list_ms": 757.1,
+          "first_list_cpu_ms": 230.0,
+          "other_request_worst_ms_at_launch": 59.1,
+          "poll_ms": 340.5,
+          "cpu_ms_per_poll_interval": 240.0,
+          "other_request_p95_ms_while_polling": 31.2,
+          "other_request_worst_ms_while_polling": 57.7
+        }
+      ]
+    }
+  }
+}

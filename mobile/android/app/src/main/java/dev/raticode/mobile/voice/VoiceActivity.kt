@@ -112,6 +112,7 @@ class VoiceActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
         setContent { RaticodeTheme {
             VoicePanel(controller, actions)
+            dev.raticode.mobile.ui.PhoneToolReview(controller.client.phoneTools)
             // The same attach menu and pickers as Rem's chat; files upload as they are picked.
             AttachPicker(picking, { open ->
                 picking = open

@@ -1,0 +1,9 @@
+{
+  "op": "open",
+  "id": 3,
+  "source": {
+    "kind": "explorer",
+    "project_id": "project-1",
+    "path": "docs/film.mp4"
+  }
+}

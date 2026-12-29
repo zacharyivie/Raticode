@@ -4,8 +4,8 @@ Claude Code's own sandbox mounts an empty file over each hidden file as each she
 command starts, so a command already running when a program outside renames a new file
 into place would read the new one. With Claude Code's sandbox on, the whole CLI starts in
 ``credential_mask.claude_files_covered``: the folder holding each path its settings deny
-is covered, every other entry bound back writable, and the CLI's own files stay as they
-are. These tests build the command through the turn's launch step
+is covered, other entries bound back writable, and the CLI gets its own writable copy
+of the home settings file. These tests build the command through the turn's launch step
 (``chat._prompt_via_stdin``) and, where bubblewrap can make namespaces, run one for real.
 """
 
@@ -125,8 +125,8 @@ def test_an_unattended_claude_turn_starts_in_a_folder_cover_of_its_hidden_files(
     """The command of an unattended Claude Code turn (sandbox on) starts in bubblewrap:
     the folders holding ``~/.netrc`` and another project's key file are covered, the
     hidden ``~/.config/gh`` and private brain are empty read-only folders whose parent is
-    covered, and every other entry is bound back writable. ``~/.claude.json``, ``~/.claude``
-    and the account folder (``CLAUDE_CONFIG_DIR``) stay bound writable, nothing in the data
+    covered, and every other entry is bound back writable. ``~/.claude.json`` is copied,
+    ``~/.claude`` and the account folder stay bound writable, nothing in the data
     folder holding the turn's scratch and MCP config is covered, no socket filter is
     loaded, and Claude Code's own settings run inside unchanged.
 
@@ -155,12 +155,13 @@ def test_an_unattended_claude_turn_starts_in_a_folder_cover_of_its_hidden_files(
         data_dir=data,
     )
     assert stdin == b"do the task"
-    assert command[0] == "/usr/bin/bwrap", command[:6]
+    assert command[: len(credential_mask.LAYER_LOADER)] == list(credential_mask.LAYER_LOADER)
     assert credential_mask.is_masked(command)
     assert not socket_filter.is_loaded(command)
     # Claude Code's sandbox and permission rules run inside unchanged.
     assert credential_mask.inner_command(command) == inner
-    mounts = command[: command.index("--")]
+    first, last = _boxes(command)
+    mounts = [arg for box in (first, last) for arg in box[: box.index("--")]]
     pairs, triples = _pairs(mounts), _triples(mounts)
     assert _folder_hides(mounts, home / ".netrc")
     assert _folder_hides(mounts, paths["other"] / ".env")
@@ -178,9 +179,14 @@ def test_an_unattended_claude_turn_starts_in_a_folder_cover_of_its_hidden_files(
     brain = str(paths["brain"])
     assert ("--tmpfs", brain) in pairs and ("--remount-ro", brain) in pairs
     assert ("--tmpfs", str(paths["brain"].parent)) in pairs
-    # The CLI's own files stay visible and writable.
-    for kept in (home / ".claude.json", home / ".claude"):
-        assert ("--bind-try", str(kept), str(kept)) in triples
+    # The second box binds the first one's copy, never the original file.
+    config = str(home / ".claude.json")
+    assert ("--bind-try", config, config) not in triples
+    assert ("--file", "3", config) in _triples(first)
+    assert ("--bind", config, config) in _triples(last)
+    assert last.index("--bind") < last.index("--remount-ro")
+    kept_folder = str(home / ".claude")
+    assert ("--bind-try", kept_folder, kept_folder) in triples
     covered = [Path(target) for flag, target in pairs if flag in {"--tmpfs", "--ro-bind"}]
     for kept in (home / ".claude", paths["account"], data):
         assert not any(path.is_relative_to(kept) for path in covered), (kept, covered)
@@ -225,6 +231,26 @@ def test_without_bubblewrap_the_turn_runs_as_before_and_says_so_once(
     assert "isn't installed" in warnings[0].getMessage()
 
 
+def test_a_limited_nesting_depth_keeps_the_original_claude_cover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linux_bubblewrap: None
+) -> None:
+    paths = _turn_home(tmp_path, monkeypatch)
+    pending = paths["home"] / ".claude.json.tmp.123.abc"
+    pending.touch(mode=0o600)
+    monkeypatch.setattr(
+        credential_mask,
+        "nested_bubblewrap_error",
+        lambda bwrap, layers=1: "too deep" if layers > 1 else None,
+    )
+    inner = ["claude", "--settings", json.dumps(_settings(["~/.netrc"], [paths["work"]]))]
+    boxed = credential_mask.claude_files_covered(inner, data_dir=paths["data"])
+    assert credential_mask.inner_command(boxed) == inner
+    assert _folder_hides(boxed, paths["home"] / ".netrc")
+    config = str(paths["home"] / ".claude.json")
+    assert ("--bind-try", config, config) in _triples(boxed)
+    assert str(pending) not in boxed
+
+
 def test_macos_keeps_seatbelts_own_path_checks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linux_bubblewrap: None
 ) -> None:
@@ -243,6 +269,69 @@ def _real_bubblewrap_error() -> str | None:
         error = probe(bwrap)
         return str(error) if error is not None else None
     return None
+
+
+def test_claude_shell_still_starts_after_host_replaces_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run Claude Code's per-command deny mount before and after an outside save."""
+    if reason := _real_bubblewrap_error():
+        pytest.skip(reason)
+    paths = _turn_home(tmp_path, monkeypatch)
+    home, work = paths["home"], paths["work"]
+    config = home / ".claude.json"
+    config.write_text('{"original":1}\n', encoding="utf-8")
+    config.chmod(0o600)
+    pending = home / ".claude.json.tmp.123.abc"
+    pending.write_text('{"new":2}\n', encoding="utf-8")
+    settings = _settings(["~/.netrc", "~/.claude", "~/.claude.json"], [work])
+    script = """
+        set -e
+        config=$HOME/.claude.json
+        shell() {
+            bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid \
+                --ro-bind /dev/null "$config" -- sh -ec '
+                    test -c "$HOME/.claude.json"
+                    test -z "$(cat "$HOME/.claude.json" 2>/dev/null)"
+                    test ! -e "$HOME/.netrc"
+                    echo SHELL-OK'
+        }
+        cat "$config"
+        test "$(stat -c %a "$config")" = 600
+        if touch "$HOME/new-file" 2>/dev/null; then exit 1; fi
+        shell
+        touch started
+        n=0
+        while [ ! -e go ] && [ "$n" -lt 600 ]; do sleep 0.05; n=$((n+1)); done
+        shell
+        test ! -e "$HOME/.claude.json.tmp.123.abc"
+        echo '{"turn":1}' > "$config"
+        cat "$config"
+        shell
+    """
+    command, _stdin = chat._prompt_via_stdin(
+        "claude_code",
+        ["sh", "-c", script, "claude", "--settings", json.dumps(settings), "-p", "hi"],
+        data_dir=paths["data"],
+    )
+    process = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=work
+    )
+    try:
+        for _ in range(600):
+            if (work / "started").exists() or process.poll() is not None:
+                break
+            time.sleep(0.05)
+        pending.replace(config)
+        (work / "go").touch()
+        out, err = process.communicate(timeout=60)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+    assert process.returncode == 0, (out, err)
+    assert out.splitlines() == ['{"original":1}', "SHELL-OK", "SHELL-OK", '{"turn":1}', "SHELL-OK"]
+    assert config.read_text(encoding="utf-8") == '{"new":2}\n'
 
 
 def test_a_hidden_key_file_renamed_over_during_a_running_command_stays_hidden(
@@ -303,7 +392,8 @@ def test_a_hidden_key_file_renamed_over_during_a_running_command_stays_hidden(
     assert (work / "out").read_text(encoding="utf-8") == "x\n"
     assert "BESIDE:BESIDE-GITCONFIG" in out, out
     assert "WROTE-CLAUDE-JSON" in out, err
-    assert (home / ".claude.json").read_text(encoding="utf-8") == '{"saved":1}\n'
+    # Claude Code's in-place save stays in the turn.
+    assert (home / ".claude.json").read_text(encoding="utf-8") == "{}\n"
     # Missing in the turn, never the old or the new token.
     assert "NETRC:\n" in out, out
     assert "TOKEN" not in out, out
@@ -316,18 +406,23 @@ _WORKTREES = 40
 _FILES_EACH = 80
 
 
-def _crowded_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
-    """A turn home whose other project has ``_WORKTREES`` worktrees, each holding a key
-    file among ``_FILES_EACH`` other files."""
+def _crowded_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    worktrees: int = _WORKTREES,
+    files_each: int = _FILES_EACH,
+) -> dict[str, Path]:
+    """A turn home whose other project has a key among many files in each worktree."""
     paths = _turn_home(tmp_path, monkeypatch)
     keys: list[Path] = []
-    for tree in range(_WORKTREES):
+    for tree in range(worktrees):
         folder = paths["other"] / ".worktrees" / f"task-{tree:02}" / "keys"
         folder.mkdir(parents=True)
         key = folder / "deploy.key.pem"
         key.write_text("OLD-PRIVATE-KEY\n", encoding="utf-8")
         keys.append(key)
-        for index in range(_FILES_EACH):
+        for index in range(files_each):
             (folder / f"note-{index:02}.txt").write_text("BESIDE-KEY\n", encoding="utf-8")
     paths["key"] = keys[-1]
     paths["keys_list"] = paths["other"] / "keys.txt"
@@ -393,12 +488,116 @@ def test_a_cover_past_bubblewraps_argument_limit_is_split_across_nested_bubblewr
     loader = command[: command.index("/usr/bin/bwrap")]
     assert loader[: len(credential_mask.LAYER_LOADER)] == list(credential_mask.LAYER_LOADER)
     files = [Path(path) for path in loader[len(credential_mask.LAYER_LOADER) + 1 :]]
-    assert files and all(path.is_relative_to(configs) for path in files)
+    assert files[0] == paths["home"] / ".claude.json"
+    assert len(files) > 1 and all(path.is_relative_to(configs) for path in files[1:])
     # Built again, the same cover uses the same files.
     again, _stdin = chat._prompt_via_stdin(
         "claude_code", [*inner, "-p", "do the task"], data_dir=paths["data"]
     )
     assert again == command
+
+
+def test_six_layers_keep_the_private_claude_settings_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linux_bubblewrap: None
+) -> None:
+    """Two 1,500-file groups can't fit together. The settings bind must fit in the sixth."""
+    paths = _crowded_turn(tmp_path, monkeypatch, worktrees=6, files_each=1500)
+    settings = _settings(["~/.netrc", "~/.claude.json", *_keys(paths)], [paths["work"]])
+    inner = ["claude", "--settings", json.dumps(settings)]
+    command = credential_mask.claude_files_covered(inner, data_dir=paths["data"])
+    boxes = _boxes(command)
+    assert max(map(len, boxes)) <= credential_mask.BUBBLEWRAP_MAX_ARGS
+    assert len(boxes) == 7  # The initial box and six --args files.
+    assert credential_mask.inner_command(command) == inner
+    config = str(paths["home"] / ".claude.json")
+    assert any(("--file", "3", config) in _triples(box) for box in boxes[:-1])
+    assert ("--bind", config, config) in _triples(boxes[-1])
+    mounts = [arg for box in boxes for arg in box[: box.index("--")]]
+    assert all(_folder_hides(mounts, Path(key)) for key in _keys(paths))
+    assert sum(arg == "--bind-try" for arg in mounts) >= 6 * 1500
+
+
+def _last_layer_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
+    """A deep home sorts last. Its copy would need a seventh --args file to bind it."""
+    # Scale down the argument limit so one 40-file group fits per layer.
+    monkeypatch.setattr(credential_mask, "BUBBLEWRAP_MAX_ARGS", 280)
+    paths = _crowded_turn(tmp_path, monkeypatch, worktrees=5, files_each=40)
+    home = tmp_path / "deep" / "path" / "to" / "another" / "home"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    config = home / ".claude.json"
+    config.write_text("{}\n", encoding="utf-8")
+    (home / ".netrc").touch()
+    for index in range(40):
+        (home / f"note-{index}").touch()
+    paths["home"] = home
+    return paths
+
+
+def test_a_copy_in_the_last_available_layer_keeps_the_original_cover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linux_bubblewrap: None
+) -> None:
+    paths = _last_layer_turn(tmp_path, monkeypatch)
+    home = paths["home"]
+    config = home / ".claude.json"
+    pending = home / ".claude.json.tmp.123.abc"
+    pending.touch(mode=0o600)
+    settings = _settings(["~/.netrc", "~/.claude.json", *_keys(paths)], [paths["work"]])
+    inner = ["claude", "--settings", json.dumps(settings)]
+    command = credential_mask.claude_files_covered(inner, data_dir=paths["data"])
+    boxes = _boxes(command)
+    assert len(boxes) == 7
+    assert max(map(len, boxes)) <= credential_mask.BUBBLEWRAP_MAX_ARGS
+    mounts = [arg for box in boxes for arg in box[: box.index("--")]]
+    assert ("--bind-try", str(config), str(config)) in _triples(mounts)
+    assert str(pending) not in mounts
+    assert _folder_hides(mounts, home / ".netrc")
+    assert all(_folder_hides(mounts, Path(key)) for key in _keys(paths))
+
+
+@pytest.mark.parametrize("limit", ["arguments", "nesting"])
+def test_claude_fallback_hides_temporary_settings_saves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    """The CLI keeps its original settings binding. Its shell can't read a pending save."""
+    if not bubblewrap_starts():
+        pytest.skip("bubblewrap can't make namespaces here")
+    if limit == "arguments":
+        paths = _last_layer_turn(tmp_path, monkeypatch)
+        denied = _keys(paths)
+    else:
+        paths = _turn_home(tmp_path, monkeypatch)
+        denied = []
+    monkeypatch.setattr(
+        credential_mask,
+        "nested_bubblewrap_error",
+        lambda bwrap, layers=1: "too deep" if limit == "nesting" and layers > 1 else None,
+    )
+    home = paths["home"]
+    pending = home / ".claude.json.tmp.123.abc"
+    pending.touch(mode=0o600)
+    pending.write_text("synthetic secret", encoding="utf-8")
+    settings = _settings(["~/.netrc", "~/.claude.json", *denied], [paths["work"]])
+    script = """
+        test "$(cat "$HOME/.claude.json")" = '{}'
+        echo '{"saved":1}' > "$HOME/.claude.json"
+        bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid \
+            --ro-bind /dev/null "$HOME/.claude.json" -- sh -ec '
+                test -c "$HOME/.claude.json"
+                test ! -e "$HOME/.netrc"
+                if cat "$HOME/.claude.json.tmp.123.abc" >/dev/null 2>&1; then
+                    echo READ-PENDING-SAVE
+                    exit 1
+                fi
+                echo SHELL-OK'
+    """
+    inner = ["sh", "-ec", script, "claude", "--settings", json.dumps(settings)]
+    command = credential_mask.claude_files_covered(inner, data_dir=paths["data"])
+    result = subprocess.run(command, cwd=paths["work"], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert result.stdout.strip() == "SHELL-OK"
+    assert (home / ".claude.json").read_text(encoding="utf-8") == '{"saved":1}\n'
+    assert pending.read_text(encoding="utf-8") == "synthetic secret"
 
 
 def test_a_codex_app_server_starts_in_every_bubblewrap_of_a_split_cover(

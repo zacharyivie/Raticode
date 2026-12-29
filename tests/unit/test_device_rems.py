@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from gofer.ui import rem_routing, rems
 from gofer.ui.rem_home import RemHome
 from tests.unit.test_device_application import application as application  # noqa: F401
@@ -427,6 +429,51 @@ def test_a_phone_sends_a_guessed_route_to_another_rem(
     assert refused["code"] == "conflict" and "Pax already has this message" in refused["detail"]
     missing = send("desktop.action", "rem.send_to", {"message_id": "gone", "rem_id": pax})
     assert missing["code"] == "not_found"
+
+
+def test_a_phone_sees_what_rt_computer_use_waits_for_and_continues_it(
+    phone: Any,  # noqa: F811
+    home: RemHome,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gofer.ui import rem_computer_goals, rem_computer_use
+
+    _, _, send = setup(phone, home)
+    goal = rem_computer_goals.begin(home.store, "Update the game in Steam", request="asked")
+    with home.store.connect() as db:
+        home.store.message(db, "Update the game in Steam", identity="asked", role="user")
+    rem_computer_goals.report(
+        home.store,
+        {"goal": goal["id"], "turn": goal["turn"], "ended": "turn-ended", "reply": "Signed out."},
+        check=lambda *_: (False, "Sign in to Steam in its open sign-in window."),
+        say=lambda *line: rem_computer_use.post_line(home.store, *line),
+    )
+    view = send("desktop.read", "rem.home")["value"]
+    shown = next(m for m in view["messages"] if m.get("computer_step"))
+    assert shown["computer_step"] == {
+        "label": "What you need to do",
+        "step": "Sign in to Steam in its open sign-in window.",
+        "open": True,
+        "note": "",
+    }
+    # It shows even while the replies under the request are closed.
+    assert shown["open_question"] is True and shown["reply_root"] == "asked"
+
+    pressed: list[tuple[str, str]] = []
+    answer: dict[str, Any] = {"ok": False, "detail": "RT Computer Use couldn't go on yet: busy."}
+
+    def go_on(store: Any, goal_id: str, *, card: str) -> dict[str, Any]:
+        pressed.append((goal_id, card))
+        return answer
+
+    monkeypatch.setattr(rem_computer_use, "continue_goal", go_on)
+    refused = send("desktop.action", "rem.computer_continue", {"message_id": shown["id"]})
+    assert refused["code"] == "conflict" and "couldn't go on yet: busy" in refused["detail"]
+    answer = {"ok": True, "detail": "Going on."}
+    done = send("desktop.action", "rem.computer_continue", {"message_id": shown["id"]})
+    assert done["value"]["messages"] and pressed == [(goal["id"], shown["id"])] * 2
+    gone = send("desktop.action", "rem.computer_continue", {"message_id": "gone"})
+    assert gone["code"] == "not_found"
 
 
 def test_a_phone_sees_each_rems_fallback_and_stops_it(

@@ -44,12 +44,15 @@ class DesktopFeaturesTest {
         "workflowTests" to (nothing.copy(workflowTests = true) to setOf("workflowTests")),
         "sourceControl" to (nothing.copy(sourceControl = true) to setOf("sourceControl")),
         "sourceControlHistory" to (nothing.copy(sourceControlHistory = true) to setOf("sourceControlHistory")),
+        "fileStreams" to (nothing.copy(fileStreams = true) to setOf("fileStreams")),
         "fileExplorer" to (nothing.copy(fileExplorer = true) to setOf("fileExplorer")),
         "developerLog" to (nothing.copy(developerLog = true) to setOf("developerLog")),
         "browser" to (nothing.copy(browser = true) to setOf("browser")),
         "posts" to (nothing.copy(posts = true) to setOf("posts")),
+        "phoneTools" to (nothing.copy(phoneTools = true) to setOf("phoneTools")),
         "computerUse" to (nothing.copy(computerUse = true) to setOf("computerUse")),
         "computerLive" to (nothing.copy(computerUse = true, computerLive = true) to setOf("computerUse", "computerLive")),
+        "computerWake" to (nothing.copy(computerUse = true, computerLive = true, computerWake = true) to setOf("computerUse", "computerLive", "computerWake")),
         "computers" to (nothing.copy(computers = true) to setOf("computers")),
         "computerPlacement" to (nothing.copy(computerPlacement = true) to setOf("computerPlacement")),
         "runThere" to (nothing.copy(runThere = true) to setOf("runThere")),
@@ -71,7 +74,7 @@ class DesktopFeaturesTest {
     }
 
     @Test fun anExtensionWithoutWhatItBuildsOnStaysOff() {
-        val alone = nothing.copy(accountSignIn = true, remNoticesWorkflow = true, kanbanParticipants = true, kanbanComments = true, computerLive = true)
+        val alone = nothing.copy(accountSignIn = true, remNoticesWorkflow = true, kanbanParticipants = true, kanbanComments = true, computerLive = true, computerWake = true)
         assertEquals(emptySet<String>(), on(DesktopFeatures.from(alone)))
     }
 

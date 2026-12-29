@@ -14,15 +14,17 @@ const { X11Client } = require("../frontend/electron/x11-client.cjs");
 const { createComputerControl } = require("../frontend/electron/computer-control.cjs");
 const { createX11Driver } = require("../frontend/electron/computer-x11.cjs");
 
+const REACTION = process.argv.includes("--reaction");
 const WITH_WAIT = process.argv.includes("--wait");
 const TITLE_WAIT = process.argv.includes("--title-wait");
 const CHECK_OVERLAY = process.argv.includes("--check-overlay");
 const OVERLAY = CHECK_OVERLAY || process.argv.includes("--overlay");
 const CAPTURE_4K = process.argv.includes("--capture-4k");
 const CAPTURE = CAPTURE_4K || process.argv.includes("--capture");
-assert.ok([OVERLAY, WITH_WAIT, TITLE_WAIT, CAPTURE].filter(Boolean).length <= 1, "Choose one comparison at a time.");
+assert.ok([OVERLAY, WITH_WAIT, TITLE_WAIT, CAPTURE, REACTION].filter(Boolean).length <= 1, "Choose one comparison at a time.");
 const SCREEN = CAPTURE_4K ? "3840x2160x24" : CAPTURE ? "1920x1080x24" : "640x480x24";
-const [BASE, FILE] = OVERLAY ? ["6285d92183e180a751ebfa994497223b37507a3b", "computer-control.cjs"]
+const [BASE, FILE] = REACTION ? ["8191f46e3e7c3017eebc2e66f06069b9f464a8b5", "computer-control.cjs"]
+  : OVERLAY ? ["6285d92183e180a751ebfa994497223b37507a3b", "computer-control.cjs"]
   : CAPTURE_4K ? ["5de54ac25cd46843c3afa76e83e1bc385115de2e", "x11-client.cjs"]
   : CAPTURE ? ["d0927ae098dc4ae912680f2de2863025111c3051", "x11-client.cjs"]
   : TITLE_WAIT ? ["4e1d4f704a3bd887feb7d57a6e757bff98d24ffb", "computer-control.cjs"]
@@ -63,7 +65,141 @@ async function fixture(client) {
   await property(client.root, "_NET_CLIENT_LIST_STACKING", "WINDOW", 32, words(...ids));
   await property(client.root, "_NET_ACTIVE_WINDOW", "WINDOW", 32, words(ids[0]));
   await client.sync();
-  return ids;
+  return { ids, property };
+}
+
+// Measure the same input on a private display. Only the controller differs.
+// Verify events at the receiving window, independently of the action counts.
+async function compareReactions(client, ids, property, variants) {
+  const { setTimeout: delay } = require("node:timers/promises");
+  const first = client.minKeycode;
+  const keys = await client.keyboardMapping(first, client.maxKeycode - first + 1);
+  const events = [];
+  for (const id of ids) client.selectInput(id, 1 | 4); // KeyPress and ButtonPress
+  client.on("event", ({ type, data }) => {
+    if (type === 4 || type === 2) events.push({
+      at: performance.now(), window: data.readUInt32LE(12), ctrl: Boolean(data.readUInt16LE(28) & 4),
+      value: type === 4 ? [data.readInt16LE(20), data.readInt16LE(22)] : keys.keysyms[(data[1] - first) * keys.perKeycode],
+    });
+  });
+  const focus = async (id) => {
+    client.setInputFocus(id);
+    await property(client.root, "_NET_ACTIVE_WINDOW", "WINDOW", 32, X11Client.words(id));
+    await client.sync();
+  };
+  const title = (text) => property(ids[0], "_NET_WM_NAME", "UTF8_STRING", 8, Buffer.from(text));
+  const runs = 30;
+  for (const variant of variants) variant.times = { firstClick: [], edit: [], type64: [], title: [], focus: [], stop: [] };
+  variants[0].times.unguardedEdit = [];
+  for (let i = -2; i < runs; i++) {
+    for (const variant of i % 2 ? variants.toReversed() : variants) {
+      const { control, times, driver } = variant;
+      const guarded = variant === variants[1];
+      const record = (key, ms) => { if (i >= 0) times[key].push(+ms.toFixed(3)); };
+      await focus(ids[0]);
+      await title("Draft");
+      await client.sync();
+      const x = 20 + (i + 2) * 47 % 120;
+      const y = 20 + (i + 2) * 19 % 120;
+      const edit = [{ type: "click", x, y }, { type: "key", keys: "ctrl+a" }, { type: "type", text: "notes" }];
+      for (const mode of guarded ? ["edit"] : ["edit", "unguardedEdit"]) {
+        const separate = !guarded && mode === "edit";
+        events.length = 0;
+        const start = performance.now();
+        for (const actions of separate ? edit.map((action) => [action]) : [edit]) {
+          const { result, image } = await control.handle({ action: "act", actions, sameWindow: guarded });
+          assert.equal(result.done, actions.length, result.stopped);
+          assert.equal(image.data.at(-4), 0x2a);
+        }
+        record(mode, performance.now() - start);
+        await client.sync();
+        assert.deepEqual(events.map((e) => e.value), [[x, y], 0xffe3, ...Array.from("anotes", (c) => c.charCodeAt(0))]);
+        assert.deepEqual(events.filter((e) => e.ctrl).map((e) => e.value), [97]);
+        assert.ok(events.every((e) => e.window === ids[0]));
+        if (mode === "edit") record("firstClick", events[0].at - start);
+        control.stop();
+      }
+      const type = (text) => control.handle({
+        action: "act", sameWindow: guarded, screenshot: false, actions: [{ type: "type", text }],
+      });
+      events.length = 0;
+      const started = performance.now();
+      const typed = await type("n".repeat(64));
+      record("type64", performance.now() - started);
+      assert.equal(typed.result.done, 1, typed.result.stopped);
+      await client.sync();
+      assert.equal(events.length, 64);
+      assert.ok(events.every((e) => e.window === ids[0] && e.value === 0x6e));
+      control.stop();
+      if (guarded) {
+        // Switch to the restricted fixture after the first character was
+        // acknowledged, before the driver can start the second character.
+        events.length = 0;
+        const activeWindowId = driver.activeWindowId;
+        let checks = 0;
+        driver.activeWindowId = async () => {
+          if (++checks === 2) await focus(ids[11]);
+          return activeWindowId();
+        };
+        try {
+          const { result } = await type("notes");
+          assert.equal(result.done, 0);
+          assert.equal(result.targetChanged, true);
+          assert.match(result.stopped, /1 of 5/);
+          await client.sync();
+          assert.deepEqual(events.map((e) => [e.window, e.value]), [[ids[0], 0x6e]]);
+        } finally {
+          driver.activeWindowId = activeWindowId;
+          control.stop();
+          await focus(ids[0]);
+        }
+      }
+      for (const key of ["title", "focus", "stop"]) {
+        const wait = key === "focus" ? { until: "focus_changed" } : { until: "title_contains", title: "Saved" };
+        if (key === "stop") await title("Draft");
+        const pending = control.handle({ action: "act", screenshot: false, actions: [{ type: "wait", seconds: 1, ...wait }] });
+        await delay(key === "stop" ? 10 : 25 + ((i + 2) * 13 % 60));
+        const changed = performance.now();
+        if (key === "title") await title("Saved");
+        else if (key === "focus") await focus(ids[1]);
+        else control.stop();
+        const { result } = await pending;
+        record(key, performance.now() - changed);
+        if (key === "stop") {
+          assert.equal(result.done, 0);
+          assert.match(result.stopped, /stopped/);
+        } else {
+          assert.equal(result[key === "title" ? "titleMatched" : "focusChanged"], true);
+          assert.equal(result.windows.find((w) => w.focused).title, key === "title" ? "Saved" : "Document 1");
+        }
+      }
+      if (guarded) {
+        // A second Notes window takes focus synchronously with the first click.
+        await focus(ids[0]);
+        events.length = 0;
+        const button = driver.button;
+        driver.button = async (...args) => {
+          const ok = await button(...args);
+          if (!args[1]) await focus(ids[1]);
+          return ok;
+        };
+        try {
+          const { result } = await control.handle({ action: "act", sameWindow: true, screenshot: false, actions: edit });
+          assert.equal(result.done, 1);
+          assert.equal(result.targetChanged, true);
+          await client.sync();
+          assert.deepEqual(events.map((e) => e.value), [[x, y]]);
+        } finally {
+          driver.button = button;
+          control.stop();
+        }
+      }
+    }
+  }
+  const [before, after] = variants.map(({ times }) => Object.fromEntries(Object.entries(times).map(([key, ms]) => [
+    key, { p50: +median(ms).toFixed(3), p95: ms.toSorted((a, b) => a - b)[Math.ceil(0.95 * runs) - 1] },
+  ])));
+  console.log(JSON.stringify({ base: BASE, node: process.version, runs, windows: ids.length, unit: "ms", before, after }, null, 2));
 }
 
 async function sample({ driver, control, overlay, scanMs, actionMs }, ids, x, warmup) {
@@ -274,7 +410,16 @@ async function run(overlay = null) {
     const connection = TITLE_WAIT ? new X11Client({ display: DISPLAY }) : undefined;
     const driver = (implementation.createX11Driver ?? createX11Driver)({ display: DISPLAY, client: connection });
     if (CHECK_OVERLAY) return { driver };
-    const control = (implementation.createComputerControl ?? createComputerControl)({ driver, overlay, encode: (image) => image });
+    const autoApprove = {
+      state(view) {
+        for (const { id } of view.approvals || []) queueMicrotask(() => control.answer(id, "allow"));
+      },
+      mark() {},
+      async hideMarks() {},
+    };
+    const control = (implementation.createComputerControl ?? createComputerControl)({
+      driver, overlay: REACTION ? autoApprove : overlay, encode: (image) => image,
+    });
     return { driver, connection, control, overlay, scanMs: [], actionMs: [] };
   });
   const client = new X11Client({ display: DISPLAY });
@@ -290,7 +435,8 @@ async function run(overlay = null) {
       else await driver.screen();
     }
     net.connect = connect;
-    const ids = await fixture(client);
+    const { ids, property } = await fixture(client);
+    if (REACTION) return await compareReactions(client, ids, property, variants);
     if (CAPTURE) return await compareCaptures(variants);
     if (TITLE_WAIT) return await compareTitleWaits(variants, ids);
     if (CHECK_OVERLAY) {

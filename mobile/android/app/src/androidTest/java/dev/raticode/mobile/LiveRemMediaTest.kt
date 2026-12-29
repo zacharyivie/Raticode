@@ -68,13 +68,13 @@ class LiveRemMediaTest {
             // Nothing is tapped: the pictures and the video download and their previews appear by themselves.
             waitFor("downloads", client) { client.files.count { it.state == "available" } == 3 }
             waitFor("previews", client) { client.mediaPreviews.size == 3 && client.mediaPreviews.values.none { it == MediaPreview.Loading } }
-            val picture = client.files.single { it.name == "Fixture chart.png" }
-            val video = client.files.single { it.name == "Fixture demo.mp4" }
+            val picture = client.files.first { it.streamed && it.name == "Fixture chart.png" }
+            val video = client.files.first { it.streamed && it.name == "Fixture demo.mp4" }
             assertTrue((client.mediaPreviews[picture.id] as MediaPreview.Ready).poster!!.width == 480)
             val clip = client.mediaPreviews[video.id] as MediaPreview.Ready
             assertNotNull(clip.poster)
             assertEquals(3, ((clip.durationMs + 500) / 1000).toInt())
-            assertEquals(MediaPreview.Failed, client.mediaPreviews[client.files.single { it.name == "Not a picture.png" }.id])
+            assertEquals(MediaPreview.Failed, client.mediaPreviews[client.files.first { it.streamed && it.name == "Not a picture.png" }.id])
             compose.onNodeWithContentDescription("Picture: Fixture chart.png").performScrollTo().assertIsDisplayed()
             screenshot("rem-media-inline.png")
 

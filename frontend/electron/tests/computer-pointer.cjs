@@ -258,6 +258,12 @@ async function checkPointer(driver, assertClear, client) {
     };
     const right = teaching.width - 1;
     const bottom = teaching.height - 1;
+    // The bottom right corner is a terminal, where Rem never points. For the label's
+    // placement there it then stands in for an ordinary app.
+    const refused = await handle("point", { x: right, y: bottom, shape: "arrow", note: "Export" });
+    assert.match(refused.result.stopped, /doesn't draw or point on a terminal/);
+    const list = driver.windows;
+    driver.windows = async (options) => (await list(options)).map((window) => (window.app === "Konsole" ? { ...window, app: "Notes", appInstance: "notes" } : window));
     for (const [px, py, dx, dy] of [[0, 0, 1, 1], [right, 0, -1, 1], [0, bottom, 1, -1], [right, bottom, -1, -1]]) {
       await handle("point", { x: px, y: py, shape: "arrow", note: "Export the selected layers as one image" });
       const image = await checkArrow(capture, px, py, dx, dy, 0xffffff);

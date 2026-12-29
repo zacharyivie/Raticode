@@ -20,7 +20,7 @@ object LiveJournal {
     private val terminal = setOf("Rem", "Completed", "Desktop rejected request", "completed", "failed", "cancelled", "rejected")
 
     fun prepare(state: JSONObject, type: String, thread: String?, payload: JSONObject, requestId: String? = null): Pair<JSONObject, JSONObject> {
-        val next = JSONObject(state.toString())
+        val next = JournalJson.copy(state)
         val outbox = next.optJSONArray("outbox") ?: JSONArray()
         if (outbox.length() >= MAX_OUTBOX) throw LiveStorageLimit("The offline queue is full. Reconnect to deliver queued requests, then send again. Your draft is kept.")
         val sequence = next.optLong("sequence", 0)
@@ -62,7 +62,7 @@ object LiveJournal {
     /** Resolve only an authenticated creation receipt, in the same transaction as its outbox removal. */
     fun resolveCreation(state: JSONObject, request: String, thread: String?): Pair<JSONObject, JSONObject?> {
         val creation = state.optJSONObject("creations")?.optJSONObject(request) ?: return state to null
-        var next = JSONObject(state.toString())
+        var next = JournalJson.copy(state)
         next.getJSONObject("creations").remove(request)
         val text = creation.optString("text")
         var outgoing: JSONObject? = null
@@ -158,7 +158,7 @@ object LiveJournal {
     }
 
     fun clearHistory(state: JSONObject, thread: String): JSONObject {
-        val next = JSONObject(state.toString())
+        val next = JournalJson.copy(state)
         val pending = next.optJSONArray("outbox") ?: JSONArray()
         val requests = (0 until pending.length()).map { JSONObject(pending.getString(it)).optString("request_id") }.toSet()
         val messages = next.optJSONArray("messages") ?: JSONArray()

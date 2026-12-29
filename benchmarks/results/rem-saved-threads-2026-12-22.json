@@ -1,0 +1,272 @@
+{
+ "date": "2026-12-22",
+ "probe": "benchmarks/rem_saved_threads.py",
+ "baseline": "61c52bde (dev before the window's threads left Rem's config)",
+ "store": "Copies of the maintainer's rem-home.sqlite3 (3.8 GB, 2,480 runs, 2,383 tasks, 3,116 threads in the window), the after copy once drop_run_snapshots had finished",
+ "notes": "Runs alternated between the two commits while other work held the load average between 35 and 48 on 16 cores, so compare cpu_ms; wall_ms and the scans include waiting for a core. The first before run on the real store hit a 50 s limit and left no sample.",
+ "copy-of-real-store": {
+  "before": [
+   {
+    "tick": {
+     "cpu_ms": 174.173,
+     "wall_ms": 460.436
+    },
+    "save a run": {
+     "cpu_ms": 67.855,
+     "wall_ms": 208.027,
+     "bytes_written": 242613
+    },
+    "read Rem's settings": {
+     "cpu_ms": 10.584,
+     "wall_ms": 26.243
+    },
+    "workflow scan beside the loop": {
+     "p50_ms": 51.2,
+     "p90_ms": 106.4
+    }
+   },
+   {
+    "tick": {
+     "cpu_ms": 166.207,
+     "wall_ms": 316.454
+    },
+    "save a run": {
+     "cpu_ms": 66.219,
+     "wall_ms": 169.98,
+     "bytes_written": 239906
+    },
+    "read Rem's settings": {
+     "cpu_ms": 11.234,
+     "wall_ms": 19.319
+    },
+    "workflow scan beside the loop": {
+     "p50_ms": 51.2,
+     "p90_ms": 82.0
+    }
+   },
+   {
+    "tick": {
+     "cpu_ms": 164.853,
+     "wall_ms": 308.439
+    },
+    "save a run": {
+     "cpu_ms": 64.884,
+     "wall_ms": 157.961,
+     "bytes_written": 227646
+    },
+    "read Rem's settings": {
+     "cpu_ms": 10.087,
+     "wall_ms": 15.392
+    },
+    "workflow scan beside the loop": {
+     "p50_ms": 40.6,
+     "p90_ms": 83.2
+    }
+   }
+  ],
+  "after": [
+   {
+    "tick": {
+     "cpu_ms": 14.061,
+     "wall_ms": 23.419
+    },
+    "save a run": {
+     "cpu_ms": 46.521,
+     "wall_ms": 97.111,
+     "bytes_written": 248715
+    },
+    "read Rem's settings": {
+     "cpu_ms": 1.232,
+     "wall_ms": 2.228
+    },
+    "workflow scan beside the loop": {
+     "p50_ms": 31.7,
+     "p90_ms": 52.5
+    }
+   },
+   {
+    "tick": {
+     "cpu_ms": 14.186,
+     "wall_ms": 29.839
+    },
+    "save a run": {
+     "cpu_ms": 43.694,
+     "wall_ms": 84.743,
+     "bytes_written": 248017
+    },
+    "read Rem's settings": {
+     "cpu_ms": 1.233,
+     "wall_ms": 3.992
+    },
+    "workflow scan beside the loop": {
+     "p50_ms": 42.2,
+     "p90_ms": 76.2
+    }
+   },
+   {
+    "tick": {
+     "cpu_ms": 13.259,
+     "wall_ms": 22.377
+    },
+    "save a run": {
+     "cpu_ms": 45.424,
+     "wall_ms": 95.79,
+     "bytes_written": 249714
+    },
+    "read Rem's settings": {
+     "cpu_ms": 1.188,
+     "wall_ms": 1.562
+    },
+    "workflow scan beside the loop": {
+     "p50_ms": 33.7,
+     "p90_ms": 49.5
+    }
+   },
+   {
+    "tick": {
+     "cpu_ms": 12.607,
+     "wall_ms": 13.085
+    },
+    "save a run": {
+     "cpu_ms": 43.212,
+     "wall_ms": 52.552,
+     "bytes_written": 246117
+    },
+    "read Rem's settings": {
+     "cpu_ms": 0.914,
+     "wall_ms": 0.927
+    },
+    "workflow scan beside the loop": {
+     "p50_ms": 13.7,
+     "p90_ms": 39.3
+    }
+   }
+  ]
+ },
+ "generated": {
+  "before": [
+   {
+    "threads": 100,
+    "tick": {
+     "cpu_ms": 8.587,
+     "wall_ms": 8.841
+    },
+    "save a run": {
+     "cpu_ms": 2.439,
+     "wall_ms": 4.016,
+     "bytes_written": 66020
+    },
+    "read Rem's settings": {
+     "cpu_ms": 1.007,
+     "wall_ms": 1.032
+    },
+    "workflow scan beside the loop": {
+     "p50_ms": 18.2,
+     "p90_ms": 38.1
+    }
+   },
+   {
+    "threads": 1000,
+    "tick": {
+     "cpu_ms": 35.137,
+     "wall_ms": 37.791
+    },
+    "save a run": {
+     "cpu_ms": 5.595,
+     "wall_ms": 8.221,
+     "bytes_written": 66020
+    },
+    "read Rem's settings": {
+     "cpu_ms": 2.937,
+     "wall_ms": 3.047
+    },
+    "workflow scan beside the loop": {
+     "p50_ms": 23.5,
+     "p90_ms": 51.7
+    }
+   },
+   {
+    "threads": 3000,
+    "tick": {
+     "cpu_ms": 102.294,
+     "wall_ms": 136.111
+    },
+    "save a run": {
+     "cpu_ms": 18.459,
+     "wall_ms": 29.524,
+     "bytes_written": 66020
+    },
+    "read Rem's settings": {
+     "cpu_ms": 7.262,
+     "wall_ms": 8.094
+    },
+    "workflow scan beside the loop": {
+     "p50_ms": 18.2,
+     "p90_ms": 116.1
+    }
+   }
+  ],
+  "after": [
+   {
+    "threads": 100,
+    "tick": {
+     "cpu_ms": 6.183,
+     "wall_ms": 6.572
+    },
+    "save a run": {
+     "cpu_ms": 2.123,
+     "wall_ms": 5.286,
+     "bytes_written": 66020
+    },
+    "read Rem's settings": {
+     "cpu_ms": 0.963,
+     "wall_ms": 1.008
+    },
+    "workflow scan beside the loop": {
+     "p50_ms": 14.1,
+     "p90_ms": 26.1
+    }
+   },
+   {
+    "threads": 1000,
+    "tick": {
+     "cpu_ms": 4.737,
+     "wall_ms": 4.851
+    },
+    "save a run": {
+     "cpu_ms": 1.701,
+     "wall_ms": 3.53,
+     "bytes_written": 66020
+    },
+    "read Rem's settings": {
+     "cpu_ms": 0.548,
+     "wall_ms": 0.556
+    },
+    "workflow scan beside the loop": {
+     "p50_ms": 13.1,
+     "p90_ms": 19.2
+    }
+   },
+   {
+    "threads": 3000,
+    "tick": {
+     "cpu_ms": 5.298,
+     "wall_ms": 5.388
+    },
+    "save a run": {
+     "cpu_ms": 1.948,
+     "wall_ms": 3.936,
+     "bytes_written": 66020
+    },
+    "read Rem's settings": {
+     "cpu_ms": 0.932,
+     "wall_ms": 0.955
+    },
+    "workflow scan beside the loop": {
+     "p50_ms": 16.6,
+     "p90_ms": 24.7
+    }
+   }
+  ]
+ }
+}

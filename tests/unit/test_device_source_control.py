@@ -38,9 +38,10 @@ def repository(root: Path) -> None:
     (root / "README.md").write_text("hello\n")
     (root / "app.py").write_text("print(1)\n")
     run(root, "add", ".")
-    run(root, "commit", "-q", "-m", "First commit")
+    # Background maintenance can remove its lock during the read-only history check.
+    run(root, "-c", "maintenance.auto=false", "commit", "-q", "-m", "First commit")
     (root / "app.py").write_text("print(2)\n")
-    run(root, "commit", "-q", "-am", "Print two")
+    run(root, "-c", "maintenance.auto=false", "commit", "-q", "-am", "Print two")
 
 
 def plain(value: dict[str, Any]) -> dict[str, Any]:

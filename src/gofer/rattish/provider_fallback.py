@@ -49,26 +49,35 @@ REASON_LABELS: dict[str, str] = {
 # and sit at either end, and the middle of a long transcript is the task's own text.
 _SCAN_CHARS = 4000
 
+
+def status_code(*codes: int) -> str:
+    """A pattern for an HTTP status in a message, but not for part of a version number:
+    "Claude Code 2.1.429" isn't a rate limit."""
+    return rf"(?<!\d\.)\b(?:{'|'.join(map(str, codes))})\b(?!\.\d)"
+
+
 _SIGNED_OUT = re.compile(
     r"not (?:logged|signed) in|please (?:run )?/?log ?in|log ?in (?:again|required)|"
     r"sign ?in (?:again|required)|re-?authenticate|authentication (?:failed|required|error)|"
     r"(?:oauth |access |auth )?token (?:has )?(?:expired|been revoked)|session (?:has )?expired|"
     r"invalid (?:api[ _-]?key|x-api-key|credentials|bearer token)|\bunauthori[sz]ed\b|"
-    r"\b401\b|credentials? (?:have |has )?(?:expired|are invalid|is invalid)|"
+    rf"{status_code(401)}|credentials? (?:have |has )?(?:expired|are invalid|is invalid)|"
     # Claude Code, 11 Dec 2026: "Failed to authenticate: this login reached its time limit
     # and cannot be renewed. Run `claude auth login` to sign in again."
     r"failed to authenticate|login (?:has )?(?:reached its time limit|expired)",
     re.IGNORECASE,
 )
 _RATE_LIMIT = re.compile(
-    r"rate.?limit|too many requests|\b429\b|usage limit|quota (?:exceeded|exhausted)|"
+    r"rate.?limit|too many requests|" + status_code(429) + r"|usage limit|"
+    r"quota (?:exceeded|exhausted)|"
     r"exceeded your (?:current )?quota|insufficient_quota|credit balance is too low|"
     r"out of credits|(?:hit|reached) (?:your |the )?(?:usage |weekly |daily |session )?limit|"
     r"limit (?:reached|exceeded)|allowance (?:is )?(?:used up|exhausted|exceeded)",
     re.IGNORECASE,
 )
 _OVERLOADED = re.compile(
-    r"overloaded|at capacity|\b(?:502|503|504|529)\b|service unavailable|bad gateway|"
+    r"overloaded|at capacity|" + status_code(502, 503, 504, 529) + r"|"
+    r"service unavailable|bad gateway|"
     r"gateway time-?out|temporarily unavailable|high demand|server is busy",
     re.IGNORECASE,
 )

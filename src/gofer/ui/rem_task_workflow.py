@@ -30,7 +30,7 @@ from typing import Any
 
 from gofer.rattish.triggers import describe_cron
 from gofer.ui.rem_home_models import ACTIVE, WEEKDAYS, Recipe, RemConflict, now
-from gofer.ui.rem_home_store import NEWEST_RUN, with_internals
+from gofer.ui.rem_home_store import NEWEST_RUN, SWITCH_UNDONE, with_internals
 
 # Schedules a cron trigger can repeat exactly. Interval tasks and one-time tasks can't.
 REPEATING = frozenset({"daily", "weekly", "cron"})
@@ -45,6 +45,8 @@ MARKER = re.compile(r"^[\s*_>`-]*workflow draft:\s*(?P<value>.+?)[\s*_`]*$", re.
 NOT_WORTH_IT = re.compile(r"^not worth it\s*[-–—:]*\s*(?P<reason>.*)$", re.I | re.S)
 FILE_KEYS = ("file_path", "path", "notebook_path", "filePath")
 SKILL = "skills/raticode-workflow-builder/SKILL.md"
+# Tasks whose undone Switch over still has its workflow's trigger on, read from an index.
+UNDONE_SWITCHES = f"SELECT id FROM tasks WHERE {SWITCH_UNDONE}"
 
 
 class WorkflowSwitchError(ValueError):
@@ -670,12 +672,7 @@ def settle_switches(store: Any, data_dir: Path) -> int:
     from gofer.rattish.triggers import TriggerNotFound, TriggerStore
 
     with store.read() as db:
-        pending = [
-            row[0]
-            for row in db.execute(
-                "SELECT id FROM tasks WHERE json_extract(body, '$.workflow_switch.trigger_off') = 0"
-            )
-        ]
+        pending = [row[0] for row in db.execute(UNDONE_SWITCHES)]
     settled = 0
     for task_id in pending:
         with store.connect() as db:

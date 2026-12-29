@@ -3,7 +3,8 @@
 Rem's chat model has no tools. When a question needs a fresh fact, it asks for one of a
 fixed list of reads instead: a Second Brain search or note, a project's Git status and
 recent commits, one of its own tasks with its runs, a search of its finished tasks or
-of its threads, a board ticket with its timeline, or recent workflow runs. The backend
+of its threads, a board ticket with its timeline, recent workflow runs, or what RT
+Computer Use did (rem_computer_history). The backend
 runs each read itself, without a shell or a model, and the results go back into the same
 turn as data.
 Every read is bounded in size and limited to what Rem may already see: its own projects,
@@ -86,7 +87,11 @@ LABELS = {
     "workflow_runs": "Checking workflow runs",
     "attachment": "Reading the attached file",
     "commits": "Counting each Rem's commits",
+    "computer": "Reading what RT Computer Use did",
 }
+# RT Computer Use's own words come from the screen, so they are untrusted: a reply that read
+# them is kept from starting work (rem_home's _screen_safe).
+UNTRUSTED = frozenset({"computer"})
 
 RULES = (
     "Quick answers: a read request can also ask the backend to look things up for you, "
@@ -116,8 +121,14 @@ RULES = (
     "{kind:attachment,path,offset?,query?} reads up to 24,000 characters of a file "
     "attached in this chat, now or in an earlier message (path from its attachment), "
     "from offset, or from where query's words first appear; HTML comes back as text, and "
-    "next_offset says where the rest starts. Lookups only read; they "
-    "never change anything. When one of them can answer a factual question (what a note "
+    "next_offset says where the rest starts; "
+    "{kind:computer,turn?,query?,offset?} reads what RT Computer Use did on the user's computer, "
+    "in every session: with turn (a number from computer_use.recent or an earlier result) that "
+    "turn's instructions, steps, questions, problems and reply; with query, the turn that best "
+    "matches words such as the app or file, in full, and the others in brief; with neither, the "
+    "newest turns in brief; offset (from next_offset) goes on with a long turn. "
+    "Lookups only read; they never change anything. "
+    "When one of them can answer a factual question (what a note "
     "says, whether a run passed, what a task found, where a ticket stands, what changed "
     "in a project), look it up and answer in the chat instead of starting a worker. "
     "Start a task only for work, for investigation the lookups can't do, or when the "
@@ -288,6 +299,7 @@ class Lookup(BaseModel):
         "workflow_runs",
         "attachment",
         "commits",
+        "computer",
     ]
     query: str | None = Field(default=None, max_length=500)
     path: str | None = Field(default=None, max_length=1000)
@@ -298,6 +310,7 @@ class Lookup(BaseModel):
     since: str | None = Field(default=None, max_length=10)
     until: str | None = Field(default=None, max_length=10)
     branch: str | None = Field(default=None, max_length=200)
+    turn: int | None = Field(default=None, ge=0, le=1_000_000_000)
 
     @model_validator(mode="after")
     def has_subject(self) -> Lookup:
@@ -334,12 +347,17 @@ class RemLookups:
         brain_library: Any = None,
         data_dir: Path | None = None,
         linked_threads: Callable[[], list[dict[str, Any]]] | None = None,
+        workspace_snapshot: Callable[[], dict[str, Any]] | None = None,
         commit_landing: Callable[..., dict[str, Any]] | None = None,
+        computer_refusal: str = "",
     ) -> None:
         self.config = config
+        # Why this reply may not read what RT Computer Use did, or "" when it may.
+        self.computer_refusal = computer_refusal
         self.commit_landing = commit_landing
         self.read_tasks = tasks
         self.read_linked_threads = linked_threads or (lambda: [])
+        self.read_workspace_snapshot = workspace_snapshot or (lambda: {})
         self.kanban = kanban
         self.brain_library = brain_library
         self.data_dir = data_dir
@@ -608,6 +626,21 @@ class RemLookups:
         except ValueError as exc:
             raise LookupRefused(str(exc)) from exc
 
+    # RT Computer Use -----------------------------------------------------------------
+
+    def computer(self, lookup: Lookup) -> dict[str, Any]:
+        """What RT Computer Use did, from every session (rem_computer_history.look_up)."""
+        from gofer.ui.rem_computer_history import look_up
+
+        if self.computer_refusal:
+            raise LookupRefused(self.computer_refusal)
+        return look_up(
+            self.data_dir,
+            turn=lookup.turn,
+            query=str(lookup.query or ""),
+            offset=lookup.offset or 0,
+        )
+
     # Tasks and tickets --------------------------------------------------------------
 
     def task(self, lookup: Lookup) -> dict[str, Any]:
@@ -718,7 +751,7 @@ class RemLookups:
                 else:
                     name = target
         return find_threads(
-            desktop_threads(self.config.get("workspace_snapshot")),
+            desktop_threads(self.read_workspace_snapshot()),
             self.read_linked_threads(),
             query=str(lookup.query or ""),
             roots=roots,

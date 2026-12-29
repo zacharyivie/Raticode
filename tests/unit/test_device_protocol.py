@@ -509,7 +509,7 @@ def test_collection_exact_limit_is_accepted(collection) -> None:
 def test_canonical_mobile_contract_manifest() -> None:
     manifest = (CONTRACT / "SHA256SUMS").read_bytes()
     assert hashlib.sha256(manifest).hexdigest() == (
-        "41bc649ff8c38dc278a0923bf59f25f6f506618541cec0c6dd0604b2fa5e8230"
+        "c2608d757042bdec794ad6998d2635333ebbfd9be4a78d320a8739cda4af2ea1"
     )
     for line in manifest.decode().splitlines():
         digest, relative = line.split("  ", 1)
@@ -520,8 +520,8 @@ def test_canonical_mobile_contract_manifest() -> None:
     "path", sorted((CONTRACT / "fixtures").glob("*.json")), ids=lambda p: p.stem
 )
 def test_canonical_mobile_schema_fixtures(path: Path) -> None:
-    if path.stem.startswith("live."):
-        name = "live"
+    if path.stem.startswith(("live.", "files.")):
+        name = path.stem.split(".")[0]
     else:
         name = path.stem if path.stem in {"invitation", "frame", "session"} else "event"
     schema = json.loads((CONTRACT / f"{name}.schema.json").read_text())

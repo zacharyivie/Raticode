@@ -506,7 +506,7 @@ def _live_chunks(
     *,
     discard: bool = False,
     answering: bool = False,
-) -> list[dict[str, str | bool]]:
+) -> list[dict[str, Any]]:
     monkeypatch.setattr(chat_media, "_load_offline_model", lambda _data_dir: engine)
     started = chat_media.start_chat_transcription(data_dir=tmp_path, engine="offline")
     try:
@@ -542,7 +542,7 @@ def test_live_voice_sends_a_command_when_the_speaker_stops_though_the_tv_talks_o
 
     # 2.4 s after the last loud quarter second, not a moment sooner.
     assert [result["phrase"] for result in results[:13]] == [""] * 13
-    assert results[13] == {"text": "", "phrase": "Open Mail"}
+    assert (results[13]["text"], results[13]["phrase"]) == ("", "Open Mail")
 
 
 def test_the_next_command_over_the_tv_ends_on_time_after_the_carried_second(
@@ -572,7 +572,7 @@ def test_the_next_command_over_the_tv_ends_on_time_after_the_carried_second(
         "carry:16000",
     ]
     assert [result["phrase"] for result in results[14:27]] == [""] * 13
-    assert results[27] == {"text": "", "phrase": "Show Calendar"}
+    assert (results[27]["text"], results[27]["phrase"]) == ("", "Show Calendar")
 
 
 def test_live_voice_never_holds_a_phrase_past_its_limit(monkeypatch, tmp_path) -> None:
@@ -602,6 +602,121 @@ def test_live_voice_listens_again_after_an_interruption_despite_background_sound
     assert ended[0] == 31
 
 
+# A quiet room, below the level live voice counts as anyone's voice.
+_QUIET = (50).to_bytes(2, "little", signed=True) * 4000
+
+
+def _interrupted_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    engine: FakeRecognizerEngine,
+    audio: list[bytes],
+    *,
+    interrupted_at: int,
+    answering: bool = False,
+) -> tuple[list[str], int | None]:
+    """What the window keeps when a takeover or prompt comes before chunk ``interrupted_at``:
+    it drops words until the first endpoint after it. Returns the words kept per chunk and
+    the chunk that endpoint came with."""
+    monkeypatch.setattr(chat_media, "_load_offline_model", lambda _data_dir: engine)
+    started = chat_media.start_chat_transcription(data_dir=tmp_path, engine="offline")
+    kept: list[str] = []
+    ended: int | None = None
+    try:
+        for index, pcm in enumerate(audio):
+            waiting = index >= interrupted_at and ended is None
+            result = chat_media.stream_chat_transcription(
+                {
+                    "data": base64.b64encode(pcm).decode(),
+                    "sessionId": started["sessionId"],
+                    "liveVoice": True,
+                    "discardPhrase": waiting,
+                    **({"answering": True} if answering else {}),
+                }
+            )
+            kept.append("" if waiting else str(result["phrase"] or result["text"]))
+            if waiting and result.get("endpoint"):
+                ended = index
+    finally:
+        chat_media.cancel_chat_transcription(started)
+    return kept, ended
+
+
+def test_words_said_right_after_a_resume_are_kept_when_nobody_was_speaking(
+    monkeypatch, tmp_path
+) -> None:
+    """After every resume or answer, live voice dropped words until a 2.4 s pause, though
+    nobody had been speaking when it came: a sentence begun then was lost whole."""
+    engine = FakeRecognizerEngine([("", False)] * 7 + [("Move", False), ("Move Firefox", False)])
+    audio = [_QUIET] * 7 + [_SPEAKER] * 2
+
+    kept, ended = _interrupted_chunks(monkeypatch, tmp_path, engine, audio, interrupted_at=6)
+
+    assert ended == 6
+    assert kept[7:] == ["Move", "Move Firefox"]
+    # The same stream goes on: nothing the model still had in its look-ahead is dropped.
+    assert len(engine.fake.streams) == 1
+
+
+def test_a_question_still_waits_before_it_takes_words_as_its_answer(monkeypatch, tmp_path) -> None:
+    """A "yes" said just as a question appears was meant for something else."""
+    engine = FakeRecognizerEngine([("", False)] * 7 + [("Yes", False)] * 9)
+    audio = [_QUIET] * 7 + [_SPEAKER] + [_QUIET] * 8
+
+    kept, ended = _interrupted_chunks(
+        monkeypatch, tmp_path, engine, audio, interrupted_at=7, answering=True
+    )
+
+    # The "yes" is over 1.2 s after the voice: five quiet chunks.
+    assert ended == 12
+    assert kept[7:13] == [""] * 6
+
+
+@pytest.mark.parametrize(("quiet_chunks", "kept_sound"), [(4, False), (5, True)])
+def test_speech_begun_after_the_interrupted_phrase_keeps_its_first_sound(
+    monkeypatch, tmp_path, quiet_chunks: int, kept_sound: bool
+) -> None:
+    """The wait after an interruption ended with an empty stream, so speech that began just
+    then lost its first sound. The new stream hears it again, from just before it began.
+    Sound after less than 1.2 s of quiet still belongs to the interrupted phrase."""
+    # Only the model's own endpoint ends the wait here, in the chunk where speech starts.
+    monkeypatch.setattr(offline_speech.OfflineRecognizer, "_phrase_over", lambda *_args: False)
+    script = [("Delete", False)] * 2 + [("", False)] * quiet_chunks
+    engine = FakeRecognizerEngine([*script, ("", True), ("Open Mail", False)])
+    audio = [_SPEAKER] * 2 + [_QUIET] * quiet_chunks + [_SPEAKER] * 2
+
+    kept, ended = _interrupted_chunks(monkeypatch, tmp_path, engine, audio, interrupted_at=1)
+
+    assert ended == quiet_chunks + 2
+    lead_in, *carried, following = engine.fake.streams[-1].samples
+    assert not any(lead_in)
+    assert following == [8000 / 32768] * 4000
+    if kept_sound:
+        # Its 100 ms loudness frame may begin just before it.
+        early = len(carried[0]) - 4000 - offline_speech.LIVE_FRESH_LEAD_SAMPLES
+        assert 0 <= early < offline_speech.LIVE_FRAME_SAMPLES
+        assert carried[0][-4000:] == following
+        assert max(carried[0][:-4000]) < 0.01
+        assert len(carried) == 1
+    else:
+        assert carried == []
+
+
+def test_the_wait_after_an_interruption_ends_after_a_breath_not_a_full_pause(
+    monkeypatch, tmp_path
+) -> None:
+    """Someone who finished the interrupted sentence and went on two seconds later was
+    still inside the 2.4 s wait, which then dropped the new sentence too."""
+    script = [("Delete that", False)] * 9 + [("Open", False), ("Open Mail", False)]
+    engine = FakeRecognizerEngine(script)
+    audio = [_SPEAKER] * 2 + [_QUIET] * 7 + [_SPEAKER] * 2
+
+    kept, ended = _interrupted_chunks(monkeypatch, tmp_path, engine, audio, interrupted_at=1)
+
+    assert ended == 6
+    assert kept[-2:] == ["Open", "Open Mail"]
+
+
 def test_soft_words_alone_still_wait_for_the_models_own_pause(monkeypatch, tmp_path) -> None:
     """Words with no loud sound at all may be the speaker talking softly: they aren't cut
     short or dropped by the loudness rule."""
@@ -612,6 +727,108 @@ def test_soft_words_alone_still_wait_for_the_models_own_pause(monkeypatch, tmp_p
     results = _live_chunks(monkeypatch, tmp_path, engine, [_BACKGROUND] * 16)
 
     assert [result["phrase"] for result in results] == [""] * 15 + ["turn it down"]
+
+
+def _said(words: list[tuple[str, float]], silence: int = 12) -> tuple[_TimedEngine, list[bytes]]:
+    """A phrase said word by word, each word with when the model heard it, then silence."""
+    text = [" ".join(word for word, _ in words[: index + 1]) for index in range(len(words))]
+    script = [(line, False) for line in text] + [(text[-1], False)] * silence
+    return _TimedEngine(script, dict(words)), [_SPEAKER] * len(words) + [_BACKGROUND] * silence
+
+
+def test_a_finished_phrase_says_where_the_user_paused(monkeypatch, tmp_path) -> None:
+    """The model leaves out the punctuation of "Finish the picture. Mute.", so live voice
+    couldn't tell the mute from the request. The pause before it is in the word timings."""
+    engine, audio = _said([("finish", 0.7), ("the", 0.9), ("picture", 1.1), ("mute", 1.9)])
+
+    results = _live_chunks(monkeypatch, tmp_path, engine, audio)
+
+    finished = next(result for result in results if result["phrase"])
+    assert finished["phrase"] == "finish the picture mute"
+    assert finished["pauses"] == [(len("finish the picture "), 0.8)]
+
+
+def test_a_comma_written_during_the_pause_does_not_hide_it(monkeypatch, tmp_path) -> None:
+    """The model times the comma of "the page, pause" late in the pause, next to "pause"."""
+    engine, audio = _said([("the", 0.7), ("page,", 0.9), ("pause", 1.7)])
+    timed = engine.get_result_all
+
+    def with_comma(stream: Any) -> Any:
+        result = timed(stream)
+        if " page," in result.tokens:
+            at = result.tokens.index(" page,")
+            result.tokens[at : at + 1] = [" page", ","]
+            result.timestamps.insert(at + 1, 1.6)
+        return result
+
+    monkeypatch.setattr(engine, "get_result_all", with_comma, raising=False)
+    results = _live_chunks(monkeypatch, tmp_path, engine, audio)
+    finished = next(result for result in results if result["phrase"])
+    assert finished == {
+        "text": "",
+        "phrase": "the page, pause",
+        "pauses": [(len("the page, "), 0.8)],
+    }
+
+
+def test_pauses_are_found_after_the_models_spare_spaces(tmp_path) -> None:
+    """After a full stop the model writes a space of its own, then the next word's."""
+    from types import SimpleNamespace
+
+    timed = [(" Go", 0.6), (".", 1.2), (" ", 1.2), (" ", 1.4), ("O", 1.4), ("pen", 1.5)]
+    timed += [(" it", 1.7), (" mu", 2.6), ("te", 2.7)]
+    engine = FakeRecognizerEngine()
+    result = SimpleNamespace(
+        tokens=[token for token, _ in timed], timestamps=[time for _, time in timed], start_time=0.0
+    )
+    engine.get_result_all = lambda _stream: result  # type: ignore[attr-defined]
+    recognizer = offline_speech.OfflineRecognizer(engine)
+
+    text = "Go.  Open it mute"
+    assert recognizer._pauses(text) == [(text.index("Open"), 0.8), (text.index("mute"), 0.9)]
+
+
+def test_a_phrase_ended_by_mute_is_not_heard_again(monkeypatch, tmp_path) -> None:
+    """The next phrase's stream hears the last second again. A phrase that ends 0.6 s after
+    "mute" had the word in that second: "Put the TV on mute" was followed by a "Mute" of its
+    own, which muted live voice. Only the quiet since the word is carried over now."""
+    engine, audio = _said([("TV", 0.7), ("on", 0.9), ("mute", 1.1)])
+
+    results = _live_chunks(monkeypatch, tmp_path, engine, audio)
+
+    assert next(result for result in results if result["phrase"])["phrase"] == "TV on mute"
+    lead_in, carried, *_ = engine.fake.streams[-1].samples
+    assert not any(lead_in)
+    # Three quiet quarter seconds passed; nothing as loud as the user is in what's carried.
+    assert 10_000 < len(carried) <= 3 * 4000
+    assert max(carried) < 0.02
+
+
+def test_words_said_in_one_go_have_no_pauses(monkeypatch, tmp_path) -> None:
+    engine, audio = _said([("find", 0.7), ("the", 0.9), ("mute", 1.2), ("button", 1.5)])
+    results = _live_chunks(monkeypatch, tmp_path, engine, audio)
+    finished = next(result for result in results if result["phrase"])
+    assert finished == {"text": "", "phrase": "find the mute button", "pauses": []}
+
+    # A recognizer without word timings says nothing about pauses.
+    plain = FakeRecognizerEngine([("open Mail", False)] * 12)
+    results = _live_chunks(monkeypatch, tmp_path, plain, [_SPEAKER] * 2 + [_BACKGROUND] * 10)
+    assert next(result for result in results if result["phrase"]) == {
+        "text": "",
+        "phrase": "open Mail",
+    }
+
+
+def test_a_phrase_that_ends_on_pause_ends_sooner(monkeypatch, tmp_path) -> None:
+    """Rem's input is held from the first "pause" heard, but the bar showed Rem paused only
+    after the full 2.4 s. It now takes as long as an answer; "pause the video" still waits."""
+    waited = {}
+    for last in ("pause", "paused"):
+        engine, audio = _said([("then", 0.7), (last, 1.0)])
+        results = _live_chunks(monkeypatch, tmp_path, engine, audio)
+        waited[last] = next(i for i, result in enumerate(results) if result["phrase"]) - 1
+    # In quarter seconds after the last loud one.
+    assert waited == {"pause": 5, "paused": 10}
 
 
 def _model_tokens(tmp_path: Path, tokens: list[str]) -> None:

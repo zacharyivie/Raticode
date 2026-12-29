@@ -116,9 +116,10 @@ _BOX_ROOM = 64
 # file: a box of its own inside the one before, with its own process list, so its
 # command can't reach the earlier boxes' folders through their processes' /proc entries.
 _LAYER_START = (*_MARKER, "--proc", "/proc")
-# Opens each later bubblewrap's ``--args`` file on file descriptors 3 to 8, in order,
+# Opens the optional file to copy, then each later bubblewrap's ``--args`` file from fd 3,
 # then starts the first bubblewrap. $0 is how many files follow. Single digits, which
-# every /bin/sh takes; the socket filter's loader uses 9.
+# every /bin/sh takes. Only Claude Code copies a file, and never uses the socket filter
+# whose loader uses 9.
 LAYER_LOADER = (
     "/bin/sh",
     "-c",
@@ -224,6 +225,7 @@ class FolderCover:
     folders: tuple[Path, ...] = ()
     blocks: tuple[tuple[str, ...], ...] = ()
     groups: tuple[int, ...] = ()
+    copied_file: Path | None = None
 
     def read_only_again(self) -> list[str]:
         return [arg for path in self.folders for arg in ("--remount-ro", str(path))]
@@ -245,6 +247,12 @@ def _log_unheld(folder: Path) -> None:
     )
 
 
+# What follows a file's name while a program saves it: Claude Code writes
+# ``.claude.json.tmp.<pid>.<id>`` and git ``.git-credentials.lock``, then renames it over
+# the file.
+PENDING_SAVES = (".tmp", ".lock")
+
+
 def folder_cover(
     files: Iterable[Path],
     *,
@@ -253,6 +261,8 @@ def folder_cover(
     emptied: Iterable[Path] = (),
     shown_again: Iterable[Path] = (),
     bind: str = "--ro-bind-try",
+    copy_file: Path | None = None,
+    hidden_prefix: Path | None = None,
 ) -> FolderCover:
     """Cover the folder of each of ``files`` (``FolderCover``), grouped so each folder is
     covered once, for a box that lasts a whole turn.
@@ -266,6 +276,11 @@ def folder_cover(
     real file's folder covered. ``hidden`` folders sitting in a covered folder aren't
     bound back, so the caller covers each with an empty folder later. ``bind`` binds the
     other entries back: read-only on a read-only disk, ``--bind-try`` on a writable one.
+    If ``copy_file`` would be bound back, give it a private writable copy instead.
+    Omit entries starting with ``hidden_prefix`` in its parent folder, independently
+    of whether a file is copied. A half-written save beside a hidden file
+    (``PENDING_SAVES``) is omitted too: bound back, it would show the new contents for
+    the whole turn, even after the save renamed it into place.
 
     The parent of each covered folder and of each ``hidden`` one is covered too, unless
     it is ``/``, the home folder's parent (which holds other users' folders, and one
@@ -346,6 +361,7 @@ def folder_cover(
     order = sorted(names, key=lambda folder: (len(folder.parts), str(folder)))
     # Each folder's group is its outermost covered folder's: see FolderCover.groups.
     group: dict[Path, int] = {}
+    copied_file = None
     for folder in order:
         group[folder] = group[folder.parent] if folder.parent in group else len(group)
         try:
@@ -356,8 +372,12 @@ def folder_cover(
             logger.warning("Couldn't list %s to cover a hidden file in it: %s", folder, exc)
             mode, entries = 0o700, []
         args = ["--perms", f"{mode:04o}", "--tmpfs", str(folder)]
+        copy_name = copy_file.name if copy_file and copy_file.parent == folder else None
+        saves = tuple(name + ending for name in names[folder] for ending in PENDING_SAVES)
+        if hidden_prefix and hidden_prefix.parent == folder:
+            saves += (hidden_prefix.name,)
         for entry in entries:
-            if entry.name in names[folder]:
+            if entry.name in names[folder] or entry.name.startswith(saves):
                 continue
             target = str(folder / entry.name)
             if entry.is_symlink():
@@ -369,6 +389,9 @@ def folder_cover(
                 # whatever reads the command back (``inner_command``).
                 if not link.startswith("-"):
                     args += ["--symlink", link, target]
+            elif entry.name == copy_name and entry.is_file():
+                args += ["--perms", "0600", "--file", str(_FIRST_LAYER_FD), target]
+                copied_file = copy_file
             else:
                 args += [bind, target, target]
         blocks.append(tuple(args))
@@ -378,7 +401,12 @@ def folder_cover(
         tuple(order),
         tuple(blocks),
         tuple(group[folder] for folder in order),
+        copied_file,
     )
+
+
+class _CoverTooLarge(OSError):
+    """The mounts don't fit in the available bubblewrap layers."""
 
 
 def _boxed(
@@ -400,15 +428,46 @@ def _boxed(
     every mount as one bubblewrap would make it. Each group of folders
     (``FolderCover.groups``) stays in one bubblewrap, in the cover's order, since a
     folder binds its entries back from what the bubblewrap before shows; ``tail``, the
-    empty folders, files and read-only remounts after the cover, comes last. The first
+    empty folders, files and read-only remounts after the cover, comes last. A copied
+    file needs the tail in a later box even for a short cover. For a long cover the first
     bubblewrap keeps only ``head``; the parts are read with ``--args`` from files in a
     folder of ``provider-configs`` (``_layer_files``), which no turn can read or change,
     opened by ``LAYER_LOADER`` before the first bubblewrap starts, so the command line
-    stays short too. A cover that can't be split that way is logged, and left whole.
+    stays short too. Raise ``_CoverTooLarge`` if the mounts can't fit.
     """
-    single = [bwrap, *_MARKER, *head, *cover.arguments, *tail, "--", *command]
-    if len(single) - 1 <= BUBBLEWRAP_MAX_ARGS:
-        return single
+    first = [bwrap, *_MARKER, *head]
+    inputs: list[Path] = []
+    copy_group = None
+    if cover.copied_file is not None:
+        # --file writes into the private tmpfs. In a later namespace bind that copy
+        # onto itself before making its parent read-only, so in-place saves still work.
+        # --bind-data would leave an unlinked inode, which can't take a nested mount.
+        path = str(cover.copied_file)
+        inputs.append(cover.copied_file)
+        copy_group = cover.groups[cover.folders.index(cover.copied_file.parent)]
+        tail = ["--bind", path, path, *tail]
+
+    def nested(start: list[str], parts: list[list[str]]) -> list[str]:
+        files = _layer_files([[*_LAYER_START, *part] for part in parts], data_dir)
+        inner = list(command)
+        for index in reversed(range(len(files))):
+            fd = _FIRST_LAYER_FD + len(inputs) + index
+            inner = [bwrap, "--args", str(fd), "--", *inner]
+        sources = inputs + files
+        return [
+            *LAYER_LOADER,
+            str(len(sources)),
+            *map(str, sources),
+            *start,
+            "--",
+            *inner,
+        ]
+
+    count = len(first) + len(cover.arguments) + len(tail) + len(command)
+    if count <= BUBBLEWRAP_MAX_ARGS:
+        if inputs:
+            return nested([*first, *cover.arguments], [tail])
+        return [*first, *cover.arguments, *tail, "--", *command]
     budget = BUBBLEWRAP_MAX_ARGS - len(command) - _BOX_ROOM - len(_LAYER_START)
     sizes: dict[int, int] = {}
     for block, group in zip(cover.blocks, cover.groups, strict=True):
@@ -424,19 +483,18 @@ def _boxed(
             break
         layers[-1].add(group)
         room -= size
-    tail_alone = not layers or len(tail) > room
+    # If an earlier layer already made the copy, the last one can bind it.
+    # Always reserving another box here would cost one of the six --args files.
+    tail_alone = not layers or len(tail) > room or copy_group in layers[-1]
     if (
         any(size > budget for size in sizes.values())
         or len(tail) > budget
         or len(layers) + tail_alone > _MAX_LATER_LAYERS
     ):
-        logger.warning(
-            "A folder cover of %d bubblewrap arguments can't be split into nested "
-            "bubblewraps of %d each, so bubblewrap will refuse it",
-            len(single) - 1,
-            BUBBLEWRAP_MAX_ARGS,
+        raise _CoverTooLarge(
+            f"The folder cover needs {count} arguments and can't fit in "
+            f"{_MAX_LATER_LAYERS} bubblewrap layers of {BUBBLEWRAP_MAX_ARGS} arguments each"
         )
-        return single
     parts = [
         [
             arg
@@ -449,20 +507,7 @@ def _boxed(
     if tail_alone:
         parts.append([])
     parts[-1] += tail
-    files = _layer_files([[*_LAYER_START, *part] for part in parts], data_dir)
-    inner = list(command)
-    for index in reversed(range(len(files))):
-        inner = [bwrap, "--args", str(_FIRST_LAYER_FD + index), "--", *inner]
-    return [
-        *LAYER_LOADER,
-        str(len(files)),
-        *(str(path) for path in files),
-        bwrap,
-        *_MARKER,
-        *head,
-        "--",
-        *inner,
-    ]
+    return nested(first, parts)
 
 
 def _layer_files(layers: list[list[str]], data_dir: Path | None) -> list[Path]:
@@ -1070,8 +1115,9 @@ def claude_files_covered(
     with its parent-folder hold), every other entry bound back writable, as for Codex
     (``files_masked``), since Claude Code's sandbox already limits what its commands
     write, and each hidden folder is an empty read-only folder. The CLI's own
-    ``~/.claude.json``, ``~/.claude`` and account folder stay as they are; Claude Code
-    saves ``.claude.json`` in place when it can't make a temp file in a covered home.
+    ``~/.claude`` and account folder stay as they are. A covered home gets a private
+    copy of ``.claude.json``. Binding the original pins its inode: once another process
+    replaces it, the next command can't mount /dev/null on the now unlinked file.
     Claude Code's sandbox and permission rules run inside unchanged, and no socket
     filter is loaded, since Claude Code's sandbox reaches the network through sockets of
     its own. A watched turn (no sandbox in its settings) is left alone. On macOS
@@ -1101,22 +1147,46 @@ def claude_files_covered(
     if not plan.files and not plan.folders:
         return command
     folders = _hidden_paths(plan.folders, [])
-    cover = folder_cover(plan.files, hidden=folders, writable=plan.writable, bind="--bind-try")
+    home = Path((env or {}).get("HOME") or Path.home()).resolve()
     tail: list[str] = []
     for folder in folders:
         tail += ["--tmpfs", str(folder)]
     for folder in folders:
         tail += ["--remount-ro", str(folder)]
-    tail += cover.read_only_again()
-    boxed = _boxed(bwrap, ["--proc", "/proc"], cover, tail, command, data_dir=data_dir)
-    layers = 1 + sum(1 for arg in boxed[: len(boxed) - len(command)] if arg == "--args")
-    if layers > 1:
-        # A split cover puts Claude Code's box inside more bubblewraps than the probe had.
-        error = nested_bubblewrap_error(bwrap, layers)
-        if error is not None:
+    # If the extra namespace for a writable copy isn't available, retain the
+    # original folder cover wherever it worked before.
+    for copy_file in (home / ".claude.json", None):
+        cover = folder_cover(
+            plan.files,
+            hidden=folders,
+            writable=plan.writable,
+            bind="--bind-try",
+            copy_file=copy_file,
+            # Temporary saves can contain credentials even when we bind the original.
+            hidden_prefix=home / ".claude.json.tmp.",
+        )
+        try:
+            boxed = _boxed(
+                bwrap,
+                ["--proc", "/proc"],
+                cover,
+                tail + cover.read_only_again(),
+                command,
+                data_dir=data_dir,
+            )
+        except _CoverTooLarge as exc:
+            if cover.copied_file is None:
+                raise
+            logger.warning("Can't fit a private copy of ~/.claude.json: %s", exc)
+            continue
+        layers = 1 + boxed[: len(boxed) - len(command)].count("--args")
+        if layers == 1 or (error := nested_bubblewrap_error(bwrap, layers)) is None:
+            return boxed
+        if cover.copied_file is None:
             _log_claude_cover_skipped(error)
-            return command
-    return boxed
+            break
+        logger.warning("Can't isolate ~/.claude.json in an extra bubblewrap: %s", error)
+    return command
 
 
 def needs_mask(provider: str, command: list[str]) -> bool:

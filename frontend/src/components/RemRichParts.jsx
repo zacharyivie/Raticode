@@ -171,7 +171,7 @@ export function MessageActions({ message }) {
   const text = messageCopyText(message);
   return <div className="rem-msg-actions">
     {/* A message that is still sending has no ID in the chat yet. */}
-    {!message.pending && !message.failed ? <button type="button" onClick={() => replyToRemMessage(replyTarget(message))} aria-label="Reply to this message" title="Reply to this message">
+    {!message.pending && !message.failed && !message.running_task?.question ? <button type="button" onClick={() => replyToRemMessage(replyTarget(message))} aria-label="Reply to this message" title="Reply to this message">
       <Reply size={13} aria-hidden="true" /><span>Reply</span>
     </button> : null}
     {text ? <button type="button" onClick={copy} aria-label={copied ? "Copied" : "Copy message"} title="Copy message">

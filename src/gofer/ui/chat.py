@@ -114,6 +114,7 @@ from gofer.ui.computer_tools import (
     with_agent_computer,
 )
 from gofer.ui.desktop_grants import is_browser_turn_server, releases_turn_grants
+from gofer.ui.rem_computer_history import records_computer_turns
 from gofer.ui.report_outputs import with_report_outputs
 from gofer.ui.report_themes import (
     report_rules_file_pointer,
@@ -1764,6 +1765,8 @@ def account_deny_rules(data_dir: Path) -> list[str]:
 claude_account_deny_rules = account_deny_rules
 
 
+# Outermost, so what it keeps has the turn's secrets hidden already.
+@records_computer_turns
 @with_chat_session
 @track_chat_usage
 @releases_turn_grants
@@ -4110,9 +4113,11 @@ def _build_chat_command(
                 wait_server = codex_mcp_server_names(resources, working_dir, codex_home)["rem_wait"]
                 command += [
                     "-c",
-                    f'mcp_servers.{wait_server}.enabled_tools=["sleep"]',
+                    f'mcp_servers.{wait_server}.enabled_tools=["sleep","message"]',
                     "-c",
                     f'mcp_servers.{wait_server}.tools.sleep.approval_mode="approve"',
+                    "-c",
+                    f'mcp_servers.{wait_server}.tools.message.approval_mode="approve"',
                 ]
             # Live voice's computer_next waits for the next instruction (NEXT_WAIT_SECONDS),
             # and approvals wait two minutes: far longer than Codex's default minute.
@@ -5282,9 +5287,12 @@ def measured_chat_prompt(
                 "instruction queue holds what to do, kept up to date as they talk. Call "
                 "computer_next to take the first instruction, do it, then call "
                 "computer_next with finished set to its id and a short result to take the "
-                "next. Don't end your turn while an instruction is left: end it only when "
-                "computer_next says the queue is empty. Pass the state from your last "
-                "Computer reply as ifState on computer_act, so nothing is sent if the "
+                "next. Each instruction comes with a fresh look at the screen, so act on it "
+                "at once and observe first only when you need another view or app. If you "
+                "have to look up tools, look up computer_next, computer_act and "
+                "computer_observe together. Don't end your turn while an instruction is left: "
+                "end it only when computer_next says the queue is empty. Pass the state from "
+                "your last Computer reply as ifState on computer_act, so nothing is sent if the "
                 "screen changed since you planned. Finish an instruction when it is "
                 "done, not when an action fails or something seems unavailable: observe and "
                 "try other ways first, and give it up only when you are truly stuck and only "

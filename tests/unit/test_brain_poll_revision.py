@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import threading
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import pytest
 
@@ -260,6 +263,105 @@ def test_a_minute_recheck_that_finds_nothing_new_stays_unchanged(library, tmp_pa
     token = library.poll("")["revision"]
     expire_recheck(library)
     assert library.poll(token) == {"unchanged": True, "revision": token}
+
+
+def test_a_minute_recheck_with_the_same_answers_decodes_no_documents(
+    library, tmp_path, monkeypatch
+):
+    """A page left open costs the backend its file checks each minute, not the whole library."""
+    _, root = opened(library, tmp_path)
+    token = library.poll("")["revision"]
+
+    def forbidden(*_: Any, **__: Any) -> Any:
+        raise AssertionError("a recheck that finds nothing new must not read the library again")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(library, "entities", forbidden)
+        patched.setattr(library, "health", forbidden)
+        for recheck in (False, True):
+            expire_recheck(library)
+            assert library.poll(token, recheck=recheck) == {"unchanged": True, "revision": token}
+            assert not library._fs_due()
+    # The checks did run: a file that goes, and one that comes back, are both noticed.
+    (root / "data.bin").unlink()
+    expire_recheck(library)
+    gone = library.poll(token)
+    assert [issue["target"] for issue in link_issues(gone)] == ["data.bin"]
+    (root / "data.bin").write_bytes(b"\0")
+    expire_recheck(library)
+    assert link_issues(library.poll(gone["revision"])) == []
+
+
+@pytest.mark.parametrize("change", ["permissions", "twins", "absolute", "outside", "replaced"])
+def test_a_minute_recheck_notices_every_kind_of_file_change(library, tmp_path, change):
+    if change == "permissions" and os.name == "nt":
+        pytest.skip("Windows has no POSIX modes")
+    brain, root = opened(library, tmp_path)
+    root.chmod(0o700)
+    # The tests' own home, outside the brain.
+    elsewhere = Path.home() / "elsewhere.txt"
+    elsewhere.write_text("x", encoding="utf-8")
+    (root / "only-here.bin").write_bytes(b"\0")
+    (root / "sub").mkdir()
+    (root / "sub" / "real.bin").write_bytes(b"\0")
+    (root / "links.md").write_text(
+        f"# Links\n\n[a]({quote(f'{root}/only-here.bin')}) [o]({quote(str(elsewhere))}) "
+        "[s](sub/real.bin)\n",
+        encoding="utf-8",
+    )
+    library.scan(brain["id"])
+    before = library.snapshot()
+    token = before["revision"]
+    expire_recheck(library)
+    assert library.poll(token)["unchanged"] is True
+    if change == "permissions":
+        root.chmod(0o755)
+    elif change == "twins":
+        (root / "Data.bin").write_bytes(b"\0")
+        if len(list(root.glob("[dD]ata.bin"))) < 2:
+            pytest.skip("this folder ignores letter case")
+    elif change == "absolute":
+        (root / "only-here.bin").unlink()
+    elif change == "outside":
+        elsewhere.unlink()
+    else:
+        (root / "sub" / "real.bin").unlink()
+        (root / "sub").rmdir()
+        (root / "sub").symlink_to(tmp_path, target_is_directory=True)
+    expire_recheck(library)
+    after = library.poll(token)
+    assert "unchanged" not in after
+    assert after["health"] != before["health"]
+
+
+def test_a_recheck_on_a_new_day_runs_health_again(library, tmp_path, monkeypatch):
+    """Check-by reminders start on a date, which no file check or library write shows."""
+    opened(library, tmp_path)
+    token = library.poll("")["revision"]
+    calls: list[int] = []
+    original = library.health
+
+    def counted(payload: Any) -> Any:
+        calls.append(1)
+        return original(payload)
+
+    monkeypatch.setattr(library, "health", counted)
+    assert library._health_cache is not None
+    (revision, availability, day, generation), *rest = library._health_cache
+    yesterday = day - timedelta(days=1)
+    library._health_cache = ((revision, availability, yesterday, generation), *rest)
+    expire_recheck(library)
+    library.poll(token)
+    assert calls == [1]
+
+
+def test_a_recheck_reports_a_backup_that_became_old(library, tmp_path, monkeypatch):
+    opened(library, tmp_path)
+    token = library.poll("")["revision"]
+    monkeypatch.setattr(brain_library, "backup_warning", lambda *_: "No verified backup in 9 days.")
+    expire_recheck(library)
+    result = library.poll(token)
+    assert result["brains"][0]["backupWarning"] == "No verified backup in 9 days."
 
 
 def test_opening_library_health_rechecks_links_right_away(library, tmp_path):

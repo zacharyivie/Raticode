@@ -28,7 +28,14 @@ from gofer.core.sqlite_busy import (
     watch_long_write,
 )
 from gofer.core.sqlite_busy import database_busy as database_busy
-from gofer.ui import rem_chat_replies, rem_reply_slots, rem_thread_polls, rems
+from gofer.ui import (
+    rem_chat_replies,
+    rem_computer_goals,
+    rem_reply_slots,
+    rem_running_task,
+    rem_thread_polls,
+    rems,
+)
 from gofer.ui import rem_task_after as after_tasks
 from gofer.ui.rem_commit_records import SCHEMA as COMMIT_RECORDS_SCHEMA
 from gofer.ui.rem_home_models import (
@@ -44,6 +51,7 @@ from gofer.ui.rem_home_models import (
     saved_schedule,
     worker_config,
 )
+from gofer.ui.rem_projects import repository_folder
 from gofer.ui.rem_recall_store import apply_schema as apply_recall_schema
 from gofer.ui.rem_self_work_windows import SCHEDULE_KEY as WINDOW_SCHEDULE_KEY
 from gofer.ui.rem_ticket_activity import SCHEMA as TICKET_TIMELINE_SCHEMA
@@ -132,6 +140,12 @@ RESUME_TEXT = (
 # as NULL instead of failing the index's writes (as RUN_TICKET_ID does).
 RUN_CREATED_AT = "CASE WHEN json_valid(body) THEN json_extract(body, '$.created_at') END"
 NEWEST_RUN = RUN_CREATED_AT + " DESC, rowid DESC"
+# True for a task whose Switch over was undone while its workflow's trigger is still on
+# (rem_task_workflow.settle_switches). The task_switch_undone index holds only those tasks,
+# almost always none, and the planner uses it only for this same expression.
+SWITCH_UNDONE = (
+    "CASE WHEN json_valid(body) THEN json_extract(body, '$.workflow_switch.trigger_off') END = 0"
+)
 # Run fields only workers, reviewers and Rem's own turns read. Task lists that the
 # desktop and phone poll leave them out: traces alone run to hundreds of kilobytes
 # per run. SQLite drops them before Python has to parse them.
@@ -161,6 +175,17 @@ SLIM_RUNS_SETTING = "run_internals_moved"
 # Runs moved per write. Old bodies average hundreds of kilobytes, so a batch stays a
 # short write that other writers barely wait for.
 SLIM_BATCH = 20
+# The desktop window's list of every thread it has, in a settings row of its own. It was a
+# field of ``config`` under the same name until Dec 2026, so every run saved a copy: with
+# 3,100 threads that was 828 of a config's 830 KB, which the loop decoded for each run
+# under way four times a second.
+WORKSPACE_SNAPSHOT = "workspace_snapshot"
+# Where ``drop_run_snapshots`` has got to: the oldest ``run_internals`` rowid it looked at,
+# or done.
+RUN_SNAPSHOTS_SETTING = "run_snapshots_dropped"
+# Runs per write. Each row is written again with its traces and SQLite overwrites the
+# freed pages, about 2 MB a run, so a larger batch kept other writers waiting for seconds.
+SNAPSHOT_BATCH = 4
 
 
 def with_internals(
@@ -304,12 +329,15 @@ def labelled_criteria(criteria: Any, *sources: Any) -> list[dict[str, Any]]:
     return labelled
 
 
-def duplicate_notices(messages: list[dict[str, Any]]) -> set[str]:
+def duplicate_notices(
+    messages: list[dict[str, Any]], db: sqlite3.Connection | None = None
+) -> set[str]:
     """Legacy "Started <task>." notices that repeat a reply written with them.
 
     Earlier builds announced a follow-up's new run and then wrote Rem's reply with
     the same task card in the same moment, so the task showed up twice. The stored
     messages stay; only the redundant notice is left out of the conversation.
+    With a database, check the whole run even when a page splits the pair.
     """
     replies: dict[str, list[datetime]] = {}
     for message in messages:
@@ -322,13 +350,22 @@ def duplicate_notices(messages: list[dict[str, Any]]) -> set[str]:
     for message in messages:
         work = message.get("work") or {}
         run = str(work.get("run_id") or "")
+        if not run or message.get("id") != f"queued-{run}":
+            continue
         written = stored_instant(message.get("created_at"))
-        if (
-            message.get("id") == f"queued-{run}"
-            and message.get("body") == f"Started {work.get('title')}."
-            and written
-            and any(abs(reply - written) < timedelta(seconds=5) for reply in replies.get(run, []))
-        ):
+        if not written or message.get("body") != f"Started {work.get('title')}.":
+            continue
+        if db is not None:
+            # Probe message_work_run only for a candidate notice. A long reply's
+            # text and attachments need never be decoded to compare timestamps.
+            rows = db.execute(
+                "SELECT json_extract(body, '$.created_at') FROM messages "
+                "WHERE json_extract(body, '$.work.run_id')=? AND id!=? "
+                "AND json_extract(body, '$.kind') IS NOT 'task_update'",
+                (run, message["id"]),
+            )
+            replies[run] = [time for (stamp,) in rows if (time := stored_instant(stamp))]
+        if any(abs(reply - written) < timedelta(seconds=5) for reply in replies.get(run, [])):
             duplicates.add(str(message["id"]))
     return duplicates
 
@@ -340,30 +377,6 @@ def hidden_messages(messages: list[dict[str, Any]]) -> set[str]:
     return duplicate_notices(messages) | {
         str(m["id"]) for m in messages if isinstance(m.get("replaced_by"), str)
     }
-
-
-def hidden_in_run(db: sqlite3.Connection, message: dict[str, Any]) -> bool:
-    """Whether the chat leaves one stored ``message`` out (``hidden_messages``).
-
-    A duplicate notice is judged against the other messages of its run, read here, so
-    search can ask about one message without loading the conversation around it.
-    """
-    run = (message.get("work") or {}).get("run_id")
-    messages = (
-        [
-            json.loads(body)
-            for (body,) in db.execute(
-                "SELECT body FROM messages WHERE json_extract(body, '$.work.run_id')=?",
-                (str(run),),
-            )
-        ]
-        if run
-        else []
-    )
-    identity = str(message.get("id"))
-    if all(str(other.get("id")) != identity for other in messages):
-        messages.append(message)
-    return identity in hidden_messages(messages)
 
 
 def task_start_message(db: sqlite3.Connection, run: dict[str, Any]) -> str | None:
@@ -515,42 +528,78 @@ def current_cards(db: sqlite3.Connection, messages: list[dict[str, Any]]) -> Non
     showed a finished run as waiting to start. A card whose run is gone keeps
     what it had.
     """
-    wanted = {
-        str(work["run_id"])
-        for message in messages
-        if isinstance(work := message.get("work"), dict) and work.get("run_id")
-    }
-    if not wanted:
-        return
-    marks = ",".join("?" * len(wanted))
-    current = {
-        row[0]: json.loads(row[1])
-        for row in db.execute(
-            "SELECT id, json_object('state', state, 'needs_user', "
-            "json_extract(body, '$.needs_user'), 'resume_review', "
-            "json_extract(body, '$.resume_review'), 'started_at', "
-            "json_extract(body, '$.started_at'), 'verification_thread_id', "
-            "json_extract(body, '$.verification_thread_id'), 'paused', "
-            f"json_extract(body, '$.paused')) FROM runs WHERE id IN ({marks})",
-            sorted(wanted),
-        )
-    }
+    # Cards posted before a run exists follow the task's newest run, just as
+    # workStatus does while the task is listed. Keep their empty run IDs so they
+    # don't become start messages or compete with the run's own updates.
+    by_run: dict[str, list[dict[str, Any]]] = {}
+    by_task: dict[str, list[dict[str, Any]]] = {}
+    steps = [m for m in messages if isinstance(m.get("computer_step"), dict)]
+    if steps:
+        # Whether Continue still works on RT Computer Use's card (rem_computer_goals).
+        goal = RemHomeStore.setting(db, rem_computer_goals.KEY)
+        for message in steps:
+            message["computer_step"] = rem_computer_goals.live_card(
+                goal, str(message["id"]), message["computer_step"]
+            )
     for message in messages:
-        work = message.get("work")
-        run = current.get(str((work or {}).get("run_id") or ""))
-        if run is None or not isinstance(work, dict):
+        if (target := message.get("running_task")) and target.get("question"):
+            # Questions stay bound to their original turn, even after a retry.
+            target["open"] = False
+            by_run.setdefault(target["run_id"], []).append(message)
             continue
+        work = message.get("work")
+        if not isinstance(work, dict):
+            continue
+        if work.get("run_id"):
+            by_run.setdefault(str(work["run_id"]), []).append(message)
+        elif work.get("task_id"):
+            by_task.setdefault(str(work["task_id"]), []).append(message)
+    if by_task:
+        marks = ",".join("?" * len(by_task))
+        for task_id, deleted, run_id in db.execute(
+            "SELECT id, json_extract(body, '$.deleted_at'), "
+            f"(SELECT id FROM runs WHERE task=tasks.id ORDER BY {NEWEST_RUN} LIMIT 1) "
+            f"FROM tasks WHERE id IN ({marks})",
+            list(by_task),
+        ):
+            if run_id:
+                by_run.setdefault(run_id, []).extend(by_task[task_id])
+            elif deleted:
+                for message in by_task[task_id]:
+                    message["work"] = {**message["work"], "state": "deleted", "needs_user": False}
+    if not by_run:
+        return
+    marks = ",".join("?" * len(by_run))
+    for run_id, snapshot in db.execute(
+        "SELECT id, json_object('state', state, 'needs_user', "
+        "json_extract(body, '$.needs_user'), 'epoch', json_extract(body, '$.epoch'), "
+        "'active_turn_id', json_extract(body, '$.active_turn_id'), "
+        "'active_role', json_extract(body, '$.active_role'), "
+        "'running_question', json_extract(body, '$.running_question'), 'resume_review', "
+        "json_extract(body, '$.resume_review'), 'started_at', "
+        "json_extract(body, '$.started_at'), 'verification_thread_id', "
+        "json_extract(body, '$.verification_thread_id'), 'paused', "
+        f"json_extract(body, '$.paused')) FROM runs WHERE id IN ({marks})",
+        list(by_run),
+    ):
+        run = json.loads(snapshot)
         if isinstance(run.get("paused"), str):
             run["paused"] = json.loads(run["paused"])
-        message["work"] = {
-            **work,
-            "state": run["state"],
-            "needs_user": bool(run.get("needs_user")),
-            "step": progress_step(run),
-        }
-        message["work"].pop("paused_by", None)
-        if run["state"] == PAUSED:
-            message["work"]["paused_by"] = paused_by(run)
+        for message in by_run[run_id]:
+            if (target := message.get("running_task")) and target.get("question"):
+                target["open"] = run.get("running_question") == message[
+                    "id"
+                ] and rem_running_task.live(run, target)
+                continue
+            message["work"] = {
+                **message["work"],
+                "state": run["state"],
+                "needs_user": bool(run.get("needs_user")),
+                "step": progress_step(run),
+            }
+            message["work"].pop("paused_by", None)
+            if run["state"] == PAUSED:
+                message["work"]["paused_by"] = paused_by(run)
 
 
 def paused_by(run: dict[str, Any]) -> str:
@@ -640,6 +689,7 @@ def begin_cycle(
         transient_retries=0,
         usage_limit_waits=0,
         sign_in_waits=0,
+        model_waits=0,
         not_before=None,
         waiting_reason=None,
         # A paired desktop offered while the run waited for room; placed again from scratch.
@@ -767,6 +817,7 @@ class RemHomeStore:
                     seq INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);
                 PRAGMA user_version=1;
             """)
+            self._separate_snapshot(db)
             # The board's usage per ticket finds a ticket's runs here instead of parsing every
             # run's body. A run whose body isn't JSON is left out rather than failing writes.
             db.execute(
@@ -778,6 +829,10 @@ class RemHomeStore:
             # expression is NEWEST_RUN's, so both come from RUN_CREATED_AT.
             db.execute(
                 f"CREATE INDEX IF NOT EXISTS run_task_newest ON runs(task, {RUN_CREATED_AT})"
+            )
+            # Rem's loop asks for these four times a second, which parsed every task's body.
+            db.execute(
+                f"CREATE INDEX IF NOT EXISTS task_switch_undone ON tasks(id) WHERE {SWITCH_UNDONE}"
             )
             # The first card of each self-work conversation thread, found for every new
             # self-work task (rem_chat_replies.self_work_root); only those cards are in it.
@@ -792,6 +847,12 @@ class RemHomeStore:
             db.execute(
                 f"CREATE INDEX IF NOT EXISTS message_voice_session ON messages({voiced}) "
                 f"WHERE {voiced} IS NOT NULL"
+            )
+            # Seek the previous reply without scanning messages that were replaced.
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS message_visible_reply "
+                "ON messages(json_extract(body, '$.reply_root')) "
+                f"WHERE {rem_chat_replies.NOT_REPLACED}"
             )
             # Each board ticket's timeline of status changes and comments.
             db.executescript(TICKET_TIMELINE_SCHEMA)
@@ -817,6 +878,9 @@ class RemHomeStore:
                 # Messages from before replies were grouped join their groups once.
                 rem_chat_replies.stamp_existing(db)
                 self.set_setting(db, rem_chat_replies.STAMPED_SETTING, {"done": True})
+            if not self.setting(db, "waiting_task_cards"):
+                self.restore_waiting_cards(db)
+                self.set_setting(db, "waiting_task_cards", {"done": True})
             if not self.setting(db, rem_chat_replies.THREADS_SETTING):
                 # Conversation threads start read: only later activity shows as unread.
                 self.set_setting(
@@ -861,6 +925,53 @@ class RemHomeStore:
     def limit_journal(self, db: sqlite3.Connection) -> None:
         db.execute(f"PRAGMA journal_size_limit={int(self.journal_limit)}").fetchall()
 
+    def restore_waiting_cards(self, db: sqlite3.Connection) -> None:
+        """Link older replies to tasks still waiting without a card, once on upgrade."""
+        # Later edits can change the request. Only the first revision names the
+        # message that created the task.
+        rows = db.execute(
+            "SELECT t.body, r.body FROM tasks t JOIN revisions r ON r.task=t.id AND r.revision=1 "
+            "WHERE (json_extract(t.body, '$.prerequisites') IS NOT NULL "
+            "OR json_extract(t.body, '$.waits_for') IS NOT NULL) "
+            "AND json_extract(t.body, '$.after_started') IS NULL "
+            "AND json_extract(t.body, '$.deleted_at') IS NULL "
+            "AND json_extract(r.body, '$.delegation_context.source_message_id') IS NOT NULL "
+        )
+        waiting: dict[str, list[dict[str, Any]]] = {}
+        for current, original in rows:
+            task, first = json.loads(current), json.loads(original)
+            if not after_tasks.pending(task) or not after_tasks.pending(first):
+                continue
+            source = first["delegation_context"]["source_message_id"]
+            waiting.setdefault(source, []).append(task)
+        # The Rem that answered can assign a task to another Rem. Older tasks
+        # don't record the author, so only a single answer is unambiguous.
+        known = rem_chat_replies.stored_root(db)
+        for source, tasks in waiting.items():
+            root = rem_chat_replies.joined_root(source, known)
+            if not root or len(tasks) != 1:
+                continue
+            replies = [
+                identity
+                for identity, author in db.execute(
+                    "SELECT id, json_extract(body, '$.rem_id') FROM messages "
+                    "WHERE json_extract(body, '$.reply_root')=? AND id GLOB 'reply-*' "
+                    "AND json_extract(body, '$.role')='rem'",
+                    (root,),
+                )
+                if rem_chat_replies.answered_request(identity, author) == source
+            ]
+            if len(replies) != 1:
+                continue
+            task = tasks[0]
+            db.execute(
+                "UPDATE messages SET body=json_set(body, '$.work', json(?)) "
+                "WHERE id=? AND json_type(body, '$.work') IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM messages "
+                "WHERE json_extract(body, '$.work.task_id')=?)",
+                (encode(self.work_before_run(task)), replies[0], task["id"]),
+            )
+
     def name_cron_weekdays(self, db: sqlite3.Connection) -> None:
         """Store day names in cron schedules saved with numbered weekdays, on the same days."""
         for row in db.execute("SELECT body FROM tasks").fetchall():
@@ -888,6 +999,9 @@ class RemHomeStore:
     def connect(self, *, write: bool = True) -> Iterator[sqlite3.Connection]:
         db = sqlite3.connect(self.path, timeout=self.busy_timeout)
         db.row_factory = sqlite3.Row
+        db.create_function(
+            "duplicate_notice", 1, lambda body: bool(duplicate_notices([json.loads(body)], db))
+        )
         plumbing = {"connect", "read"}
         try:
             db.execute("PRAGMA foreign_keys=ON")
@@ -945,6 +1059,25 @@ class RemHomeStore:
     def set_setting(db: sqlite3.Connection, key: str, value: dict[str, Any]) -> None:
         db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (key, encode(value)))
 
+    def workspace_snapshot(self) -> dict[str, Any]:
+        """The desktop window's threads, as it last sent them."""
+        with self.read() as db:
+            return self.setting(db, WORKSPACE_SNAPSHOT)
+
+    @staticmethod
+    def _separate_snapshot(db: sqlite3.Connection) -> None:
+        """Move the window's threads out of a ``config`` an earlier version saved."""
+        held = f"CASE WHEN json_valid(body) THEN json_type(body, '$.{WORKSPACE_SNAPSHOT}') END"
+        db.execute(
+            "INSERT OR REPLACE INTO settings "
+            f"SELECT '{WORKSPACE_SNAPSHOT}', json_extract(body, '$.{WORKSPACE_SNAPSHOT}') "
+            f"FROM settings WHERE key='config' AND {held}='object'"
+        )
+        db.execute(
+            f"UPDATE settings SET body=json_remove(body, '$.{WORKSPACE_SNAPSHOT}') "
+            f"WHERE key='config' AND {held} IS NOT NULL"
+        )
+
     @staticmethod
     def get(db: sqlite3.Connection, table: str, identity: str) -> dict[str, Any]:
         if table not in {"tasks", "runs", "threads"}:
@@ -980,8 +1113,13 @@ class RemHomeStore:
         """Save ``run``'s ``RUN_SIDE_FIELDS`` in ``run_internals``; returns its body without them.
 
         A field the run doesn't carry keeps its saved value. No run ever drops one, so a
-        run read without them (a raw ``SELECT body``) and saved again loses nothing.
+        run read without them (a raw ``SELECT body``) and saved again loses nothing. The
+        config is saved without the window's threads, which an older run may still carry.
         """
+        config = run.get("config")
+        if isinstance(config, dict) and WORKSPACE_SNAPSHOT in config:
+            slim = {key: value for key, value in config.items() if key != WORKSPACE_SNAPSHOT}
+            run = {**run, "config": slim}
         side = [encode(run[key]) if key in run else None for key in RUN_SIDE_FIELDS]
         if any(value is not None for value in side):
             kept = ", ".join(f"{key}=COALESCE(excluded.{key}, {key})" for key in RUN_SIDE_FIELDS)
@@ -1025,6 +1163,44 @@ class RemHomeStore:
                 db,
                 SLIM_RUNS_SETTING,
                 {"after": rows[-1][0]} if rows else {"done": True, "at": now()},
+            )
+        return bool(rows)
+
+    def drop_run_snapshots(self, limit: int = SNAPSHOT_BATCH) -> bool:
+        """Drop the window's threads from one batch of older runs' configs; False once done.
+
+        Nothing reads a run's copy: Rem's prompts and lookups use the current list. Newest
+        runs go first, since the loop watches those. A run saved meanwhile is saved without
+        them (``slim_body``), so none is missed. The rowid it got to is saved, so a restart
+        carries on.
+        """
+        held = (
+            f"CASE WHEN json_valid(config) THEN json_type(config, '$.{WORKSPACE_SNAPSHOT}') "
+            "END IS NOT NULL"
+        )
+        with self.read() as db:
+            progress = self.setting(db, RUN_SNAPSHOTS_SETTING)
+            if progress.get("done"):
+                return False
+            before = progress.get("before")
+            rows = db.execute(
+                f"SELECT rowid, {held} FROM run_internals WHERE ? IS NULL OR rowid<? "
+                "ORDER BY rowid DESC LIMIT ?",
+                (before, before, limit),
+            ).fetchall()
+        with self.connect() as db:
+            for rowid, holds in rows:
+                if holds:
+                    db.execute(
+                        "UPDATE run_internals "
+                        f"SET config=json_remove(config, '$.{WORKSPACE_SNAPSHOT}') "
+                        f"WHERE rowid=? AND {held}",
+                        (rowid,),
+                    )
+            self.set_setting(
+                db,
+                RUN_SNAPSHOTS_SETTING,
+                {"before": rows[-1][0]} if rows else {"done": True, "at": now()},
             )
         return bool(rows)
 
@@ -1286,6 +1462,19 @@ class RemHomeStore:
         )
 
     @staticmethod
+    def work_before_run(task: dict[str, Any]) -> dict[str, Any]:
+        """A card with no run yet follows the task until its first run starts."""
+        return {
+            **rems.tag(rems.of(task)),
+            "task_id": task["id"],
+            "run_id": "",
+            "thread_id": "",
+            "title": task["title"],
+            "type": task["type"],
+            "state": "waiting" if after_tasks.pending(task) else "queued",
+        }
+
+    @staticmethod
     def work(run: dict[str, Any]) -> dict[str, Any]:
         """A message's task card. It keeps the run's tickets so history outlives the task."""
         card = {
@@ -1434,9 +1623,11 @@ class RemHomeStore:
         """
         with self.read() as db:
             rows = db.execute(
-                "SELECT seq, body FROM messages ORDER BY seq DESC LIMIT ?", (max(0, limit),)
+                f"SELECT seq, body, {rem_chat_replies.VISIBLE} FROM messages "
+                "ORDER BY seq DESC LIMIT ?",
+                (max(0, limit),),
             ).fetchall()
-            messages = [json.loads(body) for _, body in reversed(rows)]
+            messages = [json.loads(body) for _, body, visible in reversed(rows) if visible]
             # Counting reads only the sequence index, never the message bodies.
             earlier = int(
                 db.execute(
@@ -1448,7 +1639,6 @@ class RemHomeStore:
                 # A failed reply's diagnostic (the decision that failed) stays in this
                 # database for tracing; the apps and Rem's own prompts never need it.
                 message.pop("diagnostic", None)
-            hidden = hidden_messages(messages)
             conversation = self.setting(db, "conversation")
             waiting = [
                 {**item, "role": "user", "request_id": item["id"], "waiting": True}
@@ -1460,7 +1650,6 @@ class RemHomeStore:
                 if root:
                     item["reply_root"] = root
             known = referenced_messages(db, [*messages, *waiting])
-            # After duplicate_notices: it matches cards by their stored text, not state.
             current_cards(db, messages)
             lanes = {
                 str(item["id"]): {
@@ -1494,7 +1683,7 @@ class RemHomeStore:
                     # first, each with its rem_id and its own Cancel (rem_reply_slots).
                     "other_replies": rem_reply_slots.shown(rem_reply_slots.every(db, None)),
                 },
-                "messages": with_references([m for m in messages if m["id"] not in hidden], known),
+                "messages": with_references(messages, known),
                 "earlier": earlier,
                 # Every Rem's name and picture, and removed Rems' kept ones.
                 "rems": rems.everyone(db, self),
@@ -1705,10 +1894,11 @@ class RemHomeStore:
                 ).fetchone()[0]
                 count = max(count, min(int(between) + LEAD_IN, MAX_PAGE))
             rows = db.execute(
-                "SELECT seq, body FROM messages WHERE seq < ? ORDER BY seq DESC LIMIT ?",
+                f"SELECT seq, body, {rem_chat_replies.VISIBLE} FROM messages "
+                "WHERE seq < ? ORDER BY seq DESC LIMIT ?",
                 (start[0], count),
             ).fetchall()
-            messages = [json.loads(body) for _, body in reversed(rows)]
+            messages = [json.loads(body) for _, body, visible in reversed(rows) if visible]
             oldest = rows[-1][0] if rows else start[0]
             earlier = int(
                 db.execute("SELECT COUNT(*) FROM messages WHERE seq < ?", (oldest,)).fetchone()[0]
@@ -1717,9 +1907,8 @@ class RemHomeStore:
             current_cards(db, messages)
         for message in messages:
             message.pop("diagnostic", None)
-        hidden = hidden_messages(messages)
         return {
-            "messages": with_references([m for m in messages if m["id"] not in hidden], known),
+            "messages": with_references(messages, known),
             "earlier": earlier,
         }
 
@@ -1730,40 +1919,68 @@ class RemHomeStore:
         the chat shows them: current task cards and reply previews.
         """
         with self.read() as db:
-            found = rem_chat_replies.extras(db, messages, hidden_messages)
+            found = rem_chat_replies.extras(db, messages)
+            rem_chat_replies.reply_positions(db, [*messages, *found])
             if not found:
                 return []
             known = referenced_messages(db, found)
             current_cards(db, found)
         return with_references(found, known)
 
-    def conversation_thread(self, root: str) -> list[dict[str, Any]]:
-        """One conversation thread's messages: its first message, then every reply oldest first.
+    def conversation_thread(
+        self, root: str, *, before: str = "", limit: int = -1
+    ) -> list[dict[str, Any]]:
+        """A conversation's first message followed by up to limit replies, oldest first.
 
-        The Conversations pane opens an older thread with it instead of paging back
-        through the whole chat to the thread's first message. Replies carry their
-        ``referenced`` preview and task cards are current, as in ``page()``.
-        Raises ``KeyError`` when the first message is no longer stored.
+        A page ends just before a reply in this same conversation. The unpaged store
+        read keeps its original meaning. The apps always request a bounded page.
         """
         with self.read() as db:
-            row = db.execute("SELECT body FROM messages WHERE id=?", (root,)).fetchone()
+            row = db.execute(
+                f"SELECT body FROM messages WHERE id=? AND {rem_chat_replies.VISIBLE}", (root,)
+            ).fetchone()
             if row is None:
                 raise KeyError(root)
+            end = 2**63 - 1
+            if before:
+                cursor = db.execute(
+                    "SELECT seq FROM messages WHERE id=? AND json_extract(body, '$.reply_root')=? "
+                    f"AND {rem_chat_replies.VISIBLE}",
+                    (before, root),
+                ).fetchone()
+                if cursor is None:
+                    raise KeyError(before)
+                end = cursor[0]
             replies = db.execute(
-                "SELECT body FROM messages WHERE json_extract(body, '$.reply_root') = ? "
-                "ORDER BY seq",
-                (root,),
+                "SELECT body FROM messages WHERE json_extract(body, '$.reply_root')=? "
+                f"AND {rem_chat_replies.VISIBLE} AND seq < ? ORDER BY seq DESC LIMIT ?",
+                (root, end, limit),
             ).fetchall()
-            messages = [json.loads(row[0]), *(json.loads(body) for (body,) in replies)]
+            messages = [json.loads(row[0]), *(json.loads(body) for (body,) in reversed(replies))]
             for message in messages:
                 message.pop("diagnostic", None)
-            hidden = hidden_messages(messages)
-            messages = [m for m in messages if m["id"] not in hidden]
-            if not messages or messages[0]["id"] != root:
-                raise KeyError(root)
+            if limit > 0:
+                rem_chat_replies.reply_positions(db, messages[1:])
             known = referenced_messages(db, messages)
             current_cards(db, messages)
         return with_references(messages, known)
+
+    def conversation_page(
+        self, root: str, before: str = "", *, count_earlier: bool = False
+    ) -> dict[str, Any]:
+        """The next page of this thread alone, shared by desktop and phone."""
+        messages = self.conversation_thread(root, before=before, limit=rem_chat_replies.REPLY_PAGE)
+        more = len(messages) > 1 and bool(messages[1]["previous_reply_seq"])
+        page = {"messages": messages, "has_more": more}
+        if count_earlier and more:
+            # Phones with name search use this count to offer the next page.
+            with self.read() as db:
+                page["earlier"] = db.execute(
+                    "SELECT count(*) FROM messages WHERE json_extract(body, '$.reply_root')=? "
+                    f"AND {rem_chat_replies.VISIBLE} AND seq < ?",
+                    (root, messages[1]["reply_seq"]),
+                ).fetchone()[0]
+        return page
 
     def transcript(self, identity: str, limit: int = 600) -> list[dict[str, Any]]:
         """A task thread's latest transcript entries, oldest first."""
@@ -1784,6 +2001,22 @@ class RemHomeStore:
         """Tasks with their recent runs; ``summary`` leaves out ``RUN_INTERNALS``."""
         with self.read() as db:
             return self._task_views(db, summary=summary)
+
+    def recent_task_titles(self, limit: int) -> list[str]:
+        """The titles of the ``limit`` tasks changed last, newest first.
+
+        Reads no runs: on a store with 2,375 tasks, sorting the views ``tasks`` builds for
+        the same titles took about 1.8 s of CPU, and voice tidying waited for it each round.
+        """
+        with self.read() as db:
+            rows = db.execute(
+                "SELECT json_extract(body,'$.title') FROM tasks "
+                "WHERE COALESCE(json_extract(body,'$.deleted_at'),'')='' "
+                "ORDER BY COALESCE(NULLIF(json_extract(body,'$.updated_at'),''),"
+                "json_extract(body,'$.created_at'),'') DESC, rowid LIMIT ?",
+                (max(0, limit),),
+            ).fetchall()
+        return [str(title) for (title,) in rows if title]
 
     def _task_views(self, db: sqlite3.Connection, *, summary: bool) -> list[dict[str, Any]]:
         return [
@@ -1867,7 +2100,9 @@ class RemHomeStore:
                     continue
                 runs = [
                     json.loads(r[0])
-                    for r in db.execute("SELECT body FROM runs WHERE task=?", (task["id"],))
+                    for r in db.execute(
+                        "SELECT body FROM runs WHERE task=? ORDER BY " + NEWEST_RUN, (task["id"],)
+                    )
                 ]
                 run_ids = sorted(r["id"] for r in runs)
                 threads = plan.threads
@@ -1891,16 +2126,20 @@ class RemHomeStore:
                 # Chat cards read their run's state when served. The run is going, so
                 # each card keeps its final state; otherwise it would fall back to the
                 # "Started" snapshot and show finished work as waiting to start.
-                for run in runs:
+                for index, run in enumerate(runs):
+                    # Cards from before the first run keep the newest result too.
                     db.execute(
                         "UPDATE messages SET body=json_set(body, '$.work.state', ?, "
                         "'$.work.needs_user', json(?), '$.work.step', ?) "
-                        "WHERE json_extract(body, '$.work.run_id')=?",
+                        "WHERE json_extract(body, '$.work.run_id')=? "
+                        "OR (json_extract(body, '$.work.task_id')=? "
+                        "AND coalesce(json_extract(body, '$.work.run_id'), '')='')",
                         (
                             run["state"],
                             "true" if run.get("needs_user") else "false",
                             progress_step(run),
                             run["id"],
+                            task["id"] if index == 0 else None,
                         ),
                     )
                 db.execute(f"DELETE FROM runs WHERE id IN ({marks})", run_ids)
@@ -2126,9 +2365,56 @@ class RemHomeStore:
                             for c in task["acceptance_criteria"]
                         ]
                     self.put(db, "runs", run)
+                elif action == "edit" and "project_dir" in payload:
+                    # Saved for future runs only: this run keeps its own project.
+                    run["project_revision"] = task["revision"]
+                    self.put(db, "runs", run)
             return {"task": self.task_view(db, task)}
 
         return self.command(f"task.{action}:{identity}", payload, operation, db=db)
+
+    def edited_project(
+        self, db: sqlite3.Connection, run: dict[str, Any], task: dict[str, Any]
+    ) -> str | None:
+        """The project its task was given after a stopped run took its own, or None.
+
+        A run works from the recipe it started with. An edit of the task reaches a running
+        run but not a stopped one, which would otherwise continue in the old folder, or be
+        refused for it, although the task's settings show the new project.
+        """
+        current = task.get("project_dir")
+        if not current or current == run["recipe"].get("project_dir"):
+            return None
+        since = run.get("project_revision") or run["recipe"].get("revision")
+        row = db.execute(
+            "SELECT json_extract(body, '$.project_dir') FROM revisions WHERE task=? AND revision=?",
+            (task["id"], since),
+        ).fetchone()
+        return str(current) if row and row[0] != current else None
+
+    def start_in_project(self, db: sqlite3.Connection, run: dict[str, Any], previous: Any) -> None:
+        """Give a run whose project changed from ``previous`` a new thread in the new one.
+
+        A worktree and the branches noted at its start stay with it only within one
+        repository; its branch keeps the work either way.
+        """
+        repository = repository_folder(previous) if previous else None
+        if repository is None or repository != repository_folder(
+            run["recipe"].get("project_dir") or ""
+        ):
+            for key in (
+                "worktree",
+                "worktree_failed",
+                "worktree_removed_from",
+                "worktree_setup",
+                "branch_tips",
+                "landing_branch",
+                "landing_off",
+            ):
+                run.pop(key, None)
+        run["thread_id"] = str(uuid4())
+        run.pop("verification_thread_id", None)
+        self.provision_thread(db, run, "execute")
 
     @staticmethod
     def interrupted_review(run: dict[str, Any]) -> bool:
@@ -2335,6 +2621,14 @@ class RemHomeStore:
         paused = run.pop("paused", None) or {}
         note_gap(run, paused.get("at"))
         how = paused.get("resume") or "continue"
+        previous = run["recipe"].get("project_dir")
+        moved = self.edited_project(db, run, task)
+        if moved:
+            run["recipe"]["project_dir"] = moved
+            run["project_revision"] = task["revision"]
+            if how == "review":
+                # The result it was reviewing is in the old project.
+                how = "continue"
         feedback = str(run.get("review_feedback") or "").strip()
         if how == "queue":
             run.update(state="queued", epoch=run["epoch"] + 1)
@@ -2350,6 +2644,8 @@ class RemHomeStore:
                 else ""
             )
         run["resumed"] = {"at": now(), "by": by, "from": how}
+        if moved:
+            self.start_in_project(db, run, previous)
         self.put(db, "runs", run)
         self.event(db, "run.resumed", {"run_id": run["id"], "by": by})
         return run
@@ -2457,15 +2753,7 @@ class RemHomeStore:
                     body,
                     identity=identity,
                     kind="task_update",
-                    work={
-                        "task_id": task["id"],
-                        "run_id": "",
-                        "thread_id": "",
-                        "title": task["title"],
-                        "type": task["type"],
-                        "state": "held",
-                        "needs_user": True,
-                    },
+                    work={**self.work_before_run(task), "state": "held", "needs_user": True},
                 )
                 self.event(db, "task.after_held", {"task_id": task["id"]})
             return

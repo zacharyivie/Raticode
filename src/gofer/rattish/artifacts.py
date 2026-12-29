@@ -92,8 +92,20 @@ class CompilationAssets:
         return _cached_compiler(self.root, self.compiler_identity)
 
     @cached_property
+    def provider_identity(self) -> AssetIdentity:
+        return _provider_asset_identity(self.root)
+
+    @cached_property
     def providers(self) -> dict[str, ProviderContract]:
-        return _provider_contracts(self.root)
+        return _cached_provider_contracts(self.root, self.provider_identity)
+
+    @cached_property
+    def installed_identity(self) -> AssetIdentity:
+        """The identity of every installed file a compile's result can depend on.
+
+        Equal identities are one object, so comparing two of them is cheap.
+        """
+        return _one_identity(self.compiler_identity + self.provider_identity)
 
     @cached_property
     def diagnostic_identity(self) -> AssetIdentity:
@@ -378,6 +390,24 @@ def _referenced_workflows(
     return resolved
 
 
+def may_read_other_files(source_path: Path) -> bool:
+    """Whether compiling this source can read more than the source, or that can't be told.
+
+    It reads the workflows a node calls and the schema an ``output-schema-path`` names.
+    """
+    try:
+        source = source_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return True
+    if "schema-path" in source.lower():
+        return True
+    try:
+        return bool(_workflow_references(source_path.name, source))
+    except RattishError:
+        # Source that doesn't parse fails before any reference is followed.
+        return False
+
+
 # One child workflow reference: node name, field name (workflow-id or workflow-path),
 # the field's value and its span in the source.
 WorkflowReference = tuple[str, Literal["workflow-id", "workflow-path"], str, SourceSpan]
@@ -435,6 +465,11 @@ def _workflow_references(source_id: str, source: str) -> tuple[WorkflowReference
 AssetIdentity = tuple[tuple[Path, int, int, int, int], ...]
 
 
+@lru_cache(maxsize=8)
+def _one_identity(identity: AssetIdentity) -> AssetIdentity:
+    return identity
+
+
 def _asset_identity(paths: list[Path]) -> AssetIdentity:
     identities = []
     for path in paths:
@@ -468,12 +503,17 @@ def provider_contracts() -> dict[str, ProviderContract]:
     return _provider_contracts(rattish_asset_root())
 
 
+def _provider_asset_identity(asset_root: Path) -> AssetIdentity:
+    return _asset_identity(
+        [
+            asset_root / "schemas" / "provider-contract.schema.json",
+            *sorted((asset_root / "providers").glob("*.json")),
+        ]
+    )
+
+
 def _provider_contracts(asset_root: Path) -> dict[str, ProviderContract]:
-    paths = [
-        asset_root / "schemas" / "provider-contract.schema.json",
-        *sorted((asset_root / "providers").glob("*.json")),
-    ]
-    return _cached_provider_contracts(asset_root, _asset_identity(paths))
+    return _cached_provider_contracts(asset_root, _provider_asset_identity(asset_root))
 
 
 @lru_cache(maxsize=8)

@@ -5,6 +5,8 @@ import os
 import pathlib
 import tempfile
 import sys
+import threading
+import time
 from uuid import uuid4
 if not os.environ.get("PYTHONPATH"):
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / "src"))
@@ -579,7 +581,7 @@ class FixtureRem:
         self.__dict__["rapid_count"] = self.__dict__.get("rapid_count", 0) + 1
         return f"2026-10-27T09:{self.rapid_count // 60:02d}:{self.rapid_count % 60:02d}+00:00"
 
-    def submit_message(self, payload, source=None):
+    def submit_message(self, payload, source=None, phone_turn=None):
         self.calls.append(("message", payload["body"]))
         if "--rapid-fire" in sys.argv:
             import time
@@ -670,6 +672,62 @@ def fixture_sent_files(root):
     tar.write_bytes(b"\x00\x01fixture")
     return [pdf, tar]
 
+class FixtureComputer:
+    """--computer: RT Computer Use's window, as the desktop's own tests stand in for it, with a wake word. Live voice started
+    from the phone gets a reply after three seconds of sound. Then Rem asks the phone for directions over the real phone tools
+    and says how that went. Live voice ends five seconds later, while Rem works on until it's stopped; after that the next
+    request goes the same way. What the phone sent is written to raticode-test-computer.json and raticode-test-computer.wav."""
+    PHRASE, PLACE = "Navigate to 10 Main Street, Portland", "10 Main Street, Portland"
+
+    def __init__(self, application):
+        root = pathlib.Path(__file__).resolve().parents[3]
+        sys.path.insert(0, str(root))
+        from tests.unit.test_phone_live import FakeWindow
+        from gofer.devices.phone_computer import ComputerTurns, PhoneComputer
+        os.environ["RATICODE_COMPUTER_USE"] = "1"
+        self.window = FakeWindow()
+        self.live = application.live
+        self.replied = self.told = None
+        self.asking = False
+        self.before = 0
+        self.tools = []
+        application.desktop.computer = PhoneComputer(service=lambda: self.window.service, turns=ComputerTurns())
+
+    def ask_phone(self):
+        from gofer.devices.phone_tools import OUTCOMES
+        # As the window and Rem do it: the phrase passes the phone guard, which gives it one use of the phone.
+        turn = self.live.voice_turn(self.live.screen_phrase(self.PHRASE).get("phone_turn", ""), self.PHRASE)
+        status = turn.invoke({"name": "navigate", "query": self.PLACE}, threading.Event(), lambda: None) if turn else "no turn"
+        self.tools.append(status)
+        self.window.change(reply=OUTCOMES.get(status, status))
+        self.told = time.monotonic()
+
+    def step(self, now):
+        import base64, json, wave
+        events = [call for call in self.window.calls if call.get("action") == "phone"]
+        sound = b"".join(base64.urlsafe_b64decode(e["data"] + "=" * (-len(e["data"]) % 4)) for e in events if e["event"] == "audio")
+        if self.replied is None and len(sound) - self.before >= 96_000:
+            self.replied = now
+            self.window.change(reply="Your calendar is open.")
+        elif self.replied and not self.asking and now - self.replied > 6:
+            self.asking = True
+            threading.Thread(target=self.ask_phone, daemon=True).start()
+        elif self.told and time.monotonic() - self.told > 5 and self.window.can_start:
+            self.window.can_start = False
+            self.window.change(voice="", voiceStatus="", voiceSource="", canStart=False)
+        elif self.told and not self.window.can_start and not self.window.view["active"]:
+            self.replied = self.told = None
+            self.asking, self.before = False, len(sound)
+            self.window.can_start = True
+            self.window.change(canStart=True)
+        with wave.open(str(pathlib.Path(OUT, "raticode-test-computer.wav")), "wb") as out:
+            out.setnchannels(1); out.setsampwidth(2); out.setframerate(16_000); out.writeframes(sound)
+        summary = {"stops": sum(call.get("action") == "stop" for call in self.window.calls), "active": self.window.view["active"],
+                   "events": [{k: v for k, v in e.items() if k in ("event", "wake", "on", "lost")} for e in events if e["event"] != "audio"],
+                   "audio_bytes": len(sound), "first": events[0]["event"] if events else "", "phone_tools": self.tools}
+        pathlib.Path(OUT, "raticode-test-computer.json").write_text(json.dumps(summary))
+
+
 class TestSecrets:
     def __init__(self): self.values = {}
     def get(self, key): return self.values.get(key)
@@ -710,11 +768,11 @@ async def main():
         pathlib.Path(OUT, "raticode-test-invitation.txt").write_text(invitation["uri"])
         application.lan_endpoint = {"host": "10.0.2.2", "port": port}
         if "--slow-files" in sys.argv:
-            # A slow desktop or link: each uploaded 16 KiB chunk takes 150 ms, so an upload is still going when a test acts.
+            # A slow desktop or link: each uploaded 16 KiB chunk takes 400 ms, so an upload is still going when a test acts.
             import time
             receive = application.files.receive
             def slow_receive(*args, **kwargs):
-                time.sleep(0.15)
+                time.sleep(0.4)
                 return receive(*args, **kwargs)
             application.files.receive = slow_receive
         async def response(**options):
@@ -819,6 +877,7 @@ async def main():
                                 application.desktop.app_log_path = str(app_log)
                                 log_beats = 0
                                 application.desktop.rem = FixtureRem(folder)
+                                if "--computer" in sys.argv: computer = FixtureComputer(application)
                                 if "--alert-filter" in sys.argv or "--alert-filter-old" in sys.argv:
                                     fake_alert_filter(application.desktop, "--alert-filter" in sys.argv)
                                 if "--rich" in sys.argv:
@@ -895,6 +954,7 @@ async def main():
                         browser_acks = [page["id"] for page in opens]
                         browser_opened += [page["url"] for page in opens if page["url"] not in browser_opened]
                         pathlib.Path(OUT, "raticode-test-browser.json").write_text(json.dumps({"opened": browser_opened}))
+                    if "--computer" in sys.argv: computer.step(asyncio.get_running_loop().time())
                     log_beats += 1
                     log_line("info", f"Fixture heartbeat {log_beats}")
                     pathlib.Path(OUT, "raticode-test-desktop.json").write_text(json.dumps({"settings": window_settings, "rem": application.desktop.rem.calls}))

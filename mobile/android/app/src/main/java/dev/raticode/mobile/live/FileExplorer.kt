@@ -36,10 +36,9 @@ object FileExplorer {
     const val STATE = "explorer_files"
     private const val REMEMBERED = 200
     const val UPDATE_DESKTOP = "Update Raticode on your computer to browse its files from this phone."
-    const val TOO_LARGE = "This file is larger than the 10 MB a phone can download. Open it on your computer."
+    const val TOO_LARGE = "Update Raticode on your computer to open files over 10 MB on this phone."
     const val OFF = "To browse your computer's files, open Paired devices on your computer and turn on Use Raticode from this phone."
     const val OFFLINE = "Connect to your computer to open this file. Files you opened before still open offline."
-    const val NO_ROOM = "Raticode's file space on this phone is full. Remove downloaded or sent files you no longer need, then try again."
 
     fun isOp(op: String) = op == LIST || op == TEXT || op == OPEN
 

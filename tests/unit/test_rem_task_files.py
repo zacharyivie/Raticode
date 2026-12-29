@@ -178,14 +178,15 @@ def test_update_files_keep_every_reply_file_check(home: RemHome, video: Path, ou
             ],
         },
     )
-    assert [f["name"] for f in update["files"]] == ["rem-sample.mp4"]
+    # A file of any size can be sent.
+    assert [f["name"] for f in update["files"]] == ["rem-sample.mp4", "big.mp4"]
     assert update["reply_to"] == "send"
     body = update["body"]
     # The worker never reported this path, so Rem won't guess at it.
     assert "guessed.mp4: its path isn’t in our conversation" in body
     # Secret-looking files need the user's request to name the exact path.
     assert "auth.json: it may hold passwords" in body
-    assert "big.mp4: it’s larger than 10 MB" in body
+    assert "big.mp4:" not in body
     assert "gone.mp4: that file doesn’t exist" in body
     assert "relative.mp4: that file doesn’t exist" in body
 

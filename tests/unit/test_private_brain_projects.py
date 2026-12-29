@@ -131,8 +131,8 @@ class _Store:
         yield None
 
     def setting(self, _db: None, name: str) -> dict[str, Any]:
-        assert name == "config"
-        return self.config
+        assert name in {"config", "workspace_snapshot"}
+        return self.config if name == "config" else {}
 
 
 def test_one_project_turned_private_leaves_rems_context_with_the_other(

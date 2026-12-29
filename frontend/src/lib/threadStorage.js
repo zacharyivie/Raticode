@@ -5,6 +5,11 @@ export const THREAD_INDEX_KEY = "gofer-flow-chat-threads";
 export const threadMetaKey = id => `gofer-flow-chat-thread-meta:${id}`;
 export const threadMessagesKey = id => `gofer-flow-chat-thread:${id}`;
 
+// The getter itself can throw SecurityError before a window reads any key.
+export function localChatStorage() {
+  try { return globalThis.window?.localStorage ?? null; } catch { return null; }
+}
+
 const newestFirst = (a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || ""));
 
 // Only entries with a string id; a missing, unreadable or non-list index reads as empty.

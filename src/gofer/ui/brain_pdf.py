@@ -38,6 +38,10 @@ READY = b"ready\n"
 
 # ``Raticode _pdf-text`` (gofer.cli.main) runs child_main without loading the CLI.
 CHILD_ARGUMENT = "_pdf-text"
+# The child's other job: the first page alone, for a thumbnail.
+FIRST_PAGE = "first-page"
+FIRST_PAGE_BYTES = 24 * 1024 * 1024
+FIRST_PAGE_SECONDS = 25.0
 # Environment the child keeps. Credentials and the packaged app's own variables stay out.
 _KEEP_ENV = {
     "PATH",
@@ -98,6 +102,66 @@ def read_pages(data: bytes, max_text: int) -> dict[str, Any]:
     }
 
 
+def _first_page(source: Any) -> dict[str, Any]:
+    """The first page as a PDF of its own, without the scripts a PDF can carry.
+
+    Scripts live in the document, in form fields and in annotations. A new document gets
+    the page's drawing and none of those.
+    """
+    import base64
+    import io
+
+    from pypdf import PasswordType, PdfReader, PdfWriter
+    from pypdf.generic import NameObject
+
+    reader = PdfReader(source)
+    if reader.is_encrypted and reader.decrypt("") == PasswordType.NOT_DECRYPTED:
+        raise ValueError("This PDF needs a password")
+    page = reader.pages[0]
+    for name in ("/AA", "/Annots", "/Metadata", "/PieceInfo", "/Thumb"):
+        page.pop(NameObject(name), None)
+    writer = PdfWriter()
+    writer.add_page(page)
+    made = io.BytesIO()
+    writer.write(made)
+    if made.tell() > FIRST_PAGE_BYTES:
+        raise ValueError("This PDF's first page is too large to draw")
+    width, height = float(page.cropbox.width), float(page.cropbox.height)
+    if page.rotation % 180:
+        width, height = height, width
+    return {
+        "data": base64.b64encode(made.getvalue()).decode("ascii"),
+        "width": abs(width),
+        "height": abs(height),
+    }
+
+
+def first_page(descriptor: int) -> dict[str, Any]:
+    """The first page of an open PDF, script-free, as ``{data, width, height}``.
+
+    Read in a child process like ``read_pdf``, straight from the open file, so a PDF of
+    any size isn't loaded whole. Raises ValueError when it can't be read.
+    """
+    try:
+        done = subprocess.run(
+            [*_command(), FIRST_PAGE],
+            stdin=descriptor,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=_environment(),
+            timeout=FIRST_PAGE_SECONDS,
+            check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        reply = json.loads(done.stdout.removeprefix(READY))
+    except (subprocess.SubprocessError, OSError, ValueError):
+        raise ValueError(TOO_SLOW) from None
+    page = reply.get("ok")
+    if not isinstance(page, dict):
+        raise ValueError(str(reply.get("error") or "This PDF can't be read"))
+    return page
+
+
 def _limit_resources() -> None:
     """Cap the child's address space and CPU time where the system allows it."""
     if sys.platform not in {"linux", "darwin"}:
@@ -122,15 +186,18 @@ def child_main(argv: list[str]) -> int:
     """Say ready once pypdf is loaded, read PDF bytes from stdin, write JSON to stdout."""
     _limit_resources()
     try:
-        max_text = int(argv[0])
+        max_text = 0 if argv[0] == FIRST_PAGE else int(argv[0])
         import pypdf  # noqa: F401  (loaded before the parent's time limit starts)
     except Exception:
         return 2
     sys.stdout.buffer.write(READY)
     sys.stdout.buffer.flush()
     try:
-        data = sys.stdin.buffer.read()
-        reply: dict[str, Any] = {"ok": read_pages(data, max_text)}
+        reply: dict[str, Any]
+        if argv[0] == FIRST_PAGE:
+            reply = {"ok": _first_page(sys.stdin.buffer)}
+        else:
+            reply = {"ok": read_pages(sys.stdin.buffer.read(), max_text)}
     except MemoryError:
         return 3
     except Exception as exc:

@@ -28,6 +28,7 @@ from gofer.devices.diagnostics import (
     route_label,
     stage_label,
 )
+from gofer.devices.file_streams import is_file_stream
 from gofer.devices.framing import (
     MAX_CHUNK,
     MAX_FRAME,
@@ -42,7 +43,7 @@ from gofer.devices.pairing import Invitations
 from gofer.devices.phone_live import is_live
 from gofer.devices.registry import DeviceRegistry, PairingError, device_id
 from gofer.devices.storage import StorageError
-from gofer.devices.tls import DeviceTLS, DeviceTLSError
+from gofer.devices.tls import MAX_PLAINTEXT, DeviceTLS, DeviceTLSError
 
 logger = logging.getLogger(__name__)
 # A phone stuck on one refusal reconnects every few seconds; name each reason rarely.
@@ -225,6 +226,10 @@ class DeviceSession:
         if self.closed:
             return
         with self._live_lock:
+            if record.get("type") == "live.preview":
+                # Only the newest picture is worth sending once the connection is free.
+                for old in [r for r in self.live if r.get("type") == "live.preview"]:
+                    self.live.remove(old)
             self.live.append(record)
         self.wake()
 
@@ -285,13 +290,18 @@ class DeviceSession:
                 for response in self.application.pending(self.peer, self.sent_sequence, 1):
                     self.tls.send(encode_record(response))
                     self.sent_sequence = response["sequence"]
-            if self.stage == "active":
+            if self.stage == "active" and self.peer is not None and self.application is not None:
                 while True:
                     with self._live_lock:
                         if not self.live:
                             break
+                        data = encode_record(self.live[0])
+                        if len(data) > self.tls.room < MAX_PLAINTEXT:
+                            # The rest goes on a later turn: too much at once ends the session.
+                            break
                         record = self.live.popleft()
-                    self.tls.send(encode_record(record))
+                    if self.application.live.may_send(self.peer, record):
+                        self.tls.send(data)
             result = []
             ciphertext = self.tls.drain()
             for offset in range(0, len(ciphertext), MAX_CHUNK):
@@ -326,6 +336,9 @@ class DeviceListener:
         self.extra: dict[str, asyncio.Server] = {}
         self.connections: dict[asyncio.StreamWriter, asyncio.Task[None]] = {}
         self.sessions: dict[asyncio.StreamWriter, DeviceSession] = {}
+        # Phones' file streams (file_streams.py). They are in connections too, and leave
+        # its slots to sessions.
+        self.streams: OrderedDict[asyncio.StreamWriter, str] = OrderedDict()
         self.attempts: OrderedDict[str, tuple[float, float]] = OrderedDict()
         self.global_tokens = 32.0
         self.global_updated = time.monotonic()
@@ -407,13 +420,24 @@ class DeviceListener:
         self.global_updated = now
         tokens, updated = self.attempts.pop(host, (5.0, now))
         tokens = min(5.0, tokens + (now - updated) / 10)
-        allowed = self.global_tokens >= 1 and tokens >= 1 and len(self.connections) < 16
+        sessions = len(self.connections) - len(self.streams)
+        allowed = self.global_tokens >= 1 and tokens >= 1 and sessions < 16
         self.attempts[host] = (tokens - 1 if allowed else tokens, now)
         while len(self.attempts) > 256:
             self.attempts.popitem(last=False)
         if allowed:
             self.global_tokens -= 1
         return allowed
+
+    def _give_back(self, host: str) -> None:
+        """Undo what a file stream took from its address's allowance once the phone signed in.
+
+        The allowance slows down strangers. A phone on a poor network opens its stream again
+        and again, and that must not use up what its own session needs to come back.
+        """
+        tokens, updated = self.attempts.get(host, (4.0, time.monotonic()))
+        self.attempts[host] = (min(5.0, tokens + 1), updated)
+        self.global_tokens = min(32.0, self.global_tokens + 1)
 
     async def _connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         address = writer.get_extra_info("peername")
@@ -435,7 +459,11 @@ class DeviceListener:
         try:
             # Keep a single read task across polling ticks. Cancelling readexactly
             # on each tick could consume a partial prefix and desynchronize framing.
-            pending_read = asyncio.create_task(read_frame(reader))
+            start = await asyncio.wait_for(reader.readexactly(4), timeout=10)
+            if is_file_stream(start):
+                await self._file_stream(reader, writer, str(address[0]), start)
+                return
+            pending_read = asyncio.create_task(read_frame(reader, start))
             first = await asyncio.wait_for(pending_read, timeout=10)
             session = DeviceSession(
                 self.registry, self.invitations, Frame.decode(first), self.application
@@ -512,6 +540,7 @@ class DeviceListener:
                 await asyncio.gather(pending_read, return_exceptions=True)
             self.connections.pop(writer, None)
             self.sessions.pop(writer, None)
+            self.streams.pop(writer, None)
             writer.close()
             try:
                 await writer.wait_closed()
@@ -521,6 +550,25 @@ class DeviceListener:
                 self._note_ended(session, route, started, signed_in, failure)
             except Exception:  # noqa: BLE001 - diagnostics must never break the listener
                 logger.debug("Could not describe a closed device connection", exc_info=True)
+
+    async def _file_stream(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, host: str, start: bytes
+    ) -> None:
+        """Serve a phone's file stream, at most two from each address and eight in all.
+
+        A phone keeps one. A second only appears when its network changed and the first
+        died without a close, so the oldest makes way for it.
+        """
+        if self.application is None:
+            raise PairingError("application_transport_not_enabled")
+        self.streams[writer] = host
+        same = [other for other, address in self.streams.items() if address == host]
+        for other in [*same[:-2], *list(self.streams)[:-8]]:
+            if (task := self.connections.get(other)) is not None and other is not writer:
+                task.cancel()
+        # Small answers go out at once, and large ones keep the network busy between turns.
+        writer.transport.set_write_buffer_limits(high=1024 * 1024)
+        await self.application.streams.serve(reader, writer, start, lambda: self._give_back(host))
 
     def _note_turned_away(self, route: str, host: str | None) -> None:
         allowed, skipped = self.turned_away.check(route)

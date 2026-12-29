@@ -62,6 +62,8 @@ from gofer.core.usage_ledger import (
 from gofer.core.usage_limits import usage_limited
 from gofer.core.worker_claims import REM as CLAIM_REM
 from gofer.core.worker_claims import Claim as WorkerClaim
+from gofer.devices.phone_tools import TOOL_RULES, PhoneTurn
+from gofer.rattish.provider_fallback import status_code
 from gofer.rattish.workspaces import WORKFLOW_METADATA
 from gofer.subscriptions.tool_trace import (
     normalize_tool_trace,
@@ -72,6 +74,7 @@ from gofer.ui import rem_auto_mode as auto_mode
 from gofer.ui import (
     rem_chat_replies,
     rem_db_backups,
+    rem_running_task,
     rems,
     ticket_patch,
     turn_failures,
@@ -79,6 +82,7 @@ from gofer.ui import (
 )
 from gofer.ui import rem_commit_records as commit_records
 from gofer.ui import rem_computer_goals as computer_goals
+from gofer.ui import rem_computer_history as computer_history
 from gofer.ui import rem_computer_use as computer_handover
 from gofer.ui import rem_decision_guard as decision_guard
 from gofer.ui import rem_decision_records as decision_records
@@ -90,6 +94,7 @@ from gofer.ui import rem_home_sleep as sleeping
 from gofer.ui import rem_home_tasks as task_commands
 from gofer.ui import rem_landed_worktrees as landed_worktrees
 from gofer.ui import rem_landing as landing_settings
+from gofer.ui import rem_model_waits as model_waits
 from gofer.ui import rem_objectives as objectives_store
 from gofer.ui import rem_plans as plans
 from gofer.ui import rem_project_checks as project_checks
@@ -194,6 +199,7 @@ from gofer.ui.rem_home_recall import (
 from gofer.ui.rem_home_records import RecordFiles
 from gofer.ui.rem_home_results import result_card
 from gofer.ui.rem_home_store import (
+    WORKSPACE_SNAPSHOT,
     RemHomeStore,
     begin_cycle,
     database_busy,
@@ -213,7 +219,12 @@ from gofer.ui.rem_home_worktree import (
 )
 from gofer.ui.rem_id_handles import RULES as ID_HANDLE_RULES
 from gofer.ui.rem_kanban import RemKanban, get_ticket, put_ticket, stored_settings
-from gofer.ui.rem_phone_actions import PHONE_ACTIONS, clean_phone_actions, missing_cards_note
+from gofer.ui.rem_phone_actions import (
+    OTHER_PHONE_ACTIONS,
+    PHONE_ACTIONS,
+    clean_phone_actions,
+    missing_cards_note,
+)
 from gofer.ui.rem_placement import (
     LOCAL_ONLY_ID,
     RemPlacement,
@@ -229,6 +240,7 @@ from gofer.ui.rem_projects import (
     ProjectOpenError,
     opened_note,
     prepare_project,
+    repository_folder,
 )
 from gofer.ui.rem_reply_effects import (
     CONTINUATION,
@@ -1144,7 +1156,9 @@ def reply_turn_rules(
         if "from_voice" in request
         or any(m.get("from_voice") for m in request.get("messages") or [] if isinstance(m, dict))
         else "",
-        PHONE_ACTIONS + " For this message the JSON also has phone_actions:[]."
+        TOOL_RULES + (OTHER_PHONE_ACTIONS if from_phone else "")
+        if request.get("phone_tools")
+        else PHONE_ACTIONS + " For this message the JSON also has phone_actions:[]."
         if from_phone
         else "",
         SCREEN_RULES if "screen" in request else "",
@@ -1283,6 +1297,8 @@ PROOF_WAIT_LIMIT = timedelta(days=8)
 PROOF_WAIT_GRACE = timedelta(minutes=30)
 # Unread messages that may wait for Rem: as many as it reads in one go.
 MAX_WAITING_MESSAGES = unread_chat.MAX_BATCH
+# Longer words still being heard aren't read ahead for: a spoken phrase is at most 15 seconds.
+MAX_HEARING_CHARS = 2_000
 # A live voice session's name, as the desktop's live voice makes it (a UUID).
 VOICE_SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 # Dictation and live voice warm the reads a reply needs at most this often (note_typing).
@@ -1299,7 +1315,9 @@ COMPUTER_GOAL_SECONDS = 15.0
 SLIM_PAUSE_SECONDS = 0.5
 SLIM_RETRY_SECONDS = 60.0
 TRANSIENT_ERROR = re.compile(
-    r"at capacity|overloaded|rate.?limit|too many requests|\b(?:429|500|502|503|504|529)\b|"
+    r"at capacity|overloaded|rate.?limit|too many requests|"
+    + status_code(429, 500, 502, 503, 504, 529)
+    + r"|"
     r"service unavailable|bad gateway|gateway time-?out|temporarily unavailable|"
     r"high demand|internal server error|"
     # Claude Code ends a turn whose retries all failed with "API Error: Connection error."
@@ -1341,8 +1359,6 @@ RunStep = Literal["continue", "break", "return"] | None
 REM_ATTACHMENT_THREAD = ATTACHMENT_THREAD
 # The desktop composer uploads five at a time; a paired phone can send up to eight.
 REM_ATTACHMENT_MAX_COUNT = 8
-# Phones receive files of at most this size, the device protocol's file limit.
-REPLY_FILE_LIMIT = 10 * 1024 * 1024
 # A text attachment's readable text (HTML without its markup) goes in the request up to
 # ATTACHMENT_TEXT_LIMIT characters, and all of a message's files up to
 # ATTACHMENT_TEXT_BUDGET. Rem reads the rest with an attachment lookup, a part at a time.
@@ -1832,8 +1848,8 @@ def reply_files(
     (``listed_in_folder``), so Rem never sends a path it guessed. Credential
     stores, secret-looking files, Raticode's own data and system folders also need the
     user's current message (``request``) to name the exact path, inside open folders too.
-    Without ``records`` only the open folders are used. Paired phones read each file
-    again through their own scoped snapshot.
+    Without ``records`` only the open folders are used. A file can be any size: paired
+    phones read it through their own scoped check, as much as they show.
     """
     roots = [Path(p["root"]) for p in config.get("projects", []) if p.get("root")]
     brain = (config.get("brain") or {}).get("root")
@@ -1897,9 +1913,6 @@ def reply_files(
             continue
         if opened is None and not os.access(resolved, os.R_OK):
             refused.append(f"I couldn’t attach {name}: this account can’t read it.")
-            continue
-        if info.st_size > REPLY_FILE_LIMIT:
-            refused.append(f"I couldn’t attach {name}: it’s larger than 10 MB.")
             continue
         accepted.append({"name": resolved.name[:200], "size": info.st_size, "path": str(resolved)})
     return accepted, refused
@@ -2377,6 +2390,9 @@ class Gate:
     # Raticode's data folder (rem_ui_review.Judgment). It uses none of the worker's
     # repairs and no repeat guard stops it, up to EVIDENCE_RESENDS a run.
     raticode_caused: bool = False
+    # Lands the accepted work, or returns the gate that refused it. Set by the completion
+    # rules and called once the findings are applied, so work with a blocker never lands.
+    land: Callable[[], Gate | None] | None = None
 
 
 @dataclass
@@ -2644,6 +2660,7 @@ class RemHome:
         # When the reads a reply needs were last warmed for dictation (note_typing).
         self._warmed_at = 0.0
         # Phone screen text waiting for its reply, by request ID. Memory only, used once.
+        self.phone_turns: dict[str, PhoneTurn] = {}
         self.screens: dict[str, dict[str, str]] = {}
         # Desktop screenshots waiting for their reply, by request ID: (name, image).
         # Memory only, used once, never written to the store or logged.
@@ -2939,7 +2956,26 @@ class RemHome:
         except sqlite3.Error as exc:
             log.warning("Couldn't post the database damage notice: %s", exc)
 
+    def _import_computer_history(self) -> None:
+        """Read what RT Computer Use did before Raticode kept it, once, in the background."""
+
+        def read() -> None:
+            try:
+                from gofer.ui.rem_thread_listing import desktop_threads
+
+                threads = desktop_threads(self.store.workspace_snapshot())
+                if threads:
+                    computer_history.import_earlier(self.data_dir, threads)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                log.warning("Couldn't read what RT Computer Use did earlier: %s", exc)
+
+        from gofer.ui.computer_tools import computer_use_enabled
+
+        if computer_use_enabled():
+            threading.Thread(target=read, daemon=True, name="rem-computer-history").start()
+
     def _monitor(self) -> None:
+        self._import_computer_history()
         # The loop ticks four times a second; a lasting failure is logged once.
         failure = RepeatingFailure(log, "Rem home reconciliation", transient=database_busy)
         while not self.stop.is_set():
@@ -3246,6 +3282,8 @@ class RemHome:
                             )
                         except Superseded:
                             continue
+                if active and current_config.get("running_task_updates") == "hourly":
+                    rem_running_task.hourly(self, run, datetime.now(UTC))
                 stopping = bool(active) and (
                     run["state"] == "cancelling" or bool(run.get("pending_recipe"))
                 )
@@ -3629,6 +3667,7 @@ class RemHome:
             "conversation_archive_root",
             "browser_target",
             "command_slots",
+            "running_task_updates",
             "kanban_board",
             "claude_account",
             "provider_accounts",
@@ -3648,6 +3687,8 @@ class RemHome:
         if "self_work_accounts" in config:
             config = dict(config)
             self_work_accounts = validate_self_work_accounts(config.pop("self_work_accounts"))
+        # The window's threads have a settings row of their own, so no run copies them.
+        snapshot = config.pop(WORKSPACE_SNAPSHOT, None) or {}
         from gofer.core.prompt_envelope import BROWSER_TARGETS, AgentResources
 
         browser = config.get("browser_target", "")
@@ -3656,6 +3697,8 @@ class RemHome:
         # Whether the window shows the global Kanban board. Self-work uses tickets only then.
         if not isinstance(config.get("kanban_board", True), bool):
             raise ValueError("Invalid Kanban board setting")
+        if config.get("running_task_updates", "important") not in rem_running_task.FREQUENCIES:
+            raise ValueError("Unknown running task update frequency")
         archive = config.get("conversation_archive_root", "")
         if not isinstance(archive, str) or len(archive) > 4096:
             raise ValueError("Invalid conversation archive folder")
@@ -3675,7 +3718,9 @@ class RemHome:
                 # outside Rem's own store.
                 write_settings(slots_root(self.data_dir), slots)
             with self.store.connect() as db:
+                rem_running_task.discard_hourly_progress(self, db, config)
                 self.store.set_setting(db, "config", config)
+                self.store.set_setting(db, WORKSPACE_SNAPSHOT, snapshot)
                 if self_work_accounts is not None:
                     self.self_work.replace_accounts(db, self_work_accounts)
                 conversation = self.store.setting(db, "conversation")
@@ -3696,14 +3741,17 @@ class RemHome:
         """[config] from the window plus the projects Rem opened that it doesn't list yet.
 
         The window lists a Rem-opened project once it adopts it, with its own grant; Rem
-        then stops adding it. A pending folder that disappeared is dropped. Call with
-        ``projects_lock`` held.
+        then stops adding it. A pending folder that disappeared is dropped, and so is a
+        subfolder of a listed repository: the window lists that repository in its place,
+        and the repository's access covers the subfolder. Call with ``projects_lock`` held.
         """
         listed = {p.get("root") for p in config.get("projects", []) if isinstance(p, dict)}
         pending = [
             p
             for p in self.pending_projects()
-            if p["root"] not in listed and os.path.isdir(p["root"])
+            if p["root"] not in listed
+            and os.path.isdir(p["root"])
+            and repository_folder(p["root"]) not in listed
         ]
         with self.store.connect() as db:
             self.store.set_setting(db, "opened_projects", {"projects": pending})
@@ -3783,7 +3831,11 @@ class RemHome:
             log.warning("Rem couldn't tell the phone guard about held-back files", exc_info=True)
 
     def submit_message(
-        self, payload: dict[str, Any], *, source: Literal["phone", "voice"] | None = None
+        self,
+        payload: dict[str, Any],
+        *,
+        source: Literal["phone", "voice"] | None = None,
+        phone_turn: PhoneTurn | None = None,
     ) -> dict[str, Any]:
         """Queue a user message. ``source`` marks a paired phone's request, never set by the API.
 
@@ -3867,6 +3919,8 @@ class RemHome:
         replaces = payload.get("replaces")
         if replaces is not None and (not isinstance(replaces, str) or not 0 < len(replaces) <= 128):
             raise ValueError("Edit a message from this chat")
+        if replaces and refers_to and refers_to.startswith(rem_running_task.QUESTION_PREFIX):
+            raise RemConflict("An answer to a running task can't replace another message.")
 
         entry: dict[str, Any] = {
             "id": payload["request_id"],
@@ -3903,6 +3957,10 @@ class RemHome:
                     raise RemConflict(ALREADY_READ)
                 if replace_cancelled_request(db, replaces, entry["id"]):
                     entry["replaces"] = replaces
+            if refers_to and not replaces and source != "voice":
+                routed = rem_running_task.answer(self, db, entry)
+                if routed:
+                    return routed
             return queue_user_message(self.store, db, entry, self.owner)
 
         # The screen text and screenshot are left out of the command record, which is stored.
@@ -3911,9 +3969,13 @@ class RemHome:
             stored["screen_app"] = screen["app"]
         if shot:
             stored["screen_capture"] = shot[0]
-        if screen or shot:
+        if screen or shot or phone_turn:
             # Ready before the message is queued, so the reply that picks it up finds it.
             with self.lock:
+                if phone_turn and source in {"phone", "voice"}:
+                    self.phone_turns[entry["id"]] = phone_turn
+                    while len(self.phone_turns) > MAX_WAITING:
+                        self.phone_turns.pop(next(iter(self.phone_turns)))
                 if screen:
                     self.screens[payload["request_id"]] = screen
                     while len(self.screens) > MAX_WAITING:
@@ -3925,19 +3987,23 @@ class RemHome:
         try:
             accepted = self.store.command("message", stored, operation)
         except Exception:
-            if screen or shot:
+            if screen or shot or phone_turn:
                 with self.lock:
+                    self.phone_turns.pop(entry["id"], None)
                     self.screens.pop(payload["request_id"], None)
                     self.screen_images.pop(payload["request_id"], None)
             raise
         if original:
             self._release_unread(original)
+        if phone_turn and phone_turn.source == "voice" and accepted.get("waiting"):
+            self._promote_waiting(now=True)
         return self._read_if_quiet(accepted)
 
     def _release_unread(self, message: dict[str, Any]) -> None:
         """Release the screen and keep only file references for recovery on the phone."""
         identity = message["id"]
         with self.lock:
+            self.phone_turns.pop(identity, None)
             self.screens.pop(identity, None)
             self.screen_images.pop(identity, None)
             if message.get("attachments"):
@@ -4419,7 +4485,34 @@ class RemHome:
         session = str(waiting[0].get(rem_chat_replies.VOICE_SESSION) or "")
         bodies = [str(m.get("body") or "") for m in waiting]
         query = "\n\n".join(b for b in bodies if b) if len(waiting) > 1 else bodies[0]
-        key = voice_read_key(session, query, voice_interruption(waiting[-1]))
+        self._read_early(session, query, voice_interruption(waiting[-1]))
+
+    def note_hearing(self, session: str, words: str, interruption: int = 0) -> dict[str, Any]:
+        """Live voice has heard ``words`` and waits for the silence that ends the phrase.
+
+        Recall and the workspace are read for them now, so the reply finds them ready when
+        the phrase arrives a second or two later, usually with the same words. Reads for
+        words that changed are dropped (EarlyReads). One at a time: words that change again
+        while a read runs don't start another. While Rem answers this session's words
+        before, the phrase waits for that reply and gets its early reads then.
+        """
+        if not VOICE_SESSION_ID.fullmatch(session):
+            raise ValueError("Say which live voice session the words were heard in")
+        words = words.strip()
+        if not words or len(words) > MAX_HEARING_CHARS:
+            return {"ok": True, "reading": False}
+        with self._voice_lock:
+            early = self._early_voice
+            if session in self._voice_answering.values() or (
+                early is not None and not early.reads.done()
+            ):
+                return {"ok": True, "reading": False}
+        self._read_early(session, words, interruption)
+        return {"ok": True, "reading": True}
+
+    def _read_early(self, session: str, query: str, interruption: int) -> None:
+        """Start recall and the workspace for ``query``, unless they were read for it already."""
+        key = voice_read_key(session, query, interruption)
         with self._voice_lock:
             if self._early_voice is not None and self._early_voice.key == key:
                 return
@@ -4567,8 +4660,13 @@ class RemHome:
             # along it is. Only when it is on; a window that doesn't answer costs 2 seconds.
             # Its own last reply on Rem's goal comes too while fresh or under the goal's
             # request, so Rem can say what it needs; it is untrusted (_screen_safe below).
+            # What it did lately, in any session, is listed for the user's own message, typed,
+            # dictated or said in live voice; a computer lookup reads the rest.
+            own_message = incoming.get("source") in {None, "phone", "voice"}
             computer_now = computer_handover.status_record(
-                store=self.store, under=str(incoming.get("reply_root") or "")
+                store=self.store,
+                under=str(incoming.get("reply_root") or ""),
+                history=self.data_dir if own_message else None,
             )
             if computer_now:
                 current_request["computer_use"] = computer_now
@@ -4633,6 +4731,30 @@ class RemHome:
                 )
             if elsewhere:
                 current_request["answered_in_other_replies"] = {"message_ids": elsewhere}
+            with self.lock:
+                turns = [self.phone_turns.pop(m["id"], None) for m in read]
+            phone_call = None
+            if (
+                len(turns) == 1
+                and not (
+                    attached
+                    or screened
+                    or computer_handover.its_words_in(current_request)
+                    or incoming.get("refers_to")
+                    or incoming.get("screen_app")
+                    or incoming.get("screen_capture")
+                )
+                and incoming.get("source") in {"phone", "voice"}
+            ):
+                phone_turn = turns[0]
+                if phone_turn:
+                    current_request["phone_tools"] = True
+
+                    def phone_call(tool: dict[str, str]) -> str:
+                        return phone_turn.invoke(
+                            tool, self.conversation_cancel, lambda: self._start_acting(str(pending))
+                        )
+
             reply = ReplyPrompt(
                 self,
                 config,
@@ -4650,6 +4772,7 @@ class RemHome:
                 outside_input=outside_input,
                 now=now,
                 system=REPLY_RULES,
+                phone_call=phone_call,
                 turn_rules=reply_turn_rules,
                 started=started,
                 # Only the default Rem's own reply reads spoken words early.
@@ -4692,16 +4815,39 @@ class RemHome:
                 def without_screen() -> Decision:
                     # The screenshot goes too: only the user's words and files remain.
                     self._drafting.images = plain_images
-                    return reply.decide(reply.build(withheld))
+                    return reply.decide(
+                        reply.build(withheld), computer_refusal=computer_handover.HISTORY_LEFT_OUT
+                    )
 
                 decision = self._screen_safe(
-                    reply.decide(reply.build(current_request), seen_screen=True),
+                    reply.decide(
+                        reply.build(current_request),
+                        seen_screen=True,
+                        computer_refusal="" if own_message else computer_handover.HISTORY_NOT_YOURS,
+                    ),
                     without_screen,
                     held=SCREEN_HELD if shared_screen else computer_handover.ITS_WORDS_HELD,
+                    keep_details=not shared_screen,
                 )
             else:
                 self._turn_label(unread_chat.responding_label(len(read)))
-                decision = reply.decide(reply.build(current_request))
+                decision = reply.decide(
+                    reply.build(current_request),
+                    computer_refusal="" if own_message else computer_handover.HISTORY_NOT_YOURS,
+                )
+                if reply.read_untrusted:
+                    # It looked up what RT Computer Use did, in words from the screen: they
+                    # may answer the user, never start work. Its details stay, since RT
+                    # Computer Use's thread already holds the same words.
+                    decision = self._screen_safe(
+                        decision,
+                        lambda: reply.decide(
+                            reply.build(current_request),
+                            computer_refusal=computer_handover.HISTORY_LEFT_OUT,
+                        ),
+                        held=computer_handover.ITS_WORDS_HELD,
+                        keep_details=True,
+                    )
             # Whether work a workflow may not start was dropped from this answer.
             dropped_actions = from_workflow and not workflow_acts and acts(decision)
             if from_workflow and not workflow_acts:
@@ -4759,7 +4905,7 @@ class RemHome:
             if incoming.get("source") not in {None, "phone", "voice"}:
                 decision.computer_use = []
                 decision.computer_use_order = "add"
-            if decision.computer_use or decision.computer_use_order == "stop":
+            if decision.computer_use or decision.computer_use_order in {"stop", "continue"}:
                 # RT Computer Use's own queue and model do it; Rem never drives the screen.
                 self._turn_label("Handing it to RT Computer Use")
                 handed = computer_handover.hand_over(
@@ -5019,6 +5165,7 @@ class RemHome:
             # A question those answers moved up from the queue now waits for the user.
             self._notify_moved_up(behind)
         except Exception as exc:
+            screened = screened or (reply is not None and reply.saw_untrusted)
             self._reply_failed(exc, pending, reply.raw if reply else {}, screened)
         finally:
             self._drafting.sink = None
@@ -5216,7 +5363,12 @@ class RemHome:
             self.store.set_setting(db, self._lane_key(), conversation)
 
     def _screen_safe(
-        self, seen: Decision, without: Callable[[], Decision], *, held: str = SCREEN_HELD
+        self,
+        seen: Decision,
+        without: Callable[[], Decision],
+        *,
+        held: str = SCREEN_HELD,
+        keep_details: bool = False,
     ) -> Decision:
         """Keep a reply that saw phone screen text from acting on what the screen says.
 
@@ -5225,10 +5377,11 @@ class RemHome:
         stored. If it proposed any work, the work is decided again by [without], which builds the
         same prompt without the screen, so only the user's own words and the records can start,
         change or send anything. If that decision proposes no work, nothing happens and the user
-        is told why ([held]). RT Computer Use's own words (``it_said``) go the same way.
+        is told why ([held]). RT Computer Use's own words (``it_said`` and the computer lookup)
+        go the same way; with [keep_details] the answer's details stay.
         """
         if not acts(seen):
-            seen.details, seen.suggestions = "", []
+            seen.details, seen.suggestions = seen.details if keep_details else "", []
             return seen
         self._turn_label("Checking what you asked for")
         decided = without()
@@ -6762,6 +6915,8 @@ class RemHome:
             log.info("Rem run %s moves to its Rem's fallback provider (%s)", identity, cause)
         elif signed_out(exc):
             self._wait_for_sign_in(run, exc)
+        elif self._wait_for_model(run, exc):
+            log.info("Rem run %s waits for its provider to offer its model again", identity)
         elif usage_limited(exc) and self._wait_for_limit(run, exc):
             log.info("Rem run %s hit its provider's usage limit; waiting for the reset", identity)
         elif transient(exc) and run.get("transient_retries", 0) < len(TRANSIENT_RETRY_SECONDS):
@@ -7074,6 +7229,43 @@ class RemHome:
             )
         except Superseded:
             pass
+        return True
+
+    def _wait_for_model(self, run: dict[str, Any], exc: BaseException) -> bool:
+        """Park a run whose provider app doesn't offer its model, and try again later.
+
+        The run goes back to ``queued`` the way a usage-limit wait does (rem_model_waits).
+        False when the failure is another one, or once its waits are used up, so the caller
+        blocks it with the reason.
+        """
+        model = model_waits.missing_model(exc)
+        if not model:
+            return False
+        provider = sign_in_waits.failed_provider(run)
+        waits = int(run.get("model_waits", 0))
+        current = datetime.now(UTC)
+        until = model_waits.next_try(waits, provider, model, current)
+        if until is None:
+            return False
+        reviewing = run["state"] == "verifying" and bool(run.get("worker_result"))
+        try:
+            self._update(
+                run["id"],
+                expected_epoch=run["epoch"],
+                state="queued",
+                model_waits=waits + 1,
+                not_before=until.isoformat(),
+                resume_review=reviewing or bool(run.get("resume_review")),
+                reset_review_session=True,
+                reset_worker_session=not reviewing,
+                phase_label=model_waits.wait_label(provider, model, until, current),
+                error_detail=str(exc)[:1000],
+                active_turn_id=None,
+                active_thread_id=None,
+            )
+        except Superseded:
+            return True
+        model_waits.notify(self.store, provider, model, str(exc)[:1000])
         return True
 
     def auto_mode(self, run: dict[str, Any] | None = None) -> bool:
@@ -8164,10 +8356,11 @@ class RemHome:
         cancel: threading.Event | None = None,
     ) -> Gate:
         """The gate for a reviewed result: the screenshot review, the completion rules,
-        then the findings.
+        the findings, then the landing.
 
-        The screenshot review comes first, so work whose screens fail never lands. Its
-        repair carries the reviewer's own feedback too, so one round fixes both.
+        The screenshot review comes first. Its repair carries the reviewer's own feedback
+        too, so one round fixes both. Landing comes last, so work whose screens fail, or
+        that a finding sends back, never reaches the landing branch.
         """
         ui = self._ui_judgment(run, latest, verdict, review_traces)
         criteria = verdict["criteria"]
@@ -8199,7 +8392,16 @@ class RemHome:
             if gate.action == "accept" and ui.feedback:
                 # Screens neither sandbox could capture: accepted, and said so.
                 gate.reason = " ".join(part for part in (gate.reason, ui.feedback) if part)
-        return self._with_findings(run, verdict, gate)
+        gate = self._with_findings(run, verdict, gate)
+        if gate.action != "accept" or gate.land is None:
+            return gate
+        refused = gate.land()
+        if refused is None:
+            return gate
+        refused.screenshot = gate.screenshot
+        if refused.action == "repair":
+            refused.notes = gate.notes
+        return refused
 
     def _ui_judgment(
         self,
@@ -8492,7 +8694,7 @@ class RemHome:
         integration = self._landing_branch(latest)
         if integration and (latest.get("worktree") or {}).get("lands") == integration:
             # Raticode made this run's change worktree, so it lands the work itself, and
-            # only once every other rule has accepted it.
+            # only once every other rule and the findings have accepted it (_acceptance).
             report = self._report_gate(run, latest)
             if report:
                 return Gate(
@@ -8500,10 +8702,12 @@ class RemHome:
                     self._unaccepted(criteria, "the saved report is missing or changed"),
                     feedback=report.feedback,
                 )
-            refused = self._land(run, latest, criteria, check, traces, cancel)
-            if refused is not None:
-                return refused
-            return Gate("accept", criteria, reason=auto_mode.limitation_note(gaps))
+            return Gate(
+                "accept",
+                criteria,
+                reason=auto_mode.limitation_note(gaps),
+                land=lambda: self._land(run, latest, criteria, check, traces, cancel),
+            )
         if integration and latest.get("branch_tips"):
             commands = [
                 str(t.get("input") or "")
@@ -8610,7 +8814,38 @@ class RemHome:
                     f"local {integration} after the next review."
                 ),
             )
-        self._update(run["id"], phase_label=f"Landing the work on {integration}")
+        never_added = landed_worktrees.new_files(checkout)
+        if never_added:
+            # The review reads the folder, so it can't tell that a commit lacks them.
+            named = ", ".join(never_added[:20]) + (
+                f" and {len(never_added) - 20} more" if len(never_added) > 20 else ""
+            )
+            return Gate(
+                "repair",
+                self._unaccepted(criteria, "the work has new files that aren't committed"),
+                feedback=(
+                    f"The review accepted the work, but {checkout} has new files git doesn't "
+                    f"track, and only commits land: {named}. Commit the ones that belong to "
+                    "the work and delete the rest, rerun the checks and stop: Raticode lands "
+                    f"{branch} on local {integration} after the next review."
+                ),
+            )
+
+        def still_wanted(label: str = "") -> None:
+            # A stop, a pause or a follow-up that came while this waited, such as behind
+            # another task's landing: _run_failed settles each of them. Read from the
+            # database, since the tick sets ``cancel`` only a moment later.
+            if cancel is not None and cancel.is_set():
+                raise InterruptedError("Work stopped")
+            current = self._update(
+                run["id"],
+                expected_epoch=run["epoch"],
+                phase_label=label or f"Landing the work on {integration}",
+            )
+            if current.get("pending_recipe"):
+                raise InterruptedError("A follow-up came")
+
+        still_wanted()
         checked = str((check or {}).get("head") or "")
         # Only the commit the review accepted lands. Raticode's own rebase and
         # Co-authored-by cleaning move the tip after this, so each attempt compares
@@ -8618,6 +8853,7 @@ class RemHome:
         expected = str(latest.get("reviewed_tip") or "")
         with ticket_patch.repository_lock(repository):
             for attempt in range(LAND_ATTEMPTS):
+                still_wanted()
                 if self._committed_since_review(latest, expected):
                     return Gate(
                         "refresh",
@@ -8641,10 +8877,8 @@ class RemHome:
                     # the base are the same, so the check's result holds for the new tip.
                     checked = tip
                 if check is not None and tip != checked:
-                    self._update(
-                        run["id"],
-                        phase_label=f"Running the project's check on the work moved onto "
-                        f"{integration}",
+                    still_wanted(
+                        f"Running the project's check on the work moved onto {integration}"
                     )
                     check = self._project_check(latest, traces, cancel, after_review=True)
                     if check is not None and not check["passed"]:
@@ -8660,6 +8894,7 @@ class RemHome:
                     checked = str((check or {}).get("head") or "")
                     if check is not None and checked != tip:
                         continue
+                still_wanted()
                 done = fast_forward(worktree, integration, tip, onto)
                 if done["outcome"] == "landed":
                     self._note_landed(run, worktree, tip, onto)
@@ -9938,15 +10173,18 @@ class RemHome:
     def slim_runs(self) -> None:
         """Move older runs' traces and config out of their bodies, one short write at a time.
 
-        Their size made every scan of Rem's runs slow (RUN_SIDE_FIELDS). The store saves
-        how far this got, so it stops for good once every run is moved.
+        Their size made every scan of Rem's runs slow (RUN_SIDE_FIELDS). Then the window's
+        threads go from the configs that still hold a copy (drop_run_snapshots). The store
+        saves how far each got, so this stops for good once every run is done.
         """
         while not self.stop.is_set():
             try:
-                if not self.resetting and not self.store.slim_runs():
+                if not self.resetting and not (
+                    self.store.slim_runs() or self.store.drop_run_snapshots()
+                ):
                     return
             except sqlite3.Error as exc:
-                log.warning("Couldn't move older Rem runs' traces out of their records: %s", exc)
+                log.warning("Couldn't make older Rem runs' records smaller: %s", exc)
                 self.stop.wait(SLIM_RETRY_SECONDS)
                 continue
             # Other writers take the lock between batches.
@@ -10062,6 +10300,7 @@ class RemHome:
             active_thread_id=identity,
             active_turn_id=turn_id,
             active_role=role,
+            running_question=None,
             **({"review_since": turn_id} if fresh_review else {}),
         )
         messages = self.store.thread(identity)["messages"]
@@ -11046,6 +11285,26 @@ class RemHome:
                 self.store.event(db, "conversation.memory", {"message_id": message_id})
         return self.memories()
 
+    def continue_computer(self, message_id: str) -> dict[str, Any]:
+        """Continue on the card under Rem's line about RT Computer Use's goal.
+
+        The user did the step only they could take, or wants the goal's next turn now. The
+        same goal goes on where it stopped (rem_computer_use.continue_goal). Refused, with
+        the reason, when it can't.
+        """
+        message = self.store.find_message(message_id)
+        if message is None:
+            raise KeyError(message_id)
+        card = message.get("computer_step")
+        if not isinstance(card, dict) or not card.get("goal"):
+            raise ValueError("RT Computer Use isn't waiting on this message")
+        answer = computer_handover.continue_goal(
+            self.store, str(card["goal"]), card=str(message["id"])
+        )
+        if not answer["ok"]:
+            raise RemConflict(str(answer["detail"]))
+        return answer
+
     def landing(self, project: str | None = None) -> dict[str, Any]:
         """The landing settings for Settings > Rem and the CLI, with each open project's."""
         with self.store.read() as db:
@@ -11155,8 +11414,8 @@ class RemHome:
                 with self.lock:
                     self.worker_backgrounds.clear()
                 with self.store.connect() as db:
+                    # The window's threads aren't kept: it sends them again.
                     config = self.store.setting(db, "config")
-                    config.pop("workspace_snapshot", None)
                     # Whether memory is on is a preference, not history.
                     memory_settings = self.store.setting(db, "memory_settings")
                     # Self-work's on/off choices are preferences too. Tickets stay;
@@ -11218,6 +11477,8 @@ class RemHome:
                     db.execute("VACUUM")
                 # Backup copies would bring the cleared history back on a restore.
                 rem_db_backups.replace_after_clear(self.data_dir)
+                # What RT Computer Use did is part of what Rem remembers.
+                computer_history.forget(self.data_dir)
                 self.workers.clear()
                 # Swaps and stops went with the settings.
                 self.fallbacks = provider_fallbacks.Fallbacks(self.store, self.sign_ins.held)

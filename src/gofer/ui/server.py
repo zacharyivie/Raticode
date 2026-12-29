@@ -92,6 +92,7 @@ from gofer.ui import (
     rattish_triggers,
     rem_chat_replies,
     rem_project_checks,
+    rem_running_task,
     rem_thread_polls,
     system_speech,
     workflow_shortcuts,
@@ -204,6 +205,7 @@ from gofer.ui.link_previews import LinkPreviews, PreviewError, chat_image
 from gofer.ui.rem_decisions import DecisionRefused
 from gofer.ui.rem_home import RemHome
 from gofer.ui.rem_home_models import RemConflict
+from gofer.ui.rem_home_store import WORKSPACE_SNAPSHOT
 from gofer.ui.rem_kanban import KanbanRefused, message_ticket_keys, task_ticket_keys
 from gofer.ui.rem_objectives import ObjectiveRefused
 from gofer.ui.rem_thread_listing import desktop_listing, workflow_listing
@@ -810,6 +812,7 @@ class GoferUiServer(BoundedThreadingHTTPServer):
 
     def _authorize_rem_home(self, config: dict[str, Any], recipe: dict[str, Any]) -> None:
         from gofer.ui.brain_privacy import PrivateBrainError
+        from gofer.ui.rem_projects import task_folder_problem
 
         projects = config.get("projects", [])
         if not isinstance(projects, list) or len(projects) > 100:
@@ -845,8 +848,12 @@ class GoferUiServer(BoundedThreadingHTTPServer):
             if not root.is_dir() or str(root.resolve()) != str(root):
                 raise ValueError("Rem projects must be canonical existing directories")
             self._authorize_workspace(root, project.get("grantId"))
-        if project_dir and not any(p["root"] == project_dir for p in projects):
-            raise ValueError("Select an approved project for this task")
+        if project_dir:
+            problem = task_folder_problem(
+                project_dir, [p["root"] for p in projects], data_dir=self.data_dir
+            )
+            if problem:
+                raise ValueError(problem)
         if brain.get("enabled"):
             root = Path(str(brain.get("root", "")))
             if not root.is_absolute() or not root.is_dir():
@@ -874,6 +881,7 @@ class GoferUiServer(BoundedThreadingHTTPServer):
         # A read snapshot: a writer's lock would make every reply wait behind long writes.
         with self.rem_home.store.read() as db:
             config = self.rem_home.store.setting(db, "config")
+            snapshot = self.rem_home.store.setting(db, WORKSPACE_SNAPSHOT)
         self._authorize_rem_home(config, {})
         roots = {p["root"] for p in config.get("projects", [])}
         # A project that became a private brain stays out of what Rem sees.
@@ -940,7 +948,7 @@ class GoferUiServer(BoundedThreadingHTTPServer):
                 "ids": config.get("brain", {}).get("brainIds", []),
             },
             # The newest threads and a count; Rem's threads lookup finds the rest.
-            "desktop": desktop_listing(config.get("workspace_snapshot", {})),
+            "desktop": desktop_listing(snapshot),
             "knowledge": notes,
         }
 
@@ -1301,7 +1309,7 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
         # lists share one batch, so protected places are read at most once a poll.
         with linked_file_batch():
             snapshot["messages"] = with_file_mentions(snapshot["messages"], service.data_dir)
-            # Each group of replies the window touches comes whole, its root summed up.
+            # Each group the window touches gets its newest replies and a summary.
             snapshot["reply_extras"] = with_file_mentions(
                 service.store.reply_extras(snapshot["messages"]), service.data_dir
             )
@@ -1360,6 +1368,8 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
         # a write or a time-based wait comes due (rem_task_list); prompts are left out,
         # and the task sheet reads one from GET tasks/{id}. Archived tasks are only counted;
         # ?archived=1 reads them a page at a time (offset, limit, rem_id), newest first.
+        # ?changes=1 with a known version answers only the tasks that changed since, or the
+        # whole list when that version is too old.
         task_list = self.server.rem_home.task_list
         if request.query.get("archived", [""])[0] in {"1", "true"}:
             try:
@@ -1372,6 +1382,10 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
         listed, version = task_list.view()
         if request.known == version:
             return {"unchanged": True, "version": version}
+        if request.known and request.query.get("changes", [""])[0] in {"1", "true"}:
+            changes = task_list.changes(request.known)
+            if changes is not None:
+                return changes
         return {**listed, "version": version}
 
     @ROUTES.route("GET", "/api/rem/tasks/{task_id}")
@@ -1580,6 +1594,8 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
             # Kept with self-work's settings; listed here so `rem settings export` and
             # `apply` carry it.
             stored["self_work_accounts"] = self_work_choices(service.store.setting(db, "self_work"))
+            if snapshot := service.store.setting(db, WORKSPACE_SNAPSHOT):
+                stored[WORKSPACE_SNAPSHOT] = snapshot
         return {"config": stored, "context_ready": service.has_context}
 
     @ROUTES.route("POST", "/api/rem/context", body=0)
@@ -1667,6 +1683,18 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
     def _rem_memory_mode(self, request: RouteRequest) -> Any:
         return self.server.rem_home.memory_mode(request.body or {})
 
+    @ROUTES.route("POST", "/api/rem/messages/{message_id}/claim-command", body=0)
+    def _rem_claim_command(self, request: RouteRequest) -> Any:
+        return rem_running_task.claim_command(
+            self.server.rem_home, request.params["message_id"], request.body or {}
+        )
+
+    # Continue under RT Computer Use's line in Rem's chat: its goal goes on where it stopped.
+    # Only the user's press: agent tokens can't write Rem routes (agent_request_refusal).
+    @ROUTES.route("POST", "/api/rem/messages/{message_id}/continue-computer")
+    def _rem_continue_computer(self, request: RouteRequest) -> Any:
+        return self.server.rem_home.continue_computer(request.params["message_id"])
+
     @ROUTES.route("POST", "/api/rem/messages/{message_id}/undo-memory")
     def _rem_undo_memory(self, request: RouteRequest) -> Any:
         return self.server.rem_home.undo_memory(request.params["message_id"])
@@ -1694,14 +1722,35 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
     # tokens never get here: agent_request_refusal refuses this route.
     @ROUTES.route("POST", "/api/rem/messages", body=REM_MESSAGE_MAX_BODY_BYTES)
     def _rem_send_message(self, request: RouteRequest) -> Any:
-        return self.server.rem_home.submit_message(request.body or {})
+        body = request.body or {}
+        if isinstance(body, dict) and "phone_turn" in body:
+            body = dict(body)
+            token = body.pop("phone_turn")
+            application = getattr(self.server.devices, "application", None)
+            if (
+                application
+                and body.get("voice") is True
+                and isinstance(token, str)
+                and isinstance(body.get("body"), str)
+            ):
+                turn = application.live.voice_turn(token, body.get("body"))
+                return self.server.rem_home.submit_message(body, phone_turn=turn)
+        return self.server.rem_home.submit_message(body)
 
     # Keys pressed or dictation listening in Rem's message box: Rem waits to read unread
     # messages until the user goes quiet (rem_unread). Focus alone never calls this.
     @ROUTES.route("POST", "/api/rem/typing", body=0)
     def _rem_typing(self, request: RouteRequest) -> Any:
         body = request.body or {}
-        # Live voice or the wake word started or stopped in any window (not typing).
+        # Live voice or the wake word started or stopped in any window (not typing), or
+        # live voice heard words and waits for the silence that ends their phrase.
+        if body.get("voice") == "hearing":
+            interruption = body.get("voice_interruption")
+            return self.server.rem_home.note_hearing(
+                str(body.get("voice_session") or ""),
+                str(body.get("words") or ""),
+                interruption if type(interruption) is int else 0,
+            )
         if "voice" in body:
             return self.server.rem_home.note_live_voice(
                 str(body.get("voice") or ""), str(body.get("voice_session") or "")
@@ -1718,15 +1767,17 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
     def _rem_conversation_thread(self, request: RouteRequest) -> Any:
         service = self.server.rem_home
         root = request.params["root_id"]
-        if not root or len(root) > 128:
+        before = _optional_query(request.query, "before") or ""
+        if not root or len(root) > 128 or len(before) > 128:
             raise ValueError("Choose a conversation thread")
         try:
-            messages = service.store.conversation_thread(root)
+            page = service.store.conversation_page(root, before)
         except KeyError as exc:
             raise RemChatPageGone() from exc
-        messages = with_file_mentions(messages, service.data_dir)
+        messages = with_file_mentions(page["messages"], service.data_dir)
         rem_chat_replies.summarize(messages, [])
         return {
+            "has_more": page["has_more"],
             "messages": messages,
             "tickets": service.kanban.resolve(message_ticket_keys(messages)),
         }
@@ -2067,6 +2118,10 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
         data_dir = self._request_data_dir(request.query)
         payload = delete_workflow_chat_payload(f"workflow-assistant:{thread_id}", data_dir)
         shutil.rmtree(attachment_thread_dir(data_dir, thread_id), ignore_errors=True)
+        from gofer.ui import rem_computer_history
+
+        # What RT Computer Use did in it goes from Rem's record too.
+        rem_computer_history.forget(data_dir, thread_id)
         return payload
 
     @ROUTES.route("GET", "/api/chat/providers")
@@ -2342,16 +2397,13 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
         if not isinstance(before, str):
             raise ValueError("before must be a string")
         default = body.get("defaultProvider")
-        chosen = voice_tidy.current(
-            default if isinstance(default, str) and default else None, self.server.rem_home
+        return voice_tidy.tidy_for_chat(
+            heard,
+            self.server.rem_home,
+            self._request_data_dir(request.query),
+            default=default if isinstance(default, str) and default else None,
+            before=before,
         )
-        context = (
-            voice_tidy.chat_context(self.server.rem_home)
-            if chosen.get("available") and chosen.get("context")
-            else ""
-        )
-        data_dir = self._request_data_dir(request.query)
-        return voice_tidy.tidy(heard, chosen, data_dir, context=context, before=before)
 
     @ROUTES.route("POST", "/api/chat/computer-queue", body=0, errors=((ValueError, 400),))
     def _chat_computer_queue(self, request: RouteRequest) -> Any:
@@ -2416,7 +2468,14 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
         from gofer.ui.voice_tidy import chat_context
 
         body = request.body or {}
-        fields = {"goal": 128, "turn": 128, "reply": 20000, "error": 4000, "instruction": 2000}
+        fields = {
+            "goal": 128,
+            "turn": 128,
+            "reply": 20000,
+            "error": 4000,
+            "asked": 1000,
+            "instruction": 2000,
+        }
         for name, most in fields.items():
             value = body.get(name, "")
             if not isinstance(value, str) or len(value) > most:
@@ -2437,6 +2496,7 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
                 "ended": ended,
                 "reply": body.get("reply", "")[: rem_computer_use.REPLY_CHARS],
                 "error": body.get("error", ""),
+                "asked": body.get("asked", ""),
                 "gone": body.get("gone") is True,
             },
             lambda: chat_context(rem),
@@ -2454,6 +2514,26 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
         if not isinstance(why, str) or len(why) > 40:
             raise ValueError("why must be a short string")
         return {"stopped": rem_computer_goals.stop(self.server.rem_home.store, why or "stopped")}
+
+    @ROUTES.route("POST", "/api/computer/activity", body=0, errors=((ValueError, 400),))
+    def _computer_activity(self, request: RouteRequest) -> Any:
+        # What happened on RT Computer Use's bar (a permission or question with its answer, a
+        # takeover, a stop…), for Rem's record of what it did (rem_computer_history.py).
+        from gofer.ui import rem_computer_history
+
+        body = request.body or {}
+        fields = {"owner": 128, "kind": 20, "text": 1000, "answer": 1000, "by": 10}
+        for name, most in fields.items():
+            value = body.get(name, "")
+            if not isinstance(value, str) or len(value) > most:
+                raise ValueError(f"{name} must be a string of at most {most} characters")
+        if body.get("kind") not in rem_computer_history.ACTIVITIES or not body.get("owner"):
+            raise ValueError("Give the owner and a known kind of activity")
+        kept = rem_computer_history.note_activity(
+            self._request_data_dir(request.query),
+            **{name: body.get(name, "") for name in fields},
+        )
+        return {"kept": kept}
 
     @ROUTES.route("POST", "/api/computer/phone-phrase", body=0, errors=((ValueError, 400),))
     def _computer_phone_phrase(self, request: RouteRequest) -> Any:

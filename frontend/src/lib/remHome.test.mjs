@@ -435,9 +435,11 @@ test("one-line recaps stay fast on long replies full of unclosed markup", () => 
   // Unbounded patterns rescanned to the end from every "[" or "**", so these took
   // two to three seconds each and froze the task list while it rendered.
   for (const text of ["[".repeat(50_000), "**a ".repeat(25_000), `[${"x".repeat(60_000)}`, `**${"y ".repeat(40_000)}`]) {
-    const started = performance.now();
+    // CPU time, so other work on a busy computer doesn't count.
+    const started = process.cpuUsage();
     plainMarkdown(text);
-    assert.ok(performance.now() - started < 400, `took ${Math.round(performance.now() - started)} ms`);
+    const { user, system } = process.cpuUsage(started);
+    assert.ok(user + system < 400_000, `took ${Math.round((user + system) / 1000)} ms of CPU`);
   }
   assert.equal(plainMarkdown(`**${"word ".repeat(20)}done** and [${"label ".repeat(30)}](https://example.com)`), `${"word ".repeat(20)}done and ${"label ".repeat(30)}`);
 });
@@ -558,11 +560,21 @@ test("a held card in chat follows its task until the task runs", () => {
   const work = { task_id: "fix", run_id: "", thread_id: "", title: "Fix", type: "develop", state: "held", needs_user: true };
   const held = { id: "fix", title: "Fix", dependency: { state: "held", prerequisites: [] } };
   assert.equal(workStatus(work, [held]).label, "On hold");
+  assert.equal(workStatus(work, [{ ...held, state: "paused" }]).label, "Paused");
+  assert.equal(workStatus(work, [{ ...held, dependency: { state: "met" } }]).label, "Starting soon");
   assert.equal(workStatus(work, [{ ...held, dependency: { state: "waiting", prerequisites: [] } }]).label, "Waiting for another task");
   const started = { id: "fix", title: "Fix", active_run: { id: "r1", state: "executing", thread_id: "t1" }, last_run: null };
   const status = workStatus(work, [started]);
   assert.equal(status.state, "executing");
   assert.equal(status.threadId, "t1");
+});
+
+test("cards written before the first run keep the server's result when the task leaves the list", () => {
+  const card = { task_id: "bell", run_id: "", thread_id: "", title: "Add the notification bell" };
+  const deleted = workStatus({ ...card, state: "deleted" }, []);
+  assert.equal(deleted.label, "Deleted");
+  assert.equal(deleted.active, false);
+  assert.equal(workStatus({ ...card, state: "succeeded", step: "report" }, []).label, "Done");
 });
 
 test("start after is part of new one-time tasks and only sent when it changes", () => {

@@ -1,0 +1,9 @@
+{
+  "op": "open",
+  "id": 2,
+  "source": {
+    "kind": "reply",
+    "message_id": "reply-1",
+    "position": 0
+  }
+}

@@ -29,9 +29,8 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * What phone commands do on this phone. Calls go through Android's Telecom service and texts through its SMS manager,
- * each only after the user's own spoken command, on an unlocked phone, with the permission the user granted; they
- * never run from text Rem wrote, a shared screen or a notification. Numbers and messages are never logged or sent to
- * the desktop. The call and text gate is open so device tests can stand in for Telecom and SMS and see what went out.
+ * after a local voice command or a reviewed phone tool request. The latter needs a tap on this unlocked phone
+ * for the exact recipient and message. The number and contact details stay here. The call and text gate is open so device tests can stand in for Telecom and SMS and see what went out.
  */
 @RequiresApi(29)
 open class PhoneEffects(private val context: Context, private val isAssistant: () -> Boolean = { holdsAssistantRole(context) }) {

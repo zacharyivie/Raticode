@@ -13,6 +13,33 @@ import pytest
 from benchmarks import computer_use_live as benchmark
 
 
+def test_voice_steps_time_each_instruction_from_taking_it_to_its_first_input() -> None:
+    from benchmarks import computer_voice_steps as steps
+
+    def call(action: str, start: float) -> dict[str, Any]:
+        return {"action": action, "start_ms": start}
+
+    calls = [
+        call("next", 0),
+        call("observe", 1500),
+        call("act", 4000),
+        call("act", 5000),
+        call("next", 6000),
+        call("act", 8000),
+        call("next", 9000),
+    ]
+    asked = steps.order(3)
+    assert sorted(asked) == sorted(steps.COLORS)
+    assert all(color in text for color, text in zip(asked, steps.instructions(3), strict=True))
+    trial = steps.score(calls, asked, 3)
+    assert trial["steps"] == [{"ms": 4000, "looks": 1}, {"ms": 2000, "looks": 0}]
+    assert trial["passed"] is True
+    assert steps.score(calls, asked[::-1], 3)["passed"] is False
+    summary = steps.summarize([{**trial, "provider": "fake", "model": "m", "seconds": 9.0}])
+    assert summary["take_to_input_ms"] == {"p50": 3000, "max": 4000}
+    assert (summary["instructions"], summary["looks"], summary["passed"]) == (2, 1, 1)
+
+
 def test_seeded_reaction_trials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Drive the target's real callbacks and the benchmark's turn loop without Tk or a CLI."""
     from benchmarks import computer_reaction as reaction

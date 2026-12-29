@@ -190,6 +190,47 @@ def test_messages_from_before_groups_join_them_once(tmp_path: Path):
     assert roots(store)["u5"] is None
 
 
+def test_running_task_messages_stored_on_their_own_join_their_tasks_thread_once(tmp_path: Path):
+    """@You messages used to have no thread, so an answer to one started a thread there."""
+    store = RemHomeStore(tmp_path)
+
+    def asked(identity: str, run: str) -> dict[str, Any]:
+        running = {"run_id": run, "turn_id": "t", "thread_id": "w", "epoch": 0, "question": True}
+        return {"id": identity, "role": "rem", "body": "@You · Fix", "running_task": running}
+
+    with store.connect() as db:
+        store.message(db, "Fix the build", identity="u1", role="user")
+        add_run(store, db, "run-1", "message:u1:0")
+        work = {"task_id": "task-1", "run_id": "run-1"}
+        store.message(db, "Started Fix.", identity="queued-run-1", work=work)
+        # A cleaned-up task's run is gone; its card still names the task.
+        old = {"task_id": "task-old", "run_id": "run-old"}
+        store.message(db, "Started Old.", identity="queued-run-old", work=old)
+        rows: list[dict[str, Any]] = [
+            asked("task-question-1", "run-1"),
+            {"id": "a1", "role": "user", "body": "dev", "refers_to": "task-question-1"},
+            {"id": "reply-a1", "role": "rem", "body": "Noted."},
+            asked("task-question-old", "run-old"),
+            asked("task-question-lost", "run-lost"),
+        ]
+        rows[1]["reply_root"] = rows[2]["reply_root"] = "task-question-1"
+        for row in rows:
+            db.execute("INSERT INTO messages(id, body) VALUES(?, ?)", (row["id"], json.dumps(row)))
+        db.execute("DELETE FROM settings WHERE key=?", (rem_chat_replies.STAMPED_SETTING,))
+    reopened = RemHomeStore(tmp_path)
+    assert roots(reopened) == {
+        "u1": None,
+        "queued-run-1": "u1",
+        "queued-run-old": None,
+        "task-question-1": "u1",
+        "a1": "u1",
+        "reply-a1": "u1",
+        "task-question-old": "queued-run-old",
+        # Nothing says where it came from: it stays where it is.
+        "task-question-lost": None,
+    }
+
+
 def test_the_window_brings_whole_groups_and_roots_sum_up_tasks_and_files(tmp_path: Path):
     store = RemHomeStore(tmp_path)
     report = tmp_path / "report.html"
@@ -945,3 +986,54 @@ def test_self_work_from_before_keeps_its_threads(tmp_path: Path):
         "queued-run-new": None,
         "queued-run-later": "queued-run-new",
     }
+
+
+def test_conversation_pages_skip_duplicate_notices_across_boundaries(tmp_path: Path):
+    # A legacy notice and the matching reply straddle the 50-row page boundary
+    # in either order. Also split a pair across the 200-row extras boundary.
+    for notice_first in (False, True):
+        store = RemHomeStore(tmp_path / str(notice_first))
+        with store.connect() as db:
+            store.message(db, "Plan", identity="plan", role="user")
+            for n in range(1, 206):
+                if n in (8, 156):
+                    work = {"run_id": f"run{n}", "title": "Review"}
+                    pair = [(f"queued-run{n}", "Started Review."), (f"r{n}", "Review started")]
+                    for identity, body in pair if notice_first else reversed(pair):
+                        store.message(db, body, identity=identity, reply_root="plan", work=work)
+                else:
+                    store.message(db, str(n), identity=f"r{n}", reply_root="plan")
+            store.message(db, "Replaced", identity="old", reply_root="plan", replaced_by="r205")
+
+        expected = [f"r{n}" for n in range(1, 206)]
+        window = store.conversation(limit=50)
+        [thread] = window["conversation_threads"]
+        assert thread["replies"] == 205
+        for n in (8, 156):
+            # The stored notice is the only message in this chat page.
+            page = store.page(f"r{n}" if notice_first else f"r{n + 1}", limit=1)
+            assert page["messages"] == []
+        held = store.reply_extras(window["messages"]) + window["messages"]
+        # The cap is applied to stored rows before filtering. The first visible
+        # reply is 8 or 9 according to which member of that pair fell outside.
+        assert [m["id"] for m in held] == ["plan", *expected[7 if notice_first else 8 :]]
+        first = held[1]
+        previous = store.conversation_page("plan", first["id"])
+        assert not previous["has_more"]
+        assert previous["messages"][-1]["reply_seq"] == first["previous_reply_seq"]
+        assert [m["id"] for m in previous["messages"][1:] + held[1:]] == expected
+        seen: list[dict[str, Any]] = []
+        before = ""
+        while True:
+            page = store.conversation_page("plan", before)
+            root, *rows = page["messages"]
+            assert root["id"] == "plan" and 0 < len(rows) <= 50
+            assert not before or rows[-1]["reply_seq"] == seen[0]["previous_reply_seq"]
+            seen = rows + seen
+            assert len(seen) <= 205
+            if not page["has_more"]:
+                break
+            before = rows[0]["id"]
+        assert [m["id"] for m in seen] == expected
+        assert [m["previous_reply_seq"] for m in seen] == [0, *(m["reply_seq"] for m in seen[:-1])]
+        assert thread["seq"] == seen[-1]["reply_seq"]

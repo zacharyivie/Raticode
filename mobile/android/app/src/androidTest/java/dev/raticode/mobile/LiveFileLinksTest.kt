@@ -94,7 +94,6 @@ class LiveFileLinksTest {
         }
     }
 
-    private fun foreground(): String? = InstrumentationRegistry.getInstrumentation().uiAutomation.rootInActiveWindow?.packageName?.toString()
 
     private fun shell(command: String): String = InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand(command)
         .let { android.os.ParcelFileDescriptor.AutoCloseInputStream(it).bufferedReader().readText() }
@@ -108,36 +107,13 @@ class LiveFileLinksTest {
         compose.waitUntil(10000) { "OpenFileActivity" !in resumed() }
     }
 
-    /** The default app for [type], asked through the shell because package visibility hides it from this app. */
-    private fun defaultViewer(type: String): String? = InstrumentationRegistry.getInstrumentation().uiAutomation
-        .executeShellCommand("cmd package resolve-activity --brief -a android.intent.action.VIEW -t $type -d content://x/y")
-        .let { android.os.ParcelFileDescriptor.AutoCloseInputStream(it).bufferedReader().readLines() }.lastOrNull { "/" in it }?.substringBefore('/')
-
-    /**
-     * Waits for another app (a viewer, or Android's chooser when several could open it) to come to the
-     * front, then goes back to Raticode. [expected] names the app when the device has a default.
-     */
-    private fun leftForViewer(expected: String? = null, screenshot: String? = null) {
-        val own = InstrumentationRegistry.getInstrumentation().targetContext.packageName
-        // waitUntil also runs the test's frame clock, which the phone's auto-open waits on.
-        try { compose.waitUntil(20000) { foreground().let { it != null && it != own && (expected == null || it == expected) } } }
-        catch (_: ComposeTimeoutException) {}
-        val shown = foreground()
-        assertNotEquals("A viewer should open without another prompt in Raticode", own, shown)
-        assertNotNull(shown)
-        if (expected != null) assertEquals(expected, shown)
-        screenshot?.let { name ->
-            Thread.sleep(1500)
-            InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand("screencap -p /data/local/tmp/raticode-$name").use {
-                android.os.ParcelFileDescriptor.AutoCloseInputStream(it).readBytes()
-            }
-        }
-        repeat(5) {
-            if (foreground() == own) return@repeat
-            InstrumentationRegistry.getInstrumentation().uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
-            Thread.sleep(800)
-        }
-        compose.waitUntil(10000) { foreground() == own }
+    /** Waits for the picture in Raticode's own viewer, then closes it. */
+    private fun openedHere(shot: String? = null) {
+        compose.waitUntil(20000) { compose.onAllNodesWithTag("inAppFile").fetchSemanticsNodes().isNotEmpty() && compose.onAllNodesWithTag("pictureView").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Open in").assertExists()
+        shot?.let(::screenshot)
+        compose.onNode(hasContentDescription("Close") or hasContentDescription("Back")).performClick()
+        compose.waitUntil(5000) { compose.onAllNodesWithTag("inAppFile").fetchSemanticsNodes().isEmpty() }
     }
 
     /**
@@ -192,10 +168,10 @@ class LiveFileLinksTest {
             openedInOwnViewer()
             assertEquals(1, client.files.count { it.name == "Fixture report.md" })
 
-            // A picture opens in the phone's default photo viewer.
+            // A picture shows here at once; another app is one more tap away.
             compose.onNodeWithText("the chart").performClick()
             waitFor("downloaded chart", client) { client.files.any { it.name == "fixture chart.png" && it.state == "available" } }
-            leftForViewer(defaultViewer("image/png"), "link-file-opened-chart.png")
+            openedHere("link-file-opened-chart.png")
 
             // Full paths Rem wrote as plain text, with spaces, or as code: the desktop lists them and they open the same way.
             val paths = (client.desktopViews["rem.home"] as RemHome).messages.single { it.id == "paths" }
@@ -206,11 +182,11 @@ class LiveFileLinksTest {
             screenshot("link-paths-rendering.png")
             compose.onNodeWithText(plain).performClick()
             waitFor("downloaded plain path", client) { client.files.any { it.name == "paused screen.png" && it.state == "available" } }
-            leftForViewer(defaultViewer("image/png"), "link-path-opened.png")
+            openedHere("link-path-opened.png")
             compose.onNodeWithTag("remMessages").performScrollToNode(hasText(code))
             compose.onNodeWithText(code).performClick()
             waitFor("downloaded code path", client) { client.files.any { it.name == "review screen.png" && it.state == "available" } }
-            leftForViewer(defaultViewer("image/png"))
+            openedHere()
 
             // Nothing opens the raw data, so the phone says so and offers Save instead.
             compose.onNodeWithTag("remMessages").performScrollToNode(hasText("the raw data"))

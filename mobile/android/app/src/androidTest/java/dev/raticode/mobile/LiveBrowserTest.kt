@@ -28,7 +28,6 @@ import java.io.File
  */
 class LiveBrowserTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
-    @get:Rule val keepControls = KeepBrowserControls()
 
     private fun screenshot(name: String) {
         compose.waitForIdle()

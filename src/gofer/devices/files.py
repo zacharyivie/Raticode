@@ -17,14 +17,16 @@ import shutil
 import stat
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import uuid4
 
 from gofer.devices.registry import DeviceRegistry, PairingError
 from gofer.utils.atomic_output import open_folder_below
 
-# Peers that have not announced a larger limit keep the original 10 MiB contract.
+# What a file event may carry: uploads from the phone, and offers to a phone that hasn't
+# opened a file stream (gofer.devices.file_streams), which has no size limit.
 MAX_FILE = 10 * 1024 * 1024
+# How much phones may leave stored here with uploads. Copies made to send don't count.
 MAX_TOTAL = 4_000_000_000
 MAX_FILES = 128
 CHUNK = 16 * 1024
@@ -33,6 +35,65 @@ FREE_SPACE_MARGIN = 256 * 1024 * 1024
 _NONCE = 12
 _TAG = 16
 RECORD = _NONCE + CHUNK + _TAG
+
+
+class FileTarget(NamedTuple):
+    """A file a phone may read: found below ``root``, which was checked, without links."""
+
+    root: Path
+    path: Path
+    # The root folder's device and inode when it was shared, or None when not recorded.
+    identity: list[int] | None = None
+    # The name the phone shows, when it isn't the file's own.
+    name: str | None = None
+
+
+def open_scoped(root: Path, path: Path, expected_identity: list[int] | None = None) -> int:
+    """A read-only descriptor of the regular file ``path`` below ``root``.
+
+    Rejects symlinks in every relative component and keeps folder descriptors open
+    through the lookup, so a rename can't redirect it. Raises ValueError or OSError for
+    anything that isn't a regular file below ``root``.
+    """
+    if (
+        not hasattr(os, "O_NOFOLLOW")
+        or not hasattr(os, "O_DIRECTORY")
+        or os.open not in os.supports_dir_fd
+    ):
+        raise PairingError("scoped_file_snapshot_unsupported_platform")
+    relative = path.absolute().relative_to(root.resolve(strict=True))
+    if not relative.parts or ".." in relative.parts:
+        raise ValueError()
+    descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        metadata = os.fstat(descriptor)
+        if expected_identity is not None and expected_identity != [
+            metadata.st_dev,
+            metadata.st_ino,
+        ]:
+            raise ValueError()
+    except BaseException:
+        os.close(descriptor)
+        raise
+    # Takes ownership of the root descriptor and closes it on a refusal.
+    descriptor = open_folder_below(descriptor, relative.parts[:-1])
+    try:
+        # A FIFO must not block open before fstat can reject it. Regular
+        # files ignore O_NONBLOCK; descriptor checks still prevent races.
+        source = os.open(
+            relative.parts[-1],
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=descriptor,
+        )
+    finally:
+        os.close(descriptor)
+    try:
+        if not stat.S_ISREG(os.fstat(source).st_mode):
+            raise ValueError()
+    except BaseException:
+        os.close(source)
+        raise
+    return source
 
 
 def stored_size(size: int) -> int:
@@ -59,6 +120,10 @@ class DeviceFiles:
         if "chunked" not in columns:
             registry.db.execute(
                 "ALTER TABLE device_files ADD COLUMN chunked INTEGER NOT NULL DEFAULT 0"
+            )
+        if "sending" not in columns:
+            registry.db.execute(
+                "ALTER TABLE device_files ADD COLUMN sending INTEGER NOT NULL DEFAULT 0"
             )
         with registry.transaction():
             self._migrate()
@@ -211,12 +276,15 @@ class DeviceFiles:
 
     # Transfers -----------------------------------------------------------------
 
-    def _reserve(self, size: int) -> None:
+    def _reserve(self, size: int, *, sending: bool = False) -> None:
+        """Refuse a file there is no room for; only uploads also count against a quota."""
         db = self.registry.db
-        total = db.execute("SELECT COALESCE(SUM(size),0) FROM device_files").fetchone()[0]
-        count = db.execute("SELECT COUNT(*) FROM device_files").fetchone()[0]
-        if count >= MAX_FILES or total + size > MAX_TOTAL:
-            raise PairingError("file_quota")
+        if not sending:
+            count, total = db.execute(
+                "SELECT COUNT(*),COALESCE(SUM(size),0) FROM device_files WHERE sending=0"
+            ).fetchone()
+            if count >= MAX_FILES or total + size > MAX_TOTAL:
+                raise PairingError("file_quota")
         if self._free() < stored_size(size) + FREE_SPACE_MARGIN:
             raise PairingError("file_disk_full")
 
@@ -241,7 +309,7 @@ class DeviceFiles:
             raise PairingError("file_offer_bounds")
         self._reserve(offer["size"])
         self.registry.db.execute(
-            "INSERT INTO device_files VALUES (?,?,?,?,?,?,?,0,NULL,1)",
+            "INSERT INTO device_files VALUES (?,?,?,?,?,?,?,0,NULL,1,0)",
             (
                 peer,
                 identifier,
@@ -426,55 +494,26 @@ class DeviceFiles:
         *,
         limit: int = MAX_FILE,
         name: str | None = None,
+        identifier: str | None = None,
     ) -> dict[str, Any]:
-        """Offer a copy of ``path`` under ``root``; ``name`` replaces its file name in the offer."""
-        # Reject symlinks in every relative component and keep directory descriptors
-        # open through the read, so a rename cannot redirect a later path lookup.
-        if (
-            not hasattr(os, "O_NOFOLLOW")
-            or not hasattr(os, "O_DIRECTORY")
-            or os.open not in os.supports_dir_fd
-        ):
-            raise PairingError("scoped_file_snapshot_unsupported_platform")
-        identifier = str(uuid4())
+        """Offer a copy of ``path`` under ``root``; ``name`` replaces its file name in the offer.
+
+        ``identifier`` is the ID of an offer the phone already has.
+        """
+        identifier = identifier or str(uuid4())
         copying = False
         try:
-            relative = path.absolute().relative_to(root.resolve(strict=True))
-            if not relative.parts or ".." in relative.parts:
-                raise ValueError()
-            descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            source = open_scoped(root, path, expected_identity)
             try:
-                metadata = os.fstat(descriptor)
-                if expected_identity is not None and expected_identity != [
-                    metadata.st_dev,
-                    metadata.st_ino,
-                ]:
+                info = os.fstat(source)
+                if info.st_size > limit:
                     raise ValueError()
-            except BaseException:
-                os.close(descriptor)
-                raise
-            # Takes ownership of the root descriptor and closes it on a refusal.
-            descriptor = open_folder_below(descriptor, relative.parts[:-1])
-            try:
-                # A FIFO must not block open before fstat can reject it. Regular
-                # files ignore O_NONBLOCK; descriptor checks still prevent races.
-                source = os.open(
-                    relative.parts[-1],
-                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                    dir_fd=descriptor,
-                )
-                try:
-                    info = os.fstat(source)
-                    if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
-                        raise ValueError()
-                    self._expire()
-                    self._reserve(info.st_size)
-                    copying = True
-                    size, digest = self._copy(peer, identifier, source, info.st_size)
-                finally:
-                    os.close(source)
+                self._expire()
+                self._reserve(info.st_size, sending=True)
+                copying = True
+                size, digest = self._copy(peer, identifier, source, info.st_size)
             finally:
-                os.close(descriptor)
+                os.close(source)
         except (OSError, ValueError, NotImplementedError):
             if copying:
                 self._unlink(peer, identifier)
@@ -493,7 +532,7 @@ class DeviceFiles:
         }
         raw = json.dumps(offer, sort_keys=True).encode()
         self.registry.db.execute(
-            "INSERT INTO device_files VALUES (?,?,?,?,?,?,'available',?,NULL,1)",
+            "INSERT INTO device_files VALUES (?,?,?,?,?,?,'available',?,NULL,1,1)",
             (
                 peer,
                 identifier,

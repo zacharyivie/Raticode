@@ -57,10 +57,13 @@ def assert_same_words(store: RemHomeStore) -> None:
         threads = [row[0] for row in db.execute("SELECT DISTINCT thread FROM thread_messages")]
         for search in SEARCHES:
             words = rem_home_recall.search_words(search)
-            found = recall_store.words_found(db, words)
-            for thread in threads:
-                expected = old_found(db, thread, words)
-                assert found.get(thread, (0,) * len(words)) == expected, (search, thread)
+            # Each word alone, then all together: the first word a thread holds is found.
+            for asked in [*([word] for word in words), words]:
+                found = recall_store.first_found(db, asked)
+                for thread in threads:
+                    hits = old_found(db, thread, asked)
+                    expected = hits.index(1) if any(hits) else -1
+                    assert found.get(thread, -1) == expected, (asked, thread)
 
 
 def rankings(store: RemHomeStore, config: dict[str, Any] | None = None) -> list[Any]:
@@ -144,7 +147,7 @@ def test_a_message_that_is_not_json_falls_back_to_the_old_query_for_its_thread(
             "INSERT INTO thread_messages(thread,id,body) VALUES(?,?,?)",
             (run["thread_id"], "broken", "not json"),
         )
-        found = recall_store.words_found(db, ["youtube"])
+        found = recall_store.first_found(db, ["youtube"])
     assert found[run["thread_id"]] is None
     # The old query can't parse that thread either: recall fails as it did before.
     with pytest.raises(sqlite3.OperationalError):

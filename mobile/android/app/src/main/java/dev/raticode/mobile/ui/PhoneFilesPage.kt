@@ -101,7 +101,7 @@ internal fun PhoneFilesPage(source: PhoneFileSource, onBack: (() -> Unit)?, plac
         val opened = produceState<OpenedFile>(OpenedFile.Loading, folder, shownFile) {
             value = runCatching { source.open(folder, entry) }.getOrElse { OpenedFile.Problem(openName, "This file couldn't be read.") }
         }.value
-        DisposableEffect(opened) { onDispose { (opened as? OpenedFile.Ready)?.bytes?.fill(0) } }
+        DisposableEffect(opened) { onDispose { (opened as? OpenedFile.Ready)?.drop() } }
         OpenedFileView(opened, listOf(treeName, *trail.map(::crumbName).toTypedArray()).joinToString(" › ") + " · On this phone",
             onClose = { openId = null }, edgeToEdge = false, backLabel = "Back", onOpenElsewhere = {
                 val intent = Intent(Intent.ACTION_VIEW).setDataAndType(source.uri(folder, entry), openMime.ifBlank { "*/*" })

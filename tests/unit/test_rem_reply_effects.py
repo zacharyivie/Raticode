@@ -17,6 +17,7 @@ class FakeStore:
     """The store calls ReplyEffects makes, recorded instead of written."""
 
     interrupted_review = staticmethod(RemHomeStore.interrupted_review)
+    work_before_run = staticmethod(RemHomeStore.work_before_run)
 
     def __init__(self, latest: str | None = None) -> None:
         self.latest = latest
@@ -28,7 +29,7 @@ class FakeStore:
 
     def add_task(self, db: Any, recipe: Recipe, context: Any = None) -> dict[str, Any]:
         self.added.append(recipe)
-        return {"id": f"created-{len(self.added) - 1}", "title": recipe.title}
+        return {"id": f"created-{len(self.added) - 1}", "title": recipe.title, "type": recipe.type}
 
     def starts_now(self, recipe: Recipe) -> bool:
         return False

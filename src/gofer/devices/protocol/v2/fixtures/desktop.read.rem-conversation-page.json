@@ -1,0 +1,15 @@
+{
+  "version": 2,
+  "thread_id": null,
+  "request_id": "00000000-0000-4000-8000-000000000891",
+  "id": "10000000-0000-4000-8000-000000000891",
+  "sequence": 891,
+  "type": "desktop.read",
+  "payload": {
+    "op": "rem.history",
+    "params": {
+      "root_id": "rem-msg-0007",
+      "before": "rem-msg-0042"
+    }
+  }
+}

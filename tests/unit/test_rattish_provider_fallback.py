@@ -241,7 +241,12 @@ def test_steps_without_a_fallback_compile_an_empty_list(tmp_path: Path) -> None:
         ("Failed to authenticate: OAuth session expired", 1, "signed_out"),
         ("This login reached its time limit and cannot be renewed.", 1, "signed_out"),
         ("Your login has expired", 1, "signed_out"),
+        ("API Error: 429.", 1, "rate_limit"),
+        ("HTTP 529", 1, "overloaded"),
         ("sh: claude: command not found", 127, "not_installed"),
+        # A version number is no HTTP status.
+        ("Model 'x' is not available. Raticode used version 2.1.429", 1, None),
+        ("Claude Code 2.1.529 at /usr/bin/claude, node 401.2.3", 1, None),
         ("The tests failed: 3 assertions did not hold.", 1, None),
         ("Error: could not parse the configuration file", 2, None),
         ("", 1, None),

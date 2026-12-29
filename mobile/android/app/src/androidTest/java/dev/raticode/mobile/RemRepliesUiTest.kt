@@ -200,6 +200,36 @@ class RemRepliesUiTest {
         shot("phone-hide-replies-closed")
     }
 
+    /** A running task's @You messages sit in the replies of the message that started it; a question it waits on shows meanwhile. */
+    @Test fun aRunningTasksQuestionShowsUnderTheMessageThatStartedIt() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
+        lateinit var client: LiveClient
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = TestClients.make(app) }
+        val now = OffsetDateTime.now().toString()
+        val work = RemWork("t1", "run-1", "", "Fix the login", state = "executing")
+        val ask = RemMessage("ask", "user", "Fix the login page", now, null, "",
+            replies = RemReplies(3, listOf("card", "update", "question"), listOf(RemGroupTask(work, "card"))))
+        val messages = listOf(ask, RemMessage("card", "rem", "Started Fix the login.", now, work, "", replyRoot = "ask"),
+            RemMessage("update", "rem", "@You · Fix the login\nThe login page builds again.", now, null, "", replyRoot = "ask"),
+            RemMessage("question", "rem", "@You · Fix the login\nWhich branch should this land on? I recommend dev.", now, null, "", replyRoot = "ask", openQuestion = true))
+        compose.setContent {
+            RaticodeTheme {
+                Surface(color = MaterialTheme.colorScheme.background) {
+                    RemConversation(client, RemHome("idle", "", "", 0, messages, emptyList(), replies = true, replyGroups = true),
+                        onTask = {}, onThread = {}, onSuggest = {}, onReply = {})
+                }
+            }
+        }
+        compose.onNodeWithText("Which branch should this land on?", substring = true).assertIsDisplayed()
+        compose.onAllNodesWithTag("remGroupReply").assertCountEquals(1)
+        compose.onAllNodesWithText("The login page builds again.", substring = true).assertCountEquals(0)
+        Screenshots.take("raticode-you-question-closed.png")
+        compose.onNodeWithTag("remRepliesToggle").performClick()
+        compose.onAllNodesWithText("Which branch should this land on?", substring = true).assertCountEquals(1)
+        compose.onNodeWithTag("remMessages").performScrollToNode(hasText("The login page builds again.", substring = true))
+        Screenshots.take("raticode-you-question-open.png")
+    }
+
     /**
      * A conversation whose replies carry 12 tasks lists the 3 heard from most recently under its first message, as short
      * rows, and "9 more tasks", which opens the conversation; of its 12 files only those 3 tasks' show, as chips, then

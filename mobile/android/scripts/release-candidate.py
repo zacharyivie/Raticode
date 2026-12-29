@@ -539,28 +539,68 @@ def osv_query(queries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return results
 
 
+def runtime_packages(inventory: bytes) -> list[tuple[str, str]]:
+    """Query each Maven coordinate once, retaining different versions across builds."""
+    data = json.loads(inventory)
+    packages = []
+    for key in ("releaseRuntime", "playRuntime"):
+        entries = data.get(key)
+        require(isinstance(entries, list) and entries, f"Missing {key} dependency inventory")
+        for entry in entries:
+            fields = ("group", "name", "version")
+            require(
+                isinstance(entry, dict)
+                and all(isinstance(entry.get(k), str) and entry[k].strip() for k in fields),
+                f"Incomplete {key} dependency",
+            )
+            packages.append((f"{entry['group']}:{entry['name']}", entry["version"]))
+    return list(dict.fromkeys(packages))
+
+
+def osv_advisories(batch: list[tuple[str, str]]) -> list[set[str]]:
+    """OSV paginates individual queries. Only unfinished packages stay in the next request."""
+    ids: list[set[str]] = [set() for _ in batch]
+    pending = {
+        i: {"package": {"ecosystem": "Maven", "name": name}, "version": version}
+        for i, (name, version) in enumerate(batch)
+    }
+    seen: set[tuple[int, str]] = set()
+    while pending:
+        answer = osv_query(list(pending.values()))
+        require(isinstance(answer, list) and len(answer) == len(pending),
+                "OSV returned an incomplete answer")
+        more = {}
+        for (i, query), result in zip(pending.items(), answer, strict=True):
+            require(isinstance(result, dict) and "error" not in result, "Invalid OSV result")
+            vulns = result.get("vulns", [])
+            token = result.get("next_page_token", "")
+            require(isinstance(vulns, list) and isinstance(token, str), "Invalid OSV result")
+            ids[i].update(v["id"] for v in vulns)
+            if token:
+                require((i, token) not in seen, "OSV repeated a page token")
+                seen.add((i, token))
+                more[i] = {**query, "page_token": token}
+        pending = more
+    return ids
+
+
 def audit(inventory_path: Path, output: Path) -> dict[str, Any]:
     """Look up every shipped dependency in OSV. Unreviewed advisories fail the candidate."""
-    inventory = json.loads(inventory_path.read_text(encoding="utf8"))
-    packages = inventory.get("releaseRuntime") or []
-    require(packages, "The dependency inventory lists no release runtime dependencies")
+    report_path = output / "dependency-audit.json"
+    report_path.unlink(missing_ok=True)
+    inventory = inventory_path.read_bytes()
+    packages = runtime_packages(inventory)
     accepted = policy().get("accepted_advisories", {})
-    results: list[dict[str, Any]] = []
+    results = []
     for start in range(0, len(packages), 500):
-        batch = packages[start:start + 500]
-        answer = osv_query([
-            {"package": {"ecosystem": "Maven", "name": f"{p['group']}:{p['name']}"}, "version": p["version"]}
-            for p in batch
-        ])
-        require(len(answer) == len(batch), "OSV returned an incomplete answer")
-        results.extend(answer)
+        results.extend(osv_advisories(packages[start:start + 500]))
     findings = []
-    for package, result in zip(packages, results, strict=True):
-        ids = sorted({v["id"] for v in result.get("vulns", [])})
+    for (name, version), result in zip(packages, results, strict=True):
+        ids = sorted(result)
         if ids:
             findings.append({
-                "package": f"{package['group']}:{package['name']}",
-                "version": package["version"],
+                "package": name,
+                "version": version,
                 "advisories": ids,
                 "unreviewed": [i for i in ids if i not in accepted],
             })
@@ -568,14 +608,15 @@ def audit(inventory_path: Path, output: Path) -> dict[str, Any]:
     report = {
         "status": "failed" if blocking else "passed",
         "source": OSV_BATCH,
-        "scope": "releaseRuntimeClasspath",
+        "scope": ["releaseRuntimeClasspath", "playRuntimeClasspath"],
+        "inventory_sha256": hashlib.sha256(inventory).hexdigest(),
         "checked": len(packages),
         "checked_at": datetime.now(UTC).isoformat(),
         "findings": findings,
     }
     output.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(inventory_path, output / "dependency-inventory.json")
-    (output / "dependency-audit.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    (output / "dependency-inventory.json").write_bytes(inventory)
+    report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     require(
         not blocking,
         "Unreviewed advisories: "
@@ -780,9 +821,15 @@ def verify_group(folder: Path, group: str, version: str, code: int, signed: bool
     )
     if group == "audit-evidence":
         report = json.loads((folder / "dependency-audit.json").read_text())
+        inventory = (folder / "dependency-inventory.json").read_bytes()
         require(
-            report.get("status") == "passed" and report.get("checked", 0) > 0
-            and not any(f.get("unreviewed") for f in report.get("findings", [])),
+            report.get("inventory_sha256") == hashlib.sha256(inventory).hexdigest()
+            and report.get("checked") == len(runtime_packages(inventory)),
+            "audit-evidence: dependency audit does not match the inventory",
+        )
+        require(
+            report.get("status") == "passed"
+            and not any(f["unreviewed"] for f in report["findings"]),
             "audit-evidence: dependency audit did not pass",
         )
         return

@@ -35,7 +35,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.testTag
@@ -51,6 +53,7 @@ import dev.raticode.mobile.live.MediaPreview
 import dev.raticode.mobile.live.RemAttachments
 import dev.raticode.mobile.live.RemFile
 import dev.raticode.mobile.live.RemLinkedFile
+import dev.raticode.mobile.live.RemMessage
 import dev.raticode.mobile.live.UploadQueue
 
 /** A picture of a message this phone holds, as the message's picture set shows it. [key] names its tile. */
@@ -91,9 +94,9 @@ internal fun MessageAttachments(files: List<RemFile>, messageId: String? = null)
 /**
  * Files a Rem message or a worker's reply links to, grouped like attachments. Linked pictures download by themselves
  * through the same checks as a tapped link, so they show as thumbnails and open as one set; other files, and pictures
- * the computer won't send, open the usual sheet when tapped. [compact], as Rem's conversations show files, lists them
- * as small chips that fetch nothing until tapped, with Show previews to see them as tiles and Hide previews to fold
- * them back.
+ * the computer won't send, open the usual sheet when tapped. A desktop that streams files sends a thumbnail of every
+ * one, so they show as tiles at once. With an older desktop [compact], as Rem's conversations show files, lists them as
+ * small chips that fetch nothing until tapped. Show previews and Hide previews switch between the two.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -109,10 +112,13 @@ internal fun LinkedFileTiles(files: List<RemLinkedFile>, source: LinkSource?, co
     }
     var viewing by remember(files) { mutableStateOf<String?>(null) }
     val openLink = { file: RemLinkedFile -> if (source != null) links?.open(file.link, source) }
-    var previews by rememberSaveable(files.map { it.link.destination }) { mutableStateOf(false) }
-    // Previews show more than a chip only for pictures and videos.
+    val thumbnails = host?.thumbnails?.invoke() == true
+    var chosen by rememberSaveable(files.map { it.link.destination }) { mutableStateOf<Boolean?>(null) }
+    // Thumbnails need no download, so they show at once where the desktop sends them.
+    val previews = chosen ?: thumbnails
+    // Without them, previews show more than a chip only for pictures and videos.
     val toggle: @Composable () -> Unit = {
-        if (compact && groups.pictures.isNotEmpty()) TextButton(onClick = { previews = !previews }, contentPadding = PaddingValues(horizontal = 8.dp),
+        if (compact && (thumbnails || groups.pictures.isNotEmpty())) TextButton(onClick = { chosen = !previews }, contentPadding = PaddingValues(horizontal = 8.dp),
             modifier = Modifier.heightIn(min = 40.dp).testTag("remFilePreviews").semantics { stateDescription = if (previews) "Expanded" else "Collapsed" }) {
             Icon(if (previews) ThreadIcons.ChevronUp else ThreadIcons.Image, null, Modifier.size(14.dp))
             Spacer(Modifier.width(4.dp))
@@ -134,15 +140,14 @@ internal fun LinkedFileTiles(files: List<RemLinkedFile>, source: LinkSource?, co
         if (groups.pictures.isNotEmpty()) FlowRow(Modifier.testTag("attachmentGrid"), horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)) {
             groups.pictures.forEach { file ->
-                LinkedPictureTile(host, file, local(file), source) {
+                LinkedTile(host, file, local(file), source, grid = true) {
                     if (pictures.any { it.key == file.link.destination }) viewing = file.link.destination else openLink(file)
                 }
             }
         }
         if (groups.rows.isNotEmpty()) Column(Modifier.width(IntrinsicSize.Max), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             groups.rows.forEach { file ->
-                AttachmentTileView(file.name, file.size, null, FileKinds.previewMode(file.name), sending = false, missing = false,
-                    onOpen = { openLink(file) }, wide = true)
+                LinkedTile(host, file, local(file), source, grid = false) { openLink(file) }
             }
         }
         toggle()
@@ -166,22 +171,28 @@ private fun LinkedFileChip(file: RemLinkedFile, onOpen: () -> Unit) {
     }
 }
 
-/** A linked picture or video in the grid: fetched without a tap where the computer allows it, then its thumbnail. */
+/**
+ * A linked file: a picture or video in the [grid], or a row for another file. It is fetched without a tap where the
+ * computer allows it, then shows its thumbnail. A row waits for a tap on a desktop that sends no thumbnails.
+ */
 @Composable
-private fun LinkedPictureTile(host: AttachmentHost?, file: RemLinkedFile, local: LiveClient.LiveFile?, source: LinkSource?, onOpen: () -> Unit) {
-    val canFetch = host?.canFetchLinks?.invoke() == true
+private fun LinkedTile(host: AttachmentHost?, file: RemLinkedFile, local: LiveClient.LiveFile?, source: LinkSource?, grid: Boolean, onOpen: () -> Unit) {
+    val thumbnails = host?.thumbnails?.invoke() == true
+    val canFetch = host?.canFetchLinks?.invoke() == true && (grid || thumbnails)
     val refused = host?.linkRefusals?.invoke().orEmpty().contains(ChatLinks.KEY + file.link.destination)
-    LaunchedEffect(file.link.destination, canFetch, source) { if (canFetch && source != null && local == null) host?.fetchLink?.invoke(file.link, source, file.size) }
+    // With thumbnails, also while offline: the phone may have the file's picture from before.
+    LaunchedEffect(file.link.destination, canFetch, thumbnails, source) { if ((canFetch || thumbnails) && source != null && local == null) host?.fetchLink?.invoke(file.link, source, file.size) }
     val held = local != null && FileTransfers.holds(local.direction, local.state)
-    val preview = if (held) host?.previews?.invoke()?.get(local!!.id) else null
-    LaunchedEffect(local?.id, held, preview == null) { if (held && preview == null) host?.requestPreview?.invoke(local!!.id) }
+    val drawn = held && (grid || local?.streamed == true)
+    val preview = if (drawn) host?.previews?.invoke()?.get(local!!.id) else null
+    LaunchedEffect(local?.id, drawn, preview == null) { if (drawn && preview == null) host?.requestPreview?.invoke(local!!.id) }
     val poster = (preview as? MediaPreview.Ready)?.poster
     val bitmap = remember(poster) { poster?.asImageBitmap() }
     val downloading = local != null && local.state in setOf("offered", "receiving")
-    val asking = canFetch && source != null && local == null && !refused && file.size <= FileTransfers.MAX_FILE
-    AttachmentTileView(file.name, file.size, bitmap, FileKinds.previewMode(file.name), sending = downloading || asking, missing = false,
+    val asking = canFetch && source != null && local == null && !refused && (thumbnails || file.size <= FileTransfers.MAX_FILE)
+    AttachmentTileView(file.name, file.size, bitmap, FileKinds.previewMode(file.name), sending = downloading || grid && asking, missing = false,
         onOpen = onOpen, progress = local?.takeIf { downloading }?.let { UploadQueue.progress(it.state, it.bytes, it.size) },
-        downloading = downloading, grid = true)
+        downloading = downloading, grid = grid, wide = !grid)
 }
 
 /** The full-screen pictures of one message, opened at [key]'s picture, with Open for the picture shown. */
@@ -194,5 +205,23 @@ private fun PictureSetViewer(host: AttachmentHost, pictures: List<SetPicture>, k
         poster = { index -> (host.previews()[pictures[index].fileId] as? MediaPreview.Ready)?.poster },
         load = { index, done -> host.openImage(pictures[index].fileId, done) }) { index ->
         TextButton(onClick = { onClose(); host.open(pictures[index].fileId, pictures[index].name) }, colors = ViewerButton) { Text("Open in another app") }
+    }
+}
+
+/** Messages beyond each edge of the screen whose thumbnails load, so they are there when they scroll into view. */
+private const val NEARBY = 6
+
+/** Loads the thumbnails of the messages on screen and [NEARBY] either way, as [list] scrolls. [message] is a row's message. */
+@androidx.annotation.RequiresApi(29)
+@Composable
+internal fun NearbyThumbnails(client: LiveClient, list: androidx.compose.foundation.lazy.LazyListState, message: (Int) -> RemMessage?) {
+    val at by rememberUpdatedState(message)
+    if (client.fileStreams && client.connected) LaunchedEffect(list) {
+        snapshotFlow {
+            val shown = list.layoutInfo.visibleItemsInfo
+            // The rows on screen first, then outward, so what is being read comes first.
+            val first = shown.firstOrNull()?.index ?: 0; val last = shown.lastOrNull()?.index ?: -1
+            ((1..NEARBY).flatMap { listOf(last + it, first - it) }.reversed() + (first..last)).mapNotNull(at)
+        }.collect { messages -> messages.forEach(client::showSoon) }
     }
 }

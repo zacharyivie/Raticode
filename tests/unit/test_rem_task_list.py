@@ -9,9 +9,10 @@ from typing import Any
 
 import pytest
 
+from gofer.ui import rem_task_list
 from gofer.ui.rem_home_store import RemHomeStore
 from gofer.ui.rem_self_work_windows import SCHEDULE_KEY
-from gofer.ui.rem_task_list import CLOCK_LABELS_FOR, TaskList, next_due
+from gofer.ui.rem_task_list import CLOCK_LABELS_FOR, VERSIONS_KEPT, TaskList, digest, next_due
 from tests.unit.test_rem_home_api import api  # noqa: F401 - the shared API fixture
 
 TASKS = 300
@@ -195,6 +196,98 @@ def test_tickets_and_objectives_change_the_version_without_building_tasks(
     assert len(built) == 1
 
 
+def test_a_poll_with_changes_sends_only_the_tasks_that_changed(api):  # noqa: F811
+    request, service = api
+    store = service.store
+    with store.connect() as db:
+        for number in range(40):
+            store.put(
+                db,
+                "tasks",
+                {"id": f"t{number}", "title": f"Task {number}", "schedule": {"kind": "daily"}},
+            )
+    for number in range(40):
+        _put_run(store, f"t{number}", 1)
+
+    def poll(known: str) -> dict[str, Any]:
+        headers = {"X-Gofer-Known": known} if known else {}
+        answer: dict[str, Any] = request("GET", "/api/rem/tasks?changes=1", headers=headers).json()
+        return answer
+
+    def applied(held: list[dict[str, Any]], answer: dict[str, Any]) -> list[dict[str, Any]]:
+        by_id = {task["id"]: task for task in [*held, *answer["changed"]]}
+        return [by_id[identity] for identity in answer["order"]]
+
+    first = poll("")
+    assert len(first["tasks"]) == 40 and "changed" not in first, "nothing held: the whole list"
+    assert poll(first["version"]) == {"unchanged": True, "version": first["version"]}
+
+    # A run's progress sends its task alone, and applying it gives the whole list.
+    _put_run(store, "t7", 2, state="executing", phase_label="Running checks")
+    second = poll(first["version"])
+    assert "tasks" not in second and second["base"] == first["version"]
+    assert [task["id"] for task in second["changed"]] == ["t7"]
+    assert second["changed"][0]["active_run"]["phase_label"] == "Running checks"
+    whole = request("GET", "/api/rem/tasks").json()
+    assert applied(first["tasks"], second) == whole["tasks"]
+    assert second["version"] == whole["version"]
+    assert {key: second[key] for key in ("tickets", "objectives", "archived")} == {
+        key: whole[key] for key in ("tickets", "objectives", "archived")
+    }
+    assert len(json.dumps(second)) < len(json.dumps(whole)) / 5
+
+    # A client some versions behind gets everything since then: an edit, a new task and a
+    # deleted one.
+    with store.connect() as db:
+        store.put(db, "tasks", {**store.get(db, "tasks", "t3"), "title": "Renamed"})
+        store.put(db, "tasks", {"id": "new", "title": "New", "schedule": {"kind": "daily"}})
+        db.execute("DELETE FROM runs WHERE task='t5'")
+        db.execute("DELETE FROM tasks WHERE id='t5'")
+    third = poll(first["version"])
+    assert {task["id"] for task in third["changed"]} == {"t3", "t7", "new"}
+    assert "t5" not in third["order"]
+    assert applied(first["tasks"], third) == request("GET", "/api/rem/tasks").json()["tasks"]
+
+    # A version the backend doesn't know, as after it restarts, gets the whole list; so does a
+    # client that doesn't ask for changes.
+    assert "tasks" in poll("gone")
+    plain = request("GET", "/api/rem/tasks", headers={"X-Gofer-Known": first["version"]}).json()
+    assert "tasks" in plain and "changed" not in plain
+
+
+def test_a_change_digests_and_resolves_only_what_moved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    store = RemHomeStore(tmp_path)
+    with store.connect() as db:
+        for number in range(30):
+            store.put(db, "tasks", {"id": f"t{number}", "title": f"Task {number}"})
+    board = _Board()
+    listed = TaskList(store, board, lambda: {"revision": 0})
+    _, version = listed.view()
+    digested: list[Any] = []
+
+    def counted(value: Any) -> str:
+        digested.append(value)
+        return digest(value)
+
+    monkeypatch.setattr(rem_task_list, "digest", counted)
+    with store.connect() as db:
+        store.put(db, "tasks", {**store.get(db, "tasks", "t4"), "title": "Renamed"})
+    changes = listed.changes(version)
+    assert changes is not None and [task["id"] for task in changes["changed"]] == ["t4"]
+    # The changed task and the list's own version, whose tasks are digests already.
+    assert len(digested) == 2 and digested[0]["id"] == "t4"
+    assert board.resolved == 1, "the same tickets aren't read again"
+
+    # Only the newest versions are kept.
+    for number in range(VERSIONS_KEPT):
+        with store.connect() as db:
+            store.put(db, "tasks", {**store.get(db, "tasks", "t4"), "title": f"Edit {number}"})
+        listed.view()
+    assert listed.changes(version) is None
+
+
 def test_a_time_based_wait_coming_due_builds_the_list_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -262,7 +355,9 @@ def test_a_queued_run_past_its_wait_is_built_once_until_a_write(tmp_path: Path):
     assert again.tasks[0]["active_run"]["state"] == "executing"
 
 
-def _put_run(store: RemHomeStore, task: str, number: int, state: str = "succeeded") -> None:
+def _put_run(
+    store: RemHomeStore, task: str, number: int, state: str = "succeeded", **fields: Any
+) -> None:
     with store.connect() as db:
         store.put(
             db,
@@ -273,6 +368,7 @@ def _put_run(store: RemHomeStore, task: str, number: int, state: str = "succeede
                 "occurrence": f"{task}:{number}",
                 "state": state,
                 "created_at": f"2026-11-17T12:{number:02d}:00+00:00",
+                **fields,
             },
         )
 

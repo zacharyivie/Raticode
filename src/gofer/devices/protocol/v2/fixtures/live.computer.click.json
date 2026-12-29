@@ -1,0 +1,56 @@
+{
+  "version": 2,
+  "type": "live.computer",
+  "state": {
+    "supported": true,
+    "reason": "",
+    "active": true,
+    "label": "Rem",
+    "status": "Rem is waiting for your OK.",
+    "paused": false,
+    "steps": 3,
+    "approvals": [
+      {
+        "id": "a13",
+        "kind": "action",
+        "app": "Thunderbird",
+        "text": "Warning: This may send your data to someone else. Allow only if you intended this.",
+        "choices": [],
+        "click": "allow"
+      },
+      {
+        "id": "a14",
+        "kind": "question",
+        "app": "",
+        "text": "Auto mode lets Rem open apps, paste, send, delete and make purchases. Manual mode asks first.",
+        "choices": [
+          "Use Auto mode",
+          "Use Manual mode"
+        ],
+        "click": "any"
+      }
+    ],
+    "thread_id": "3f2e1d0c-b9a8-4776-8554-433221100fed",
+    "session": "voice-1734647000000",
+    "voice": "listening",
+    "voice_status": "Listening",
+    "voice_source": "phone",
+    "queue": [
+      {
+        "text": "Go to YouTube Music in Firefox",
+        "running": true
+      },
+      {
+        "text": "Turn the volume down",
+        "running": false
+      }
+    ],
+    "reply": "Opened YouTube Music.",
+    "failed": false,
+    "can_start": false,
+    "wake_word": "computer",
+    "phone_wake": false,
+    "preview": true,
+    "reply_number": 4
+  }
+}

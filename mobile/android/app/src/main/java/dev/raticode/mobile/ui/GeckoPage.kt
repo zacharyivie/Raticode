@@ -28,7 +28,6 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -43,7 +42,6 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import dev.raticode.mobile.browser.BrowserControlsMotion
 import dev.raticode.mobile.browser.BrowserMediaRules
 import dev.raticode.mobile.browser.BrowserRules
 import dev.raticode.mobile.browser.BrowserRuntime
@@ -65,7 +63,7 @@ import org.mozilla.geckoview.GeckoView
 @OptIn(ExperimentalMaterial3Api::class)
 @RequiresApi(29)
 @Composable
-internal fun GeckoPage(client: LiveClient, chromium: BrowserRuntime, onBack: (() -> Unit)?, revealControls: Int = 0, onAskRem: (String) -> Unit) {
+internal fun GeckoPage(client: LiveClient, chromium: BrowserRuntime, onBack: (() -> Unit)?, onAskRem: (String) -> Unit) {
     val context = LocalContext.current
     val gecko = remember { GeckoBrowser.get(context) }
     val page = gecko.page
@@ -112,20 +110,12 @@ internal fun GeckoPage(client: LiveClient, chromium: BrowserRuntime, onBack: (()
     val activity = context.findActivity()
     DisposableEffect(gecko) { onDispose { if (activity?.isChangingConfigurations != true) gecko.exitFullscreen() } }
 
-    val controls = remember { BrowserControlsState() }
-    DisposableEffect(gecko) {
-        gecko.scrollListener = controls::scrolledTo
-        onDispose { gecko.scrollListener = null }
-    }
-    val controlsOpen = browserControlsOpen(controls, revealRequests = revealControls, tab = gecko.active, loading = page.loading,
-        held = editing || finding || sheet != null || gecko.menu != null || gecko.popup != null || gecko.asks.isNotEmpty() || page.url == BrowserRules.HOME)
-    val forwardFits = BrowserControlsMotion.forwardFits(LocalConfiguration.current.screenWidthDp, onBack != null)
+    val forwardFits = BrowserRules.forwardFits(LocalConfiguration.current.screenWidthDp, onBack != null)
 
-    // The keyboard, Raticode's bar or the phone turning resizes the whole browser; the controls folding doesn't.
-    Box(Modifier.fillMaxSize().onSizeChanged { controls.resized() }.testTag("geckoPage")) {
+    Box(Modifier.fillMaxSize().testTag("geckoPage")) {
         Column(Modifier.fillMaxSize()) {
             if (!gecko.fullscreen) {
-                BrowserToolbar(controls, controlsOpen, "gecko", page.url, gecko.saved.settings.desktopSites, page.loading, page.progress, page.canBack, page.canForward,
+                BrowserToolbar("gecko", page.url, gecko.saved.settings.desktopSites, page.loading, page.progress, page.canBack, page.canForward,
                     canReload = page.url != BrowserRules.HOME, tabCount = allTabs(chromium, gecko, BrowserTabs.GECKO).size, showForward = forwardFits, onPageBack = onBack, onEdit = ::startEditing,
                     onBack = { gecko.back() }, onForward = { gecko.forward() }, onStop = { gecko.stop() }, onReload = { gecko.reload() }, onTabs = { sheet = "tabs" }, onMenu = { sheet = "menu" },
                     privateTab = gecko.activeIsPrivate,

@@ -11,7 +11,7 @@
     "phone-only": "A phone screen's own data (overview cards, drafts, file explorer, media, developer log). Scripts use the filesystem and the commands above.",
     "source-control": "Source control. Use git directly; wrapping it would be a second git.",
     "browser": "Controls Raticode's browser tabs, which need a display.",
-    "computer-use": "RT Computer Use's approvals, Resume and Stop are the user's answers on the desktop's on-screen bar or the phone's remote, so no script, workflow or agent can approve what Rem does on the screen.",
+    "computer-use": "RT Computer Use's approvals, Resume, Continue and Stop are the user's answers on the desktop's on-screen bar, in Rem's chat or on the phone's remote, so no script, workflow or agent can approve what Rem does on the screen.",
     "window-settings": "App settings that the desktop window owns and applies. Most are UI preferences a script doesn't need.",
     "user-decision": "Your decision on a ticket: approve its plan, accept or send back its review, land its branch, request changes from its patch, or reopen it. Each one lets agents start work or changes your branches. The CLI doesn't offer these yet; decide in the ticket's sheet on the Kanban board.",
     "protocol-reply": "Sent by the desktop to a phone: a reply, snapshot, progress update or error for one of the phone's requests. Nothing to call.",
@@ -758,8 +758,14 @@
     "POST /api/rem/messages": {
       "cli": "rem say"
     },
+    "POST /api/rem/messages/*/claim-command": {
+      "excluded": "window-ui"
+    },
     "POST /api/rem/messages/*/route": {
       "cli": "rem send-to"
+    },
+    "POST /api/rem/messages/*/continue-computer": {
+      "excluded": "computer-use"
     },
     "POST /api/rem/messages/*/take-back": {
       "cli": "rem take-back"
@@ -1043,6 +1049,9 @@
     "PUT /api/rem/screenshot-review": {
       "cli": "rem screenshot-review set"
     },
+    "POST /api/computer/activity": {
+      "excluded": "computer-use"
+    },
     "POST /api/computer/phone-phrase": {
       "excluded": "window-ui"
     },
@@ -1240,6 +1249,9 @@
     },
     "rem.search": {
       "cli": "rem search"
+    },
+    "rem.computer_continue": {
+      "excluded": "computer-use"
     },
     "rem.send_to": {
       "cli": "rem send-to"
@@ -1713,6 +1725,9 @@
     },
     "gofer:read-text-file": {
       "excluded": "file-explorer"
+    },
+    "gofer:review-task-command": {
+      "excluded": "window-ui"
     },
     "gofer:rem-settings": {
       "excluded": "window-settings"

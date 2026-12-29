@@ -42,6 +42,62 @@ class ChatMarkdownLinksTest {
         assertEquals(listOf(ChatLink.Web("https://example.com/docs"), ChatLink.Web("https://example.org/x")), tapped.map { it.first })
     }
 
+    @Test fun aLabelThatNamesAnotherSiteShowsTheOneItOpens() {
+        assertEquals("https://bank.com (evil.example)", render("[https://bank.com](https://evil.example/login)").text)
+        assertEquals("Sign in at www.bank.com (evil.example) now", render("Sign in at [www.bank.com](https://evil.example) now").text)
+        assertEquals("bank.com (bank.com.evil.example)", render("[**bank**.com](https://bank.com.evil.example)").text)
+        // The same site, one of its own hosts, or words that name no site stay as written.
+        for (label in listOf("https://bank.com/help", "bank.com", "www.bank.com", "the bank's v0.8.0 help"))
+            assertEquals(label, render("[$label](https://help.bank.com/x)").text)
+        val text = render("[https://bank.com](https://evil.example/login)")
+        assertEquals(listOf("https://bank.com"), text.links().map { it.first })
+        tap(text, "https://bank.com")
+        assertEquals(listOf<ChatLink>(ChatLink.Web("https://evil.example/login")), tapped.map { it.first })
+    }
+
+    @Test fun charactersNobodySeesDontHideWhichSiteALabelNames() {
+        fun site(label: String, url: String = "https://evil.example/login") = dev.raticode.mobile.live.ChatLinks.otherSite(label, ChatLink.Web(url))
+        val hidden = (0x200B..0x200F) + (0x2060..0x2064) + (0x202A..0x202E) + (0x2066..0x2069) +
+            listOf(0xAD, 0x34F, 0x61C, 0x115F, 0x180E, 0x200A, 0x3164, 0xFE0F, 0xFEFF, 0xFFA0, 0xE0001, 0xE0100)
+        for (code in hidden) {
+            val c = String(Character.toChars(code))
+            for (label in listOf("https://bank$c.com", "https://bank.${c}com", "ba${c}nk$c.${c}com", "https:$c//bank.com"))
+                assertEquals("U+%04X in %s".format(code, label.replace(c, "_")), "evil.example", site(label))
+            // The site's own name stays plain, whatever is in it.
+            assertNull("U+%04X".format(code), site("https://evil$c.example"))
+        }
+        val zeroWidth = render("[https://bank\u200B.com](https://evil.example/login)").text
+        assertTrue(zeroWidth, zeroWidth.endsWith(" (evil.example)"))
+        assertTrue(render("[bank&#x2060;.com](https://evil.example)").text.endsWith(" (evil.example)"))
+        // Dots and letters that look like the plain ones are read as them.
+        for (label in listOf("bank\uFF0Ecom", "bank\u3002com", "bank\uFF61com", "bank\u2024com", "\uFF42\uFF41\uFF4E\uFF4B.com", "b\u0430nk.com"))
+            assertEquals(label, "evil.example", site(label))
+        assertNull(site("evil\uFF0Eexample"))
+    }
+
+    @Test fun aLabelThatNamesAnIpAddressOrAPlainHostCountsAsASite() {
+        assertEquals("http://192.168.1.1 (evil.example)", render("[http://192.168.1.1](https://evil.example)").text)
+        fun site(label: String, url: String = "https://evil.example/") = dev.raticode.mobile.live.ChatLinks.otherSite(label, ChatLink.Web(url))
+        for (label in listOf("192.168.1.1", "Router (10.0.0.1).", "192\u200B.168.1.1", "http://[2001:db8::1]/", "::1", "http://localhost:3000",
+            "http://3232235777", "https://bank.com@evil.example"))
+            assertEquals(label, "evil.example", site(label))
+        assertEquals("10.0.0.2", site("10.0.0.1", "http://10.0.0.2/"))
+        // The same address, or numbers that name none.
+        assertNull(site("http://192.168.1.1:8080/x", "http://192.168.1.1:8080/x"))
+        assertNull(site("http://[::1]:3000", "http://[::1]:3000/"))
+        assertNull(site("https://localhost", "https://localhost:8443/"))
+        for (label in listOf("version 0.8.0", "10:30:15", "999.1.1.1", "3.14", "(https://evil.example)", "https://evil.example."))
+            assertNull(label, site(label))
+    }
+
+    @Test fun textThatReordersWhatFollowsCantDisguiseAnAddress() {
+        // Drawn right to left, this reads "https://bank.com/moc.elpmaxe.live//:sptth".
+        val address = "https://evil.example.com/moc.knab//:sptth"
+        for (hidden in listOf("\u202E$address", "&#x202E;$address", "\u2067$address\u2069", "\u200F$address", "`\u202E$address`"))
+            assertEquals(hidden, address, render(hidden).text)
+        assertEquals("invoice fdp.exe", render("[invoice \u202Efdp.exe](<notes/a.md>)").text)
+    }
+
     @Test fun plainPathsAndAutolinksAreLinked() {
         val text = render("Reports: /home/doonk/reports/x.html and <https://example.com>")
         assertEquals(listOf("/home/doonk/reports/x.html", "https://example.com"), text.links().map { it.first })

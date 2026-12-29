@@ -57,9 +57,11 @@ class FileViewersTest {
         assertEquals("May hold passwords or keys · stays on your computer", entryDetail(ExplorerEntry(".env", "file", 5, time, true), now))
         assertEquals("Link · the phone doesn't follow links", entryDetail(ExplorerEntry("x", "link", null, time, false), now))
         assertEquals("Not a regular file", entryDetail(ExplorerEntry("fifo", "other", null, time, false), now))
-        // A big video can't come to the phone; a big log still shows its start.
-        assertEquals("45.0 MB · too large for the phone", entryDetail(ExplorerEntry("clip.mp4", "file", 45L * 1048576, time, false), now))
-        assertFalse(entryDetail(ExplorerEntry("big.log", "file", 45L * 1048576, time, false), now).contains("too large"))
+        // A computer that streams files opens one of any size; an older one can't send a big video, but shows a big log's start.
+        val clip = ExplorerEntry("clip.mp4", "file", 45L * 1048576, time, false)
+        assertTrue(entryDetail(clip, now, anySize = true).startsWith("45.0 MB · ") && !entryDetail(clip, now, anySize = true).contains("update"))
+        assertEquals("45.0 MB · update your computer to open", entryDetail(clip, now))
+        assertFalse(entryDetail(ExplorerEntry("big.log", "file", 45L * 1048576, time, false), now).contains("update"))
     }
 
     @Test fun svgIsPlacedInAPageThatFitsItToTheScreen() {

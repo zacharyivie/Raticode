@@ -49,7 +49,7 @@ class DeviceConnection(
                 put("initiator_topic", getString("pair_initiator_topic")); put("responder_topic", getString("pair_responder_topic"))
             }
             val encoded = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(invitation.bytes)
-            val next = JSONObject(state.toString()).put("pending_peer", pending).put("pending_invitation", encoded)
+            val next = JournalJson.copy(state).put("pending_peer", pending).put("pending_invitation", encoded)
             store.save(next); state.put("pending_peer", pending).put("pending_invitation", encoded)
         }
     }
@@ -166,7 +166,7 @@ class DeviceConnection(
         }
         require(saved.getString("initiator_topic") != saved.getString("responder_topic"))
         beforeReadyPersist?.invoke()
-        val next = JSONObject(state.toString()).put("peer", saved).apply { remove("pending_peer"); remove("pending_invitation") }
+        val next = JournalJson.copy(state).put("peer", saved).apply { remove("pending_peer"); remove("pending_invitation") }
         store.save(next)
         state.put("peer", saved); state.remove("pending_peer"); state.remove("pending_invitation")
         send(JSONObject().put("type", "session.ready_ack").put("device_id", state.getString("device_id")).put("trust_revision", record.getLong("trust_revision")))

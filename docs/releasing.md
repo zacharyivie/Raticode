@@ -27,7 +27,7 @@ signing, notarization, audit or dependency-install step.
 
 Raticode Mobile lives in `mobile/android` and has its own guide, `mobile/android/docs/releasing.md`.
 
-- A `stage` push prepares a desktop candidate unless every changed file is under `mobile/android/` or `website/`, or is a `.github/workflows/mobile-*.yml` file. It prepares a mobile candidate when phone files, the shared protocol or those workflows change. A change to both prepares both at the same commit.
+- A `stage` push prepares a desktop candidate unless every changed file is under `mobile/android/` or `website/`, or is a `.github/workflows/mobile-*.yml` file. It prepares a mobile candidate when phone files, the shared protocol, `scripts/device_tls_probe.py` or those workflows change. A change to both prepares both at the same commit.
 - `vX.Y.Z` tags publish the desktop and `mobile-vX.Y.Z` tags publish the phone app. Their versions are independent.
 - The desktop updater reads the repository's latest release, so desktop releases set `make_latest` to `true` and phone releases always set it to `false`. After publishing a phone release, confirm `/releases/latest` still names a `v*` tag.
 - Each app's "same files" check compares only that app. A fix to one app leaves the other app's candidate valid.
@@ -46,7 +46,8 @@ The public site in `website/` deploys to GitHub Pages from the **Website docs** 
   build, internal links and anchors, sitemap and robots.txt) and `npm run check:downloads`
   (every desktop download exists on the newest published desktop release, and the signed
   APK, its checksums and `apk-checks.json` exist on the phone release the site names, with
-  the signing certificate the site shows) both pass. Pull
+  the signing certificate the site shows) both pass. The download check also compares
+  the APK's size and SHA-256 on GitHub with the file recorded in `apk-checks.json`. Pull
   requests and `dev` pushes build and check the site but never deploy it, and neither
   does the weekly scheduled check.
 - **When it deploys.** On a push to `main` that changes `website/`, when **Publish
@@ -401,7 +402,7 @@ show its reason under Settings > Devices.
    `release-candidate.py versions` refuses a version without one. Bump the phone version in the same commit when the phone app
    ships with this release (see `mobile/android/docs/releasing.md`), and run `set-release`
    after it so the site names that version. The desktop candidate ignores a later
-   website-only push, and its same-files check would then refuse the tag. Push to `origin/stage`. Every stage push prepares the current package version, even if you
+   website-only push, and its same-files check would then refuse the tag. Push to `origin/stage`. Each qualifying stage push prepares the current package version, even if you
    are not ready to publish it. This costs native build time and, when enabled, signing service use.
 2. Wait for the whole **Prepare release candidate** run to finish successfully. Open
    the draft linked in **Stage exact files**' job summary. It is identified by the

@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Check, CheckCheck, ChevronDown, ListTree, MessageSquare, MessagesSquare, MoreVertical, Pin, Reply, Search, User, X } from "lucide-react";
 import { MessageAttachments } from "./ChatComposer.jsx";
+import EarlierReplies from "./EarlierReplies.jsx";
 import MarkdownContent from "./MarkdownContent.jsx";
 import { MessageGallery } from "./MessageGallery.jsx";
 import RemPicture from "./RemPicture.jsx";
 import SteadySpinner from "./SteadySpinner.jsx";
-import { RemMenu } from "./RemHomeParts.jsx";
+import { OutcomeGlyph, RemMenu } from "./RemHomeParts.jsx";
 import { ReplyFiles } from "./RemMedia.jsx";
 import { FoldableText } from "./RemRichParts.jsx";
 import { changeConversationThread, loadConversationThread, markConversationThreadsRead, openTaskSheet, renameConversationThread, searchConversationNames, setRemFilter, showRemMessage, useRemHome } from "../lib/remHomeStore.js";
@@ -21,8 +22,9 @@ import "./RemHome.css";
 // Reply under a message here, or at the end of a thread, puts the reply's quote in Rem's
 // message box in the main area and the cursor after it: the pane itself has no message box.
 function replyFromPane(message) {
-  showRemMessage(message.id);
-  replyToRemMessage(replyTarget(message));
+  const rootId = message.reply_root || message.id;
+  showRemMessage(message.id, { rootId });
+  replyToRemMessage(replyTarget(message), rootId);
 }
 
 // The side pane beside Rem's chat while the Rem plugin is open: the conversation threads,
@@ -104,7 +106,7 @@ export default function RemConversations({ onShowThreads, onOpenLink }) {
       {query ? <button className="rem-search-clear" type="button" aria-label="Clear search" onClick={clear}><X size={15} aria-hidden="true" /></button> : null}
     </div> : null}
     <div ref={scrollRef} className="rem-conversations-scroll workflow-scrollbar" onScroll={follow.onScroll} onWheel={follow.onWheel}>
-      {open ? <ConversationThread key={open.id} thread={open} onRead={search.read} store={store} now={now} onOpenLink={onOpenLink} />
+      {open ? <ConversationThread key={open.id} thread={open} onRead={search.read} store={store} now={now} onOpenLink={onOpenLink} scrollRef={scrollRef} pinned={follow.pinned} />
         : <>
           {picked ? <p className="rem-conversations-showing" role="status">Showing {picked.name}<span aria-hidden="true"> · </span>
             <button type="button" onClick={() => setRemFilter(null)}>Show everyone</button></p> : null}
@@ -187,6 +189,7 @@ function useFollowEnd(scrollRef, openId) {
     return () => observer.disconnect();
   }, [scrollRef, openId, toEnd]);
   return {
+    pinned,
     onScroll: event => {
       if (!openId) return;
       const element = event.currentTarget;
@@ -367,7 +370,7 @@ function RenameConversation({ thread, edit, updateEdit }) {
 // One conversation thread, read only: its first message and every reply, each with Reply,
 // and Reply at the end for the thread's first message. It opens at its newest message
 // (useFollowEnd).
-function ConversationThread({ thread, store, now, onOpenLink, onRead }) {
+function ConversationThread({ thread, store, now, onOpenLink, onRead, scrollRef, pinned }) {
   const messages = useMemo(() => conversationThreadMessages(thread.id, store.messages, store.replyExtras), [thread.id, store.messages, store.replyExtras]);
   // The row selected at open owns this read. A poll during Retry can already list a later reply.
   const [selected] = useState(thread);
@@ -396,13 +399,17 @@ function ConversationThread({ thread, store, now, onOpenLink, onRead }) {
     void changeConversationThread(selected, { read: true }).then(saved => { if (saved) onRead(selected); });
   }, [store.status, thread.unread, selected, target, visible, attention, onRead]);
   // Until its messages arrive, the thread shows its first message as the list knows it.
-  const shown = messages.length ? messages : [threadPreviewMessage(thread)];
   const root = messages[0];
+  const replies = messages.slice(1);
   // Ticket keys show as pills that open the board, as in Rem's chat.
   const tickets = useConversationTickets(store);
   const openLink = useConversationLink(onOpenLink);
   return <div className="rem-conversation-thread">
-    <ol ref={list}>{shown.map(message => <ThreadMessage key={message.id} message={message} store={store} now={now} tickets={tickets} onOpenLink={onOpenLink && openLink} />)}</ol>
+    <ol ref={list}>
+      <ThreadMessage message={root || threadPreviewMessage(thread)} store={store} now={now} tickets={tickets} onOpenLink={onOpenLink && openLink} />
+      {root ? <EarlierReplies as="li" root={root} replies={replies} thread={thread} scrollRef={scrollRef} pinned={pinned} /> : null}
+      {replies.map(message => <ThreadMessage key={message.id} message={message} store={store} now={now} tickets={tickets} onOpenLink={onOpenLink && openLink} />)}
+    </ol>
     {missing ? <div className="rem-conversations-empty" role="status">
       {finished ? <><p>Couldn't load this conversation thread.</p>
         <button type="button" className="rem-conversations-show-all" onClick={() => setAttempt(value => value + 1)}>Retry</button></>
@@ -436,7 +443,10 @@ function ThreadMessage({ message, store, now, tickets, onOpenLink }) {
       {links?.length ? <div role="group" aria-label="Linked files"><MessageAttachments attachments={links} onOpenLink={onOpenLink} htmlRows compact /></div> : null}
     </MessageGallery>
     {work ? <button type="button" className="rem-conversation-task" data-tone={work.tone} disabled={!work.taskId} onClick={() => work.taskId && openTaskSheet(work.taskId)}
-      title={work.taskId ? "Task details" : undefined}>{work.title} · {work.label}</button> : null}
+      title={work.taskId ? "Task details" : undefined}>
+      {work.state === "waiting" ? <OutcomeGlyph status={work} size={13} /> : null}
+      {work.title} · {work.label}
+    </button> : null}
     {!message.pending && !message.failed ? <button type="button" className="rem-conversation-reply" onClick={() => replyFromPane(message)} aria-label={`Reply to ${author}'s message`}>
       <Reply size={12} aria-hidden="true" />Reply
     </button> : null}

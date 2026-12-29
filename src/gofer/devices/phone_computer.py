@@ -57,11 +57,21 @@ _KINDS = frozenset({"app", "action", "question"})
 _TURNS_KEPT = 32
 _SESSION = re.compile(r"[A-Za-z0-9:_.-]{1,128}")
 _VOICE = frozenset({"starting", "listening", "waiting-for-silence"})
+# What a spoken answer can't do: allow a warning, or make the first permission choice at all.
+_CLICKS = frozenset({"allow", "any"})
 _QUEUE_STATES = frozenset({"waiting", "running"})
 
 
+def _cut(text: str, limit: int) -> str:
+    """[text] cut to [limit] as the phone counts it, where an emoji is two characters.
+
+    A phone refuses a whole state record with a longer text, and the approvals in it.
+    """
+    return text.encode("utf-16-le", "replace")[: 2 * limit].decode("utf-16-le", "ignore")
+
+
 def _text(value: Any, limit: int) -> str:
-    return " ".join(str(value or "").split())[:limit]
+    return _cut(" ".join(str(value or "").split()), limit)
 
 
 class ComputerTurns:
@@ -177,7 +187,15 @@ class PhoneComputer:
                     "preview": supported and bool(view.get("preview")),
                 }
             )
+        number = view.get("replyNumber")
+        number = number if isinstance(number, int) and number >= 0 else 0
         if not result["active"]:
+            ending = view.get("ending")
+            if isinstance(ending, Mapping) and ending.get("text"):
+                # Why live voice from the phone ended, such as words Rem didn't get.
+                result["reply"] = _text(ending.get("text"), 600)
+                result["reply_number"] = number
+                result["failed"] = ending.get("failed") is True
             return result
         approvals = []
         for item in view.get("approvals") or []:
@@ -200,20 +218,24 @@ class PhoneComputer:
                 if note
                 else _text(item.get("text"), 300)
             )
-            approvals.append(
-                {
-                    "id": identifier,
-                    "kind": kind,
-                    "app": _text(item.get("app"), 60),
-                    "text": text,
-                    "choices": choices if kind == "question" else [],
-                }
-            )
+            approval: dict[str, Any] = {
+                "id": identifier,
+                "kind": kind,
+                "app": _text(item.get("app"), 60),
+                "text": text,
+                "choices": choices if kind == "question" else [],
+            }
+            if item.get("click") in _CLICKS:
+                approval["click"] = item["click"]
+            approvals.append(approval)
         steps = view.get("steps")
         result.update(
             {
                 "label": _text(view.get("label"), 60) or "Rem",
-                "status": _text(view.get("status"), 200),
+                # What live voice just heard follows it, as on the desktop's bar.
+                "status": _text(
+                    " ".join(filter(None, (view.get("status"), view.get("heard")))), 200
+                ),
                 "paused": bool(view.get("paused")),
                 "steps": steps if isinstance(steps, int) and steps >= 0 else 0,
                 "approvals": approvals[:8],
@@ -239,7 +261,8 @@ class PhoneComputer:
                 "voice_status": _text(view.get("voiceStatus"), 60),
                 "voice_source": source if source in ("desktop", "phone") else "",
                 "queue": queue,
-                "reply": str(view.get("reply") or "")[:2000].strip(),
+                "reply": _cut(str(view.get("reply") or ""), 2000).strip(),
+                "reply_number": number,
                 "failed": bool(view.get("failed")),
             }
         )
@@ -258,8 +281,17 @@ class PhoneComputer:
         self.control(params)
         return self.status()
 
-    def control(self, params: Mapping[str, Any], *, voice: bool = False) -> None:
+    def control(
+        self,
+        params: Mapping[str, Any],
+        *,
+        voice: bool = False,
+        allowed: Callable[[], bool] = lambda: True,
+    ) -> None:
         """Carries out one control; [voice] allows the live voice controls too.
+
+        [allowed] is asked once more right before the window is told, after the lookups
+        that can wait on it: ``Refused("unauthorized")`` when the phone may no longer act.
 
         A control that names a ``session`` other than the window's current one is for a
         session that already ended: ``Refused("ended")``, and nothing happens, so a Stop
@@ -273,6 +305,8 @@ class PhoneComputer:
             current = str(self.status_view().get("session") or "")
             if current != session:
                 raise Refused("ended", "That RT Computer Use session already ended.")
+        if not allowed():
+            raise Refused("unauthorized", "This phone can't use RT Computer Use now.")
         if control == "answer":
             identifier = str(params.get("approval_id") or "")
             value = str(params.get("value") or "")
@@ -292,7 +326,11 @@ class PhoneComputer:
         elif control == "clear_queue":
             self._admin({"action": "clear"})
         else:
-            reply = self.phone(_VOICE_EVENTS[control])
+            event = _VOICE_EVENTS[control]
+            if control == "voice_start" and params.get("wake") is True:
+                # The phone heard the wake word itself: its sound starts with that phrase.
+                event = {**event, "wake": True}
+            reply = self.phone(event)
             if not reply.get("ok"):
                 raise Refused(
                     "unavailable",

@@ -24,15 +24,37 @@ const AFTER_CANCEL = [...NAMES, "now", "right now", "please", "everything", "all
 // What may come before and after "pause" in its sentence and still mean "pause Rem", like
 // Pause on the bar. "Pause the video" is an instruction for the screen, and "Don't pause"
 // isn't a pause, so those hold instead and go to the queue update.
-const BEFORE_PAUSE = [...NAMES, "ok", "okay", "hey", "please", "now", "and", "just", "wait", "hold on"];
-const AFTER_PAUSE = [...NAMES, "it", "now", "right now", "please", "for now", "for a moment", "for a second",
+export const BEFORE_PAUSE = [...NAMES, "ok", "okay", "hey", "please", "now", "and", "just", "wait", "hold on"];
+export const AFTER_PAUSE = [...NAMES, "it", "now", "right now", "please", "for now", "for a moment", "for a second",
   "for a sec", "a moment", "a second", "a sec", "there", "right there", "everything", "all", "working",
   "what you're doing", "what you are doing", "pause"];
+// A gap this long before a word is a pause between sentences. Recognizers write words said in
+// one go up to about 0.4 s apart.
+const PAUSE_SECONDS = 0.5;
+// Fewer words than this before a stop, such as "OK Rem", aren't a request.
+const UNSENT_WORDS = 3;
 // The end of a sentence in the recognizer's punctuated text.
 const SENTENCE_END = /[.!?](?=\s|$)/;
 
 function words(text) {
   return text.toLowerCase().replace(/[’]/g, "'").replace(/[^\p{L}\p{N}'\s]+/gu, " ").split(/\s+/).filter(Boolean);
+}
+
+// Words that make a stop word at the end of a sentence part of what is asked, not a stop:
+// "Don't stop", "Why did it randomly stop", "Tell me when the downloads stop", "Make the
+// music stop", "How do I get to the next stop". What is said straight to Rem still stops:
+// "Can you stop", "I want you to stop", "What are you doing stop", "Make it stop".
+const THIRD_PARTY = "(?:the|a|an|it|he|she|they|we|i|my|your|our|their|his|her|its|this|that|these|those|all|every|everything|someone|people)";
+const ASKED_ABOUT = new RegExp([
+  "(?:don't|do not|didn't|doesn't|won't|wouldn't|can't|cannot|couldn't|shouldn't|isn't|not|never|without)(?: just| ever| even)?",
+  "\\b(?:why|how|when|where|what|which|who)\\b.*\\b(?:did|does|do|to|made|makes|will|would|can|could|should)(?: \\S+){0,4}",
+  `\\b(?:when|until|till|if|whether|once) ${THIRD_PARTY}(?: \\S+){0,3}`,
+  "\\b(?:make|makes|made) (?:the|my|your|our|their|his|her|these|those|all) (?:\\S+ ){0,3}\\S+",
+  "\\b(?:the|a|an|next|last|first|bus|train|tram|full|pit|non|tab|emergency)",
+].map(pattern => `(?:${pattern})`).join("|").replace(/^/, "(?:^| )(?:").concat(")$"));
+
+function askedAbout(clause) {
+  return ASKED_ABOUT.test(words(clause).join(" "));
 }
 
 // Whether the rest of a stop word's sentence is only words from allowed, such as
@@ -50,7 +72,8 @@ function onlyAllowed(rest, allowed, names) {
 }
 
 // Short answers to Rem's question or approval on the bar, or to a takeover pause.
-const YES = ["yes", "yeah", "yep", "yup", "sure", "ok", "okay", "alright", "all right", "continue", "resume",
+// (The offline model often writes "resume" as "resum".)
+const YES = ["yes", "yeah", "yep", "yup", "sure", "ok", "okay", "alright", "all right", "continue", "resume", "resum",
   "go ahead", "go on", "go", "keep going", "carry on", "proceed", "do it", "do that", "allow", "allow it",
   "unpause", "you can", "sounds good", "that's fine", "fine", "correct", "right", "start again"];
 const NO = ["no", "nope", "nah", "don't", "do not", "don't do it", "do not do it", "don't do that", "deny",
@@ -87,12 +110,14 @@ function namesRem(text, names) {
 }
 
 // { stop: true } for "Stop", "Stop it", "Stop now, Rem" or a sentence of them,
-// { pause: true } for a finished phrase like "Pause", "Rem, pause" or "Pause for a moment",
 // { hold: true, stopWord, soft } for a word that may change the plan (stopWord when
 // it was a stop word, such as "Stop the music"; soft when every such word was a weak
 // one and the phrase doesn't name Rem), or null.
 // [names]: other words the user may call Rem by, such as the wake word.
-export function voiceControl(text, final = false, { names = [] } = {}) {
+// [pauses]: where the user paused in a finished phrase, as [offset, seconds] for each word said
+// after a pause, or null without timings. A sentence ends there too: the recognizer often leaves out punctuation.
+// A stop said after a request in the same phrase also gives the request's words as [unsent].
+export function voiceControl(text, final = false, { names = [], pauses = null } = {}) {
   // Ignore quoted words and obvious dictation.
   const plain = text.replace(/["“][^"”]*(?:["”]|$)/g, match => "_".repeat(match.length));
   const extra = names.filter(name => typeof name === "string" && name.trim());
@@ -110,14 +135,13 @@ export function voiceControl(text, final = false, { names = [] } = {}) {
       // Only this sentence counts: "Stop. Open Mail" stops, "Stop the music" holds.
       const end = after.search(SENTENCE_END);
       const rest = end === -1 ? after : after.slice(0, end);
-      if (onlyAllowed(rest, word === "cancel" ? AFTER_CANCEL : AFTER_STOP, extra)) return { stop: true };
+      const from = Math.max(0, ...(pauses || []).filter(([offset, seconds]) => seconds >= PAUSE_SECONDS && offset <= match.index).map(([offset]) => offset));
+      const start = plain.slice(from, match.index).split(SENTENCE_END).pop();
+      if (onlyAllowed(rest, word === "cancel" ? AFTER_CANCEL : AFTER_STOP, extra) && !askedAbout(start)) {
+        const unsent = text.slice(0, match.index).replace(/[\s,]+(?:and|then|and then)?[\s,]*$/i, "").trim();
+        return { stop: true, ...(words(unsent).length >= UNSENT_WORDS ? { unsent } : {}) };
+      }
       stopWord = true;
-    }
-    if (final && word === "pause") {
-      const start = before.split(SENTENCE_END).pop();
-      const end = after.search(SENTENCE_END);
-      const rest = end === -1 ? after : after.slice(0, end);
-      if (onlyAllowed(start, BEFORE_PAUSE, extra) && onlyAllowed(rest, AFTER_PAUSE, extra)) return { pause: true };
     }
     // A sequenced wait is a step, such as "then wait for the page to load".
     if (word === "wait" && SEQUENCE.test(before) && !WAIT_FOR_USER.test(after)) continue;

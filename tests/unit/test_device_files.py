@@ -284,7 +284,7 @@ def test_migrates_files_stored_as_blobs_or_chunk_rows(tmp_path):
             ):
                 raw = json.dumps(value, sort_keys=True).encode()
                 db.execute(
-                    "INSERT INTO device_files VALUES (?,?,?,?,?,?,?,?,?,0)",
+                    "INSERT INTO device_files VALUES (?,?,?,?,?,?,?,?,?,0,0)",
                     (
                         "peer",
                         value["file_id"],

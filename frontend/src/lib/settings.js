@@ -210,6 +210,7 @@ export const DEFAULT_APP_SETTINGS = Object.freeze({
     defaultScope: "current-directory",
     avatarEnabled: true,
     avatarAnimated: true,
+    runningTaskUpdates: "important",
     autoHideThoughts: true,
     // 0 lets the backend size these to this computer's cores and memory.
     maxWorkers: 0,
@@ -296,6 +297,7 @@ export function normalizeAppSettings(value = {}) {
   settings.assistant.defaultScope = enumValue(settings.assistant.defaultScope, ["current-directory", "global"], "current-directory");
   settings.assistant.avatarEnabled = settings.assistant.avatarEnabled !== false;
   settings.assistant.avatarAnimated = settings.assistant.avatarAnimated !== false;
+  settings.assistant.runningTaskUpdates = enumValue(settings.assistant.runningTaskUpdates, ["important", "hourly", "stuck", "never"], "important");
   settings.assistant.autoHideThoughts = settings.assistant.autoHideThoughts !== false;
   settings.assistant.resources = snapshotRemResources(settings.assistant.resources);
   settings.assistant.maxWorkers = Math.round(boundedNumber(settings.assistant.maxWorkers, 0, 16, 0));

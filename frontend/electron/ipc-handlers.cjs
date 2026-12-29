@@ -24,6 +24,7 @@ const desktopIpcHandlers = [
   ["gofer:feature-preview", "featurePreview"],
   ["gofer:set-feature-preview", "setFeaturePreview"],
   ["gofer:renderer-log", "rendererLog"],
+  ["gofer:review-task-command", "reviewTaskCommand"],
   ["gofer:rem-settings", "remSettings"],
   ["gofer:configure-rem", "configureRem"],
   ["gofer:archive-rem", "archiveRem"],

@@ -216,6 +216,9 @@ object RemNotifications {
 
     fun clear(context: Context) = context.getSystemService(NotificationManager::class.java).cancel(TAG, ID)
 
+    /** Clears every alert that shows this desktop's words, for when its pairing is deleted. */
+    fun clearAll(context: Context) { clear(context); clearWorkflows(context) }
+
     private fun notify(context: Context, added: List<NotificationCompat.MessagingStyle.Message>, silent: Boolean) {
         if (!active(context)) return
         val manager = context.getSystemService(NotificationManager::class.java)

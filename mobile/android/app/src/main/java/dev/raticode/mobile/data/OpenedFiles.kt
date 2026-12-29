@@ -35,13 +35,17 @@ object OpenedFiles {
     }
 
     /** Writes [bytes] under a fresh random folder so earlier copies keep their own names. */
-    fun write(cache: File, name: String, bytes: ByteArray, now: Long = System.currentTimeMillis()): File {
+    fun write(cache: File, name: String, bytes: ByteArray, now: Long = System.currentTimeMillis()): File =
+        write(cache, name, now) { it.write(bytes) }
+
+    /** Like the other [write], for a file [fill] writes piece by piece; a copy that doesn't finish is removed. */
+    fun write(cache: File, name: String, now: Long = System.currentTimeMillis(), fill: (java.io.OutputStream) -> Unit): File {
         cleanup(cache, now)
         val folder = File(directory(cache), UUID.randomUUID().toString())
         check(folder.mkdirs()) { "Could not prepare the file" }
         val file = File(folder, FileMetadata.safeName(name))
         check(file.parentFile == folder)
-        file.outputStream().use { it.write(bytes) }
+        try { file.outputStream().use(fill) } catch (failure: Exception) { folder.deleteRecursively(); throw failure }
         return file
     }
 

@@ -48,6 +48,26 @@ test("an SVG picture is served as image/svg+xml under a policy that runs nothing
   assert.equal(png.headers.get("content-security-policy"), null);
 });
 
+test("a preview checks the full file number again when serving the file", async t => {
+  // Two distinct file numbers on a 64-bit filesystem can round to the same Number.
+  const first = 2n ** 54n;
+  const stat = ino => ({ isFile: () => true, dev: 1n, ino, size: 12n });
+  t.mock.method(fs, "lstatSync", () => stat(first));
+  let current = first;
+  t.mock.method(fs.promises, "open", async () => ({
+    async stat(options) {
+      return options?.bigint ? stat(current) : { ...stat(current), dev: 1, ino: Number(current), size: 12 };
+    },
+    async close() {},
+  }));
+  const previews = createMediaPreviews();
+  const { url } = previews.open("image.png", "thumbnail", { identity: { dev: "1", ino: String(first) } });
+  const read = () => previews.handle(new Request(url, { method: "HEAD" }));
+  assert.equal((await read()).status, 200);
+  current += 1n;
+  assert.equal((await read()).status, 404);
+});
+
 test("HEIC, HEIF, TIFF and 3GP files are the ones the window can't decode", () => {
   for (const name of ["photo.heic", "PHOTO.HEIC", "burst.heif", "scan.tif", "scan.tiff", "clip.3gp"]) assert.equal(isUndrawableMedia(name), true, name);
   for (const name of ["cat.png", "diagram.svg", "movie.mp4", "notes.txt", "heic", ""]) assert.equal(isUndrawableMedia(name), false, name);

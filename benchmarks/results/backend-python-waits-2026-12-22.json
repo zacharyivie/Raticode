@@ -1,0 +1,257 @@
+{
+ "date": "2026-12-22",
+ "unit": "milliseconds per round",
+ "baseline": "61c52bde",
+ "machine": "Linux 7.3.0-3-cachyos, 16 threads, load average about 40 from other work; before and after ran at the same time",
+ "phone_store": "generated: 300 shared threads, 55 MiB",
+ "library": "copy of the maintainer's: 1,869 documents, 1,011 reports, 13,407 links",
+ "before": {
+  "desktop window's thread poll": {
+   "cpu": [
+    211.2,
+    204.7,
+    184.7,
+    197.1,
+    192.6
+   ],
+   "wall": [
+    579.7,
+    505.1,
+    299.4,
+    346.4,
+    309.3
+   ],
+   "waited": [
+    58.7,
+    76.8,
+    10.4,
+    18.4,
+    12.0
+   ]
+  },
+  "phone sync, every page": {
+   "cpu": [
+    1137.8,
+    1228.0,
+    1189.3,
+    1170.7,
+    1186.1
+   ],
+   "wall": [
+    3002.0,
+    2639.1,
+    2098.0,
+    2459.9,
+    2634.2
+   ],
+   "waited": [
+    251.6,
+    192.5,
+    108.4,
+    232.6,
+    225.8
+   ]
+  },
+  "Second Brain poll, minute recheck, nothing new": {
+   "cpu": [
+    4436.2,
+    4357.7,
+    3878.6
+   ],
+   "wall": [
+    4918.1,
+    4867.3,
+    4024.6
+   ],
+   "waited": [
+    960.5,
+    865.8,
+    688.9
+   ]
+  },
+  "Second Brain read after a change": {
+   "cpu": [
+    4757.9,
+    4726.7,
+    4830.7
+   ],
+   "wall": [
+    7686.4,
+    6472.1,
+    5723.3
+   ]
+  }
+ },
+ "after": {
+  "desktop window's thread poll": {
+   "cpu": [
+    52.0,
+    46.0,
+    50.0,
+    46.2,
+    48.0
+   ],
+   "wall": [
+    114.0,
+    68.4,
+    119.3,
+    138.8,
+    152.2
+   ],
+   "waited": [
+    4.1,
+    0.0,
+    4.0,
+    0.0,
+    6.9
+   ]
+  },
+  "phone sync, every page": {
+   "cpu": [
+    157.9,
+    166.6,
+    171.6,
+    167.5,
+    168.0
+   ],
+   "wall": [
+    456.1,
+    438.9,
+    393.3,
+    380.6,
+    318.1
+   ],
+   "waited": [
+    92.2,
+    84.8,
+    44.0,
+    68.7,
+    17.7
+   ]
+  },
+  "Second Brain poll, minute recheck, nothing new": {
+   "cpu": [
+    201.7,
+    207.8,
+    210.7
+   ],
+   "wall": [
+    222.0,
+    253.8,
+    240.3
+   ],
+   "waited": [
+    4.5,
+    17.1,
+    3.1
+   ]
+  },
+  "Second Brain poll between rechecks": {
+   "cpu": [
+    1.5,
+    1.6,
+    1.5
+   ],
+   "wall": [
+    4.0,
+    2.9,
+    2.7
+   ],
+   "waited": [
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "Second Brain read after a change": {
+   "cpu": [
+    4241.6,
+    4184.1,
+    4165.0
+   ],
+   "wall": [
+    6943.3,
+    6336.2,
+    4952.7
+   ]
+  }
+ },
+ "after_with_the_database_lock_branch_65fdbd69": {
+  "Second Brain poll, minute recheck, nothing new": {
+   "cpu": [
+    216.1,
+    215.7,
+    220.5
+   ],
+   "wall": [
+    349.9,
+    526.5,
+    462.0
+   ],
+   "waited": [
+    46.5,
+    96.4,
+    53.8
+   ]
+  },
+  "Second Brain poll between rechecks": {
+   "cpu": [
+    1.5,
+    1.2,
+    1.6
+   ],
+   "wall": [
+    3.6,
+    1.3,
+    4.3
+   ],
+   "waited": [
+    0.0,
+    2.1,
+    4.3
+   ]
+  },
+  "Second Brain read after a change": {
+   "cpu": [
+    1806.5,
+    1786.4,
+    1841.0
+   ],
+   "wall": [
+    3872.6,
+    4182.7,
+    4221.2
+   ],
+   "waited": [
+    671.7,
+    933.1,
+    776.2
+   ]
+  }
+ },
+ "library_reads_at_higher_load": {
+  "before": {
+   "cpu": 4847.2,
+   "wall": 13489.8,
+   "waited": 3592.2
+  },
+  "note": "median of three minute rechecks at load average 48"
+ },
+ "classification": {
+  "SQLite in chat_context (task_view), per call": {
+   "cpu": 2381.6,
+   "wall": 7107.8,
+   "waited": 524.6
+  },
+  "chat_context on branch improve-audio-transcription-and-tidying": {
+   "cpu": 44.3,
+   "wall": 68.5,
+   "waited": 0.0
+  },
+  "speech decode_stream": {
+   "mean_call": 942,
+   "longest_gap_of_another_python_thread": 11.9,
+   "same_gap_idle": 3.1
+  }
+ }
+}

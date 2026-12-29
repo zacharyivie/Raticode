@@ -3,6 +3,237 @@
 This file records the major user-facing changes in Raticode. Releases through
 version 0.1.3 used an earlier product name.
 
+## 0.8.1 - 2026-12-29
+
+Changes since Raticode 0.8.0. Update your phone to Raticode Mobile 0.43.0
+as well to use phone tools, stream files and talk to Rem with the screen off.
+
+### Added
+
+- RT Computer Use is now in Feature Preview on macOS and Windows 10 and 11.
+  It starts off. On a Mac, allow Accessibility for input and Screen & System
+  Audio Recording for screenshots. Testing so far used stand-ins on Linux
+  and Wine for the Windows helper. Native testing is still needed.
+- In Rem's chat, follow a running task's progress and answer a worker's
+  question in the task's conversation. Under **Settings > Rem > Chat and
+  threads**, choose when Rem should update you.
+- Open a video, PDF or other file from your computer on your phone without
+  the old 10 MB limit. Jump ahead in a video while it loads. **More > Storage**
+  lets you limit or clear the copies on your phone.
+- Ask Rem from your phone to call or text someone, start navigation or open
+  a website. Review the request on the unlocked phone. Searching Android
+  contacts beyond the people you saved is off by default.
+- Rem knows what RT Computer Use did, so you can ask *how did you make that
+  song?* and get an answer instead of a new instruction to go and look. It
+  works typed, dictated, said aloud or from your phone, for work that's still
+  going, finished or from before a restart, however it was started. Rem's line
+  that a goal is done now opens to what RT Computer Use said it did. The
+  record leaves out screenshots, typed text and what commands printed.
+- Your phone can listen for RT Computer Use's wake word itself, with the screen
+  off and in your pocket: say *"Computer"* and your request, and it becomes a
+  message in Rem's chat as at your desk. No sound leaves the phone before the
+  word. **Read updates aloud**, off by default, speaks RT Computer Use's short
+  messages through your headset, and tones say when the phone heard you or
+  couldn't reach the computer. *"Computer, stop"* stops Rem even after live
+  voice ended. **Talk to Rem** no longer ends when the screen turns off. If you
+  say a request and *"stop"* in one breath, the phone tells you which words Rem
+  didn't get.
+- When RT Computer Use can't go on without you, such as at a sign-in, Rem's
+  chat now names the step without you asking and waits. Take the step, then
+  press **Continue** on the computer or your phone: the same goal goes on where
+  it stopped. Failures, unanswered questions and turns that couldn't start say
+  what went wrong and have **Continue** too.
+- Raticode Mobile: tap a phone number, text message, email or map link on a page
+  in the phone's browser and your phone, messages, mail or maps app opens. Other
+  apps' links ask first, and a page can't open an app without your tap.
+  Raticode (gecko) refused all of these before.
+
+### Changed
+
+- RT Computer Use's bar and your phone's card show what live voice heard until
+  Rem answers, and words that didn't answer a question. A question takes the
+  bar's full width, "the second one" picks a choice, and tables no longer break
+  words in the middle. Rem also starts looking
+  up what it needs while live voice waits for the end of your phrase.
+- Raticode Mobile: the browser's address bar no longer shrinks while you read, so
+  Reload and Tabs are always on screen.
+- An open Second Brain page and a connected phone take far less of the
+  backend's time while nothing changes, so other requests wait less. The
+  minute check for broken links looks only at the files, and a phone's sync
+  reads only the threads on the page it asked for.
+- Rem's chat: Enter in the empty message box presses **Read now** while it
+  shows, so pressing Enter twice sends a message and has Rem read it at once.
+  A typed message still sends with Enter as before.
+- RT Computer Use starts each live voice instruction sooner. The instruction
+  now arrives with a fresh look at the screen and the installed apps it names,
+  so Rem can act at once instead of asking to see the screen first. In a test
+  with Codex, the median time to the first input fell from 4.6 to 2.7 seconds.
+- The workflow list no longer compiles every workflow at launch and on each
+  refresh. Raticode keeps what the list shows for each workflow, in memory and
+  in the data folder, until its file, its registration or Raticode itself
+  changes, so the list shows sooner after launch and other requests wait less.
+- The backend no longer slows down with every thread and task you have. Rem's
+  loop read a copy of the desktop's whole thread list for each task under way,
+  four times a second. The list is now saved once, and Raticode removes the old
+  copies in the background after the update.
+
+### Fixed
+
+- RT Computer Use respects **Stop** while Computer is off and keeps the
+  conditions you add to **Continue**. Rem skips expired history even if you
+  haven't started another session.
+- Changing keyboard layouts while Rem holds a key on Windows or macOS no
+  longer leaves the original key pressed. Windows screenshots also take
+  less work to assemble.
+- If a file changes during a transfer, reconnecting the phone no longer
+  mixes data from the old and new copies.
+- RT Computer Use carries out **mute**, **pause** and **continue** said together
+  with a request, in the order you say them, and leaves them out of what Rem
+  gets. "How many rats are in Raticode? Mute." went to Rem whole and didn't
+  mute, because the speech model often leaves out the punctuation. "Why does the
+  mute button break?" still goes to Rem as it is.
+- "Don't stop" or "Why did the game stop?" no longer ends live voice, and saying
+  "Resume" gives control back: the speech model often wrote it as "Resum".
+- A request that ends in "mute", such as "Put the TV on mute", no longer mutes
+  live voice a moment later because the word was heard twice.
+- A task whose model the provider's app doesn't offer waits for it instead of
+  stopping, as after a restart that found an older copy of the app. Before, it
+  stopped for good, and self-work used up its tries on it within seconds.
+- Self-work no longer says research *found nothing new* when that research
+  never finished. It runs again an hour later instead of ending self-work.
+- A task no longer lands without its new files. When the worker never added
+  them to Git, the work goes back with their names. Work with nothing
+  committed at all was reported as landed.
+- **Stop** and **Pause** keep a task's work off the landing branch while it
+  waits behind another task's landing.
+- Phone: a voice message or a share that said *couldn't queue this message* no
+  longer goes later as well, so trying again doesn't send it twice.
+- Phone: a web page's link to another app no longer crashes Raticode when it
+  names a file.
+- A task whose review finds a blocker no longer lands before the worker fixes
+  it. Work that passed every check went to the landing branch first, and its
+  findings went back to the worker afterwards.
+- When a model isn't available, the message names the version and location of
+  the coding app Raticode used, and a newer copy if nvm has one. A restart
+  could pick an older copy that didn't know the model.
+- A version number such as 2.1.429 in a provider's message is no longer read
+  as a rate limit.
+- Phone: a slow connection with **Show screen** open no longer drops the
+  phone's whole session. Only the newest picture waits to be sent.
+- Phone: when its connection drops during live voice, Rem goes on with what
+  you asked instead of stopping. A reply with many emoji no longer hides a
+  waiting approval.
+- Phone: listening for the wake word on a second phone no longer takes over
+  live voice on the first.
+- RT Computer Use: a question cut in the middle of an emoji, or a provider
+  error with an impossible reset time, no longer leaves a goal stuck for three
+  hours.
+- Projects with hundreds or thousands of Git changes no longer freeze the
+  window. The file tree and Source control's **Changes** stay quick however
+  many files changed.
+- RT Computer Use: live voice works with Claude Code again. In 0.8.0, Rem said
+  its Computer access had ended before it could take an instruction.
+- RT Computer Use on Linux: Rem's first look in a session no longer fails when
+  it starts while Raticode is still connecting to the display.
+- RT Computer Use, the wake word and dictation no longer lose sound while
+  Raticode's window is busy, such as when Rem's chat draws a reply. Short
+  words like *"Stop"* and *"Mute"* and the first words of sentences went
+  missing then.
+- RT Computer Use: a sentence begun right after you resume or answer Rem is
+  kept when nobody was speaking before it. If you were, a pause of about 1.2
+  seconds is enough, not 2.4.
+- Second Brain: a note a Rem thread is still indexing no longer fails the
+  desktop's background check with *database is locked*, which also stopped
+  that brain from refreshing until Raticode restarted. The check tries again
+  15 seconds later, indexing holds the library for less time, and Library
+  health is found faster when many reports cite sources.
+
+### Security
+
+- Turning off phone access or unsharing a thread stops further reads of its
+  files at the next access check. A pending phone action from live voice is
+  cancelled when the microphone session ends or another phone takes over.
+- The Android release check now scans both the APK and Play dependencies
+  and checks every page of advisory results.
+- A queued workflow run no longer starts after you turn its trigger off, and
+  it follows the trigger's approval, limits and inputs as they are now.
+- **Review command** starts nothing if the program or a file the command names,
+  by its full path or from your home folder, changes while you read it. A task
+  could still edit it then.
+- A paired computer can't hand over a task that names no provider, which would
+  have run on this computer's own choice whatever you allowed.
+- Phone: a link in a message whose text names one site or IP address and opens
+  another shows the site it opens, also when the text holds characters you
+  can't see. Characters that change the order text is drawn in are left out.
+- Phone: forgetting a computer also clears its workflow and decision alerts.
+- Unattended agents can't read a credential file another program is halfway
+  through saving, such as a new `~/.claude.json` or `~/.git-credentials`.
+- Locking a phone always turns its microphone off, even while the window is
+  busy, and stops taps and pictures that were still waiting.
+- RT Computer Use: what you add when you tell Rem to continue, such as *"but
+  don't delete the invoices"*, now stays with the goal. Live voice's worker
+  never got those words, and other sessions lost them after one turn.
+- RT Computer Use: **Continue** works only on the newest card, so an old one
+  can't pass your action limit or a step you refused. A goal's own words with
+  more work or a *"No, stop"* after them no longer count as *continue*, and
+  **Stop** while Rem hands over newer work also ends the work before it.
+- A Rem task can't work inside a repository's `.git` folder, and Rem won't open
+  one as a project. Git keeps its branches, records and hooks there, and a
+  change to them never shows in the task's diff.
+- On Linux, a desktop notification shows its text exactly as written. Text from
+  the screen, a page's title or a task could hold a link or formatting that KDE
+  and other desktops showed as part of Raticode's own notice.
+- RT Computer Use: an extra key no longer hides a key combination from the
+  checks. `ctrl+v+a` pasted what you copied without asking, and
+  `ctrl+shift+i+a` opened a browser's developer tools.
+- RT Computer Use: a local path typed on its own in a browser, such as
+  `/home/you/.ssh`, follows the same rules as a `file:` address. The address
+  bar opens both.
+- RT Computer Use: the rules for hidden files in Save and Open dialogs now
+  cover X11, Windows and macOS, not only KDE's Wayland dialogs, and include
+  `%APPDATA%`, `shell:` names, `AppData` and `LaunchAgents`.
+- RT Computer Use: Rem's drawings can't pass for a prompt. Rem no longer draws
+  or points on Raticode's own window or any other window it may not use, or
+  while a password prompt, a screen lock or a question is open, and drawings go
+  before Rem asks you anything.
+- RT Computer Use on X11: a launcher such as rofi, a screen lock and other
+  popups the window manager doesn't list are hidden from Rem's screenshots and
+  the phone's preview, and refuse clicks and keys, as the apps' windows do.
+- RT Computer Use: a protected window that opens while a picture of the screen
+  is taken is hidden in it too, for Rem and in the phone's preview.
+- RT Computer Use: more ways to name a hidden or local file are refused: the
+  spellings browsers correct (`ile:`, `file;`, `~name`), quoted names, Windows'
+  old and short names for `AppData`, and a name typed in two pieces. On Windows
+  `ctrl` with a Cyrillic letter no longer pastes unasked.
+- **Review command** shows the exact program file it will start. A program given
+  by name is never taken from a project's Git checkout, `node_modules` or a
+  Python environment; tools installed with nvm, pyenv or Homebrew still work.
+- A worker's message no longer carries hidden or direction-changing characters,
+  and Rem is told a worker wrote it, so a *yes* to it approves nothing.
+- RT Computer Use no longer types control characters, which Windows edit boxes
+  read as shortcuts such as paste.
+- RT Computer Use on Windows and macOS: Rem never presses keys while none of
+  the windows it can see has the keyboard, never clicks the macOS desktop, and
+  knows more names of code editors, terminals and password managers.
+- **Tidy voice messages** no longer accepts a tidied text that adds or drops a
+  *don't*, *not*, *never* or *there are no*, such as *"never push to main"* becoming *"Push to
+  main."* You get the words as heard.
+- A deleted workflow's name, folders and inputs no longer stay in the data
+  folder's saved workflow list.
+- (phone) The built-in browser moves to GeckoView 162.0.2, the Firefox 162.0.2
+  engine.
+- The development scripts' `axios` moves to 1.22.0 for GHSA-6746-99mh-37fc. It
+  isn't part of the app.
+- RT Computer Use: a weak word such as *"No, don't send it"* again stops a
+  batch of input already under way before its next key, so a send in that
+  batch never goes out; only held controls in a game keep moving through it.
+- RT Computer Use: a `file:` address Rem types into a browser must name an
+  existing file, and where any link on the way leads must pass the same
+  rules, so a document in a cloned project that links to a key is refused.
+- The release's Python dependency audit no longer accepts an exception once
+  its advisory has a fixed release, or an exception without a reason or
+  listed twice.
+
 ## 0.8.0 - 2026-12-22
 
 Changes since the `v0.7.2` tag. Raticode Mobile 0.42.0 ships alongside it from

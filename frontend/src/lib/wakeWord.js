@@ -82,6 +82,16 @@ export function matchWakeWord(text, wakeWord) {
   return { matched: false, possible, rest: String(text ?? "") };
 }
 
+// Whether [text] has the wake word later than matchWakeWord accepts, as in "my computer is
+// slow": the word was said, but not to wake anything. False when it isn't there at all, since
+// the recognizer may have misheard a wake word the phone heard.
+export function wakeWordLater(text, wakeWord) {
+  const wake = wakeWordTokens(wakeWord);
+  const heard = wakeWordTokens(text);
+  if (!wake.length || matchWakeWord(text, wakeWord).matched) return false;
+  return heard.some((_, start) => wake.every((word, i) => heard[start + i] === word));
+}
+
 // [text] without a leading wake word; unchanged when it doesn't start with one.
 export function stripWakeWord(text, wakeWord) {
   const match = matchWakeWord(text, wakeWord);
@@ -176,7 +186,7 @@ function pcmLevel(pcm, start = 0, length = pcm.byteLength - start) {
 // [busy]() is true while another recording has the microphone, such as a dictation in
 // another chat box: nothing is checked then, and listening resumes after a quiet moment.
 // [also]() lists more words that wake it for now, such as "unmute" while live voice is muted
-// (voiceMute.js). They are checked in the same sound as the wake word, so nothing more is heard.
+// (spokenControls.js). They are checked in the same sound as the wake word, so nothing more is heard.
 export function createWakeListener({
   capture, wakeWord, transcription, onWake, onCheck = () => {}, busy = () => false, also = () => [], now = () => Date.now(),
 }) {

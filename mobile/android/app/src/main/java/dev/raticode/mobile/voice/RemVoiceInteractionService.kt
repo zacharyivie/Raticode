@@ -116,7 +116,14 @@ class RemVoiceSession(context: Context) : VoiceInteractionSession(context), Life
     override fun onCreateContentView(): View = ComposeView(context).apply {
         setViewTreeLifecycleOwner(this@RemVoiceSession)
         setViewTreeSavedStateRegistryOwner(this@RemVoiceSession)
-        setContent { RaticodeTheme { VoicePanel(controller, actions) } }
+        setContent { RaticodeTheme {
+            VoicePanel(controller, actions)
+            // Permission and picker launchers need an activity. Move the same turn there.
+            val review = controller.client.phoneTools.review
+            androidx.compose.runtime.LaunchedEffect(review) {
+                if (shown && review != null) { controller.handOff(); handOff(VoiceActivity.STEP_LAUNCH) }
+            }
+        } }
     }
 
     override fun onShow(args: Bundle?, showFlags: Int) {

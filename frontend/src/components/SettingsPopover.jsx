@@ -687,6 +687,9 @@ function assistantRows(settings, onChange, row, providerState, appControls) {
       <ProviderAccountSelects value={settings.assistant.providerAccounts} focusProvider={appControls.accountProvider}
         onChange={(value) => onChange("assistant.providerAccounts", value)} />
     ), { stacked: true })),
+    inGroup("chat", row("runningTaskUpdates", "When should Rem update you on a running task?", "Rem sends short @You messages in chat. Questions about blockers arrive right away unless you choose never.", <SelectControl value={settings.assistant.runningTaskUpdates} onChange={value => onChange("assistant.runningTaskUpdates", value)} options={[
+      ["important", "When something important happens"], ["hourly", "Once per hour"], ["stuck", "Only when stuck"], ["never", "never"],
+    ]} />, { stacked: true })),
     inGroup("chat", row("defaultScope", "Default scope", "Start threads in the current directory or let Rem choose from open projects.", <SelectControl value={settings.assistant.defaultScope} onChange={(value) => onChange("assistant.defaultScope", value)} options={DEFAULT_SCOPE_OPTIONS} />)),
     inGroup("chat", row("resources", "Rem resources", "Defaults copied into new threads. Each thread can change its own selection.", <RemResources value={settings.assistant.resources} memory={settings.memory} onChange={(value) => onChange("assistant.resources", value)} />, { stacked: true })),
     inGroup("chat", row("autoHideThoughts", "Auto-hide thoughts", "Collapse thoughts when Rem replies. You can reopen them at any time.", <SwitchControl checked={settings.assistant.autoHideThoughts} onChange={(value) => onChange("assistant.autoHideThoughts", value)} />)),

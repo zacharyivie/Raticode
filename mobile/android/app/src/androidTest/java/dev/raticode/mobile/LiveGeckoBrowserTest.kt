@@ -32,7 +32,6 @@ import java.io.File
  */
 class LiveGeckoBrowserTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
-    @get:Rule val keepControls = KeepBrowserControls()
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val app get() = instrumentation.targetContext.applicationContext as Application
 
@@ -92,15 +91,6 @@ class LiveGeckoBrowserTest {
             assumeTrue("Needs the emulator's internet", online)
             waitFor("Gecko's view above the bar") { shown("geckoView") }
             assertTrue("The bar is still showing with a page open", shown("desktopNavigation"))
-            // Tapping Browser on the real bar brings folded controls back.
-            dev.raticode.mobile.browser.BrowserControlsMotion.idleMillis = 300
-            compose.runOnUiThread { gecko.reload() }
-            compose.waitUntil(30000) { shown("geckoControlsStrip") } // waitUntil runs the Compose clock the idle wait uses
-            val settled = SystemClock.uptimeMillis() + 1000
-            compose.waitUntil(5000) { SystemClock.uptimeMillis() > settled }
-            nav("Browser").performClick()
-            waitFor("the toolbar after tapping Browser", 5000) { shown("geckoBack") }
-            dev.raticode.mobile.browser.BrowserControlsMotion.idleMillis = Long.MAX_VALUE
             assertTrue("A 56dp bar: ${compose.onNodeWithTag("desktopNavigation").fetchSemanticsNode().boundsInRoot.height}",
                 compose.onNodeWithTag("desktopNavigation").fetchSemanticsNode().boundsInRoot.height <= with(compose.density) { 57.dp.toPx() })
             // What Android itself shows on screen, so a page hidden behind Raticode's own drawing would fail here.

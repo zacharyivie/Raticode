@@ -957,7 +957,7 @@ class Decision(BaseModel):
     )
     # Where those go in RT Computer Use's queue: at the end, first, in place of what it is
     # doing, or "stop" to stop it and clear the queue (rem_computer_use.ORDERS).
-    computer_use_order: Literal["add", "first", "replace", "stop"] = "add"
+    computer_use_order: Literal["add", "first", "replace", "stop", "continue"] = "add"
     # For messages said aloud in live voice: what the user said as Rem understood it, which
     # the chat shows in place of what speech recognition heard. Checked and cleaned by
     # rem_computer_use.tidied_words; invalid ones are dropped, not fatal.

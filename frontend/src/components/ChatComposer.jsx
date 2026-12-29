@@ -8,7 +8,7 @@ import VoiceDots from "./VoiceDots.jsx";
 import { computerVoiceSession, screenPhonePhrase, updateInstructionQueue } from "../lib/computerVoice.js";
 import { createPhoneMicrophone } from "../lib/phoneMicrophone.js";
 import { apiUrl } from "../lib/api.js";
-import { noteLiveVoice, sendRemVoiceMessage } from "../lib/remHomeStore.js";
+import { noteHearing, noteLiveVoice, sendRemVoiceMessage } from "../lib/remHomeStore.js";
 
 import {
   appendTranscription,
@@ -26,10 +26,11 @@ import { ANYWHERE_QUIET_AFTER_WORDS_MS, ANYWHERE_QUIET_BEFORE_WORDS_MS, Dictatio
 import { ProgressiveTidy, TIDY_PAUSE_MS, hasVoice } from "../lib/progressiveTidy.js";
 import { addRound, closeDictation, holdStop } from "../lib/dictationPunctuation.js";
 import { DotMood, levelFromSamples } from "../lib/voiceDots.js";
+import { openMicrophoneTap } from "../lib/microphoneTap.js";
 import { openWarmMicrophone, pcmChunksToPcm16 } from "../lib/warmMicrophone.js";
 import { createMicWatchdog, pcmHasSound } from "../lib/micWatchdog.js";
 import { PrerollBuffer, createWakeListener } from "../lib/wakeWord.js";
-import { UNMUTE_WORDS } from "../lib/voiceMute.js";
+import { UNMUTE_WORDS } from "../lib/spokenControls.js";
 import { VoiceStage, atStage, reportQuietRecording, reportSilentInput, reportVoiceProblem, trackState } from "../lib/voiceDiagnostics.js";
 import { announceVoicePhase, ariaKeyshortcuts, recordingInProgress, registerVoiceComposer, useDictationAutoSend, useDictationMode, useVoiceBinding, voiceShortcutLabel } from "../lib/voiceShortcut.js";
 
@@ -368,9 +369,9 @@ export default function ChatComposer({
     if (started.notice) setVoiceNotice(started.notice);
     const transcriber = createStreamingTranscriber(
       started.sessionId,
-      (text, phrase, capturedAt, endpoint) => {
+      (text, phrase, capturedAt, endpoint, pauses) => {
         if (dictationRef.current !== dictation || dictation.session?.transcriber !== transcriber) return;
-        if (dictation.live) return dictation.live.heard(text, phrase, capturedAt, endpoint);
+        if (dictation.live) return dictation.live.heard(text, phrase, capturedAt, endpoint, pauses);
         // Only new words count as speech: the recognizer answers every chunk, with the same
         // words during a pause, and those answers mustn't keep postponing the pause round.
         const newWords = Boolean(text.trim()) && text.trim() !== dictation.words.current;
@@ -475,7 +476,14 @@ export default function ChatComposer({
   // to switch to when the one it had stopped sending sound.
   async function openLiveRecorder(transcriber, watch) {
     const AudioContextConstructor = window.AudioContext || window.webkitAudioContext;
-    const stream = await navigator.mediaDevices.getUserMedia(audioInputConstraints(audioInputDeviceId));
+    const tap = openMicrophoneTap(AudioContextConstructor);
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia(audioInputConstraints(audioInputDeviceId));
+    } catch (error) {
+      void tap.close();
+      throw error;
+    }
     let stopped = false;
     const stopMicrophone = () => {
       if (stopped) return;
@@ -484,7 +492,7 @@ export default function ChatComposer({
     };
     try {
       stream.getAudioTracks?.()[0]?.addEventListener?.("ended", () => void watch.ended(), { once: true });
-      return await createLocalPcmRecorder({ stream, stopMicrophone }, AudioContextConstructor,
+      return await createLocalPcmRecorder({ stream, stopMicrophone }, tap,
         pcm => transcriber.push(pcm), level => { levelRef.current = level; }, () => {},
         (hasSound, durationMs) => watch.heard(hasSound, durationMs));
     } catch (error) {
@@ -503,10 +511,13 @@ export default function ChatComposer({
     if (!navigator.mediaDevices?.getUserMedia || !AudioContextConstructor) {
       throw atStage(new Error("Audio recording is not available in this desktop build."), VoiceStage.MICROPHONE);
     }
+    // Ready to record by the time the microphone opens, so its first sound isn't missed.
+    const tap = openMicrophoneTap(AudioContextConstructor);
     let stream;
     try {
       stream = await navigator.mediaDevices.getUserMedia(audioInputConstraints(audioInputDeviceId));
     } catch (error) {
+      void tap.close();
       throw atStage(error, VoiceStage.MICROPHONE);
     }
     // The mic is live before transcription or the audio context is ready. Both
@@ -516,6 +527,7 @@ export default function ChatComposer({
       if (stopped) return;
       stopped = true;
       stream.getTracks?.().forEach((track) => track.stop());
+      void tap.close();
     }
     if (!current()) {
       stopMicrophone();
@@ -547,7 +559,7 @@ export default function ChatComposer({
     try {
       recorder = await createLocalPcmRecorder(
         { stream, stopMicrophone },
-        AudioContextConstructor,
+        tap,
         (pcm) => (transcriber ? transcriber.push(pcm) : early.push(pcm)),
         (level) => { levelRef.current = level; },
         (signal) => {
@@ -901,8 +913,21 @@ export default function ChatComposer({
         }
         return;
       }
-      if (event?.event === "start") void start(null);
-      else if (event?.event === "stop") phoneLive()?.live?.end();
+      if (event?.event === "start") {
+        // The phone heard the wake word itself: the sound it sends next starts with it.
+        const word = event.wake ? backgroundRef.current?.wakeWord || "" : "";
+        const position = capture().preroll.position;
+        const live = phoneLive();
+        if (event.wake && live?.muted && live.live && !live.live.closed) {
+          live.wakeFrom = position;
+          live.live.unmute({ wakeWord: word });
+        } else {
+          if (word) phone.wakeWord = word;
+          void start(word ? { position, fromPhone: true } : null);
+        }
+      }
+      // A dropped connection isn't Stop: like a lost microphone, it leaves Rem's goal going.
+      else if (event?.event === "stop") phoneLive()?.live?.end(event.lost ? "Your phone disconnected." : "", false, true, false);
       else if (event?.event === "wake") {
         if (event.on) openWake();
         else closeWake();
@@ -934,7 +959,7 @@ export default function ChatComposer({
   }, [wakeWord, voiceActive, hasBackground]);
 
   // [wake]: the wake word started it; { position } is where its phrase starts in the
-  // warm microphone's cached sound. [phone]: { capture, wakeWord, listener }, the paired
+  // warm microphone's cached sound, { fromPhone } that the phone heard it. [phone]: { capture, wakeWord, listener }, the paired
   // phone's microphone (phoneMicrophone.js) instead of this computer's.
   // [resume]: instructions left from a session that ended, queued again as it starts.
   async function startLiveVoice(target, threadId, wake = null, phone = null, resume = []) {
@@ -957,6 +982,7 @@ export default function ChatComposer({
       ...identifiers,
       resume,
       wakeWord: wake && warm ? warm.wakeWord : "",
+      checkWake: Boolean(wake?.fromPhone),
       // Words heard from the phone pass the phone guard's rules before they go anywhere.
       ...(phone ? { source: "phone", screen: screenPhonePhrase } : {}),
       bridge: window.goferDesktop.computerVoice,
@@ -974,6 +1000,8 @@ export default function ChatComposer({
       // goes in one conversation in Rem's chat.
       onRem: dictation.background ? (text, extra) => sendRemVoiceMessage(text, { ...extra, session: identifiers.id })
         : (text, extra) => sendRemVoiceMessage(text, { ...extra, replyTimeoutMs: 0, session: identifiers.id }).then(sent => sent !== false),
+      // Rem reads ahead for words said while live voice waits for the phrase to end.
+      onHearing: (words, interruption) => noteHearing(words, identifiers.id, interruption),
       // The thread's own provider restructures the queue with its fast model.
       onUpdate: (queue, heard) => updateInstructionQueue(queue, heard, {
         provider: identifiers.provider || provider, model: identifiers.model || "",
@@ -981,7 +1009,7 @@ export default function ChatComposer({
       busy: () => voiceBusy.current,
       onMute: muted => setLiveMuted(dictation, muted),
       // "Unmute" is heard while muted only through the wake word's listener.
-      spokenUnmute: () => Boolean(muteListener(dictation)),
+      spokenUnmute: () => Boolean(wake?.fromPhone || muteListener(dictation)),
       onEnd(message, cancelPending, unfinished = [], started = false) {
         // Rem drops reads it made early for this session's phrases.
         if (started) noteLiveVoice("stopped", identifiers.id);
@@ -1745,8 +1773,6 @@ const VOICE_STATUS = {
   tidying: "Tidying your words",
 };
 const NO_SPEECH = /No speech was detected/;
-// How long stopping waits for the last buffer of audio to arrive: one buffer period plus margin.
-const RECORDER_TAIL_MS = 150;
 // The most sound a microphone keeps while the speech recognizer starts (see openSession).
 const EARLY_SOUND_SECONDS = 30;
 // How much of the end of the box goes with a tidy round as the text it continues.
@@ -1886,7 +1912,8 @@ function createStreamingTranscriber(sessionId, onText, onError, onNotice = () =>
           if (cancelled) return;
           // The OS recognizer failed and Raticode's offline model took over.
           if (payload.notice) onNotice(String(payload.notice));
-          onText(String(payload.text || ""), String(payload.phrase || "").trim(), capturedAt, payload.endpoint);
+          onText(String(payload.text || ""), String(payload.phrase || "").trim(), capturedAt, payload.endpoint,
+            Array.isArray(payload.pauses) ? payload.pauses : null);
         } catch (error) {
           failure = atStage(error, VoiceStage.STREAM);
           onError(failure);
@@ -1916,88 +1943,67 @@ function createStreamingTranscriber(sessionId, onText, onError, onNotice = () =>
 
 // [onBuffer](hasSound, durationMs) hears every buffer the microphone delivers, for live
 // voice's microphone watch.
-async function createLocalPcmRecorder({ stream, stopMicrophone }, AudioContextConstructor, onPcmChunk, onLevel = () => {}, onSignal = () => {}, onBuffer = () => {}) {
-  const context = new AudioContextConstructor();
-  await context.resume?.();
-  const source = context.createMediaStreamSource(stream);
-  const processor = context.createScriptProcessor(4096, 1, 1);
-  const sink = context.createGain();
+async function createLocalPcmRecorder({ stream, stopMicrophone }, tap, onPcmChunk, onLevel = () => {}, onSignal = () => {}, onBuffer = () => {}) {
   let chunks = [];
   let bufferedSamples = 0;
   let recordedSamples = 0;
   let peakLevel = 0;
   let anySound = false;
-  // Stop is waiting for the audio still on its way (see stop()).
-  let tail = null;
   const watchSilence = createSilenceWatch();
-  const streamChunkSamples = Math.max(1, Math.floor(context.sampleRate / 4));
-  sink.gain.value = 0;
 
   function flushChunks() {
     if (!bufferedSamples) return;
-    onPcmChunk(pcmChunksToPcm16(chunks, context.sampleRate));
+    onPcmChunk(pcmChunksToPcm16(chunks, tap.sampleRate));
     chunks = [];
     bufferedSamples = 0;
   }
 
-  processor.onaudioprocess = (event) => {
-    const chunk = new Float32Array(event.inputBuffer.getChannelData(0));
-    chunks.push(chunk);
-    bufferedSamples += chunk.length;
-    recordedSamples += chunk.length;
-    let hasSound = false;
-    for (const sample of chunk) {
-      if (sample !== 0) hasSound = true;
-      peakLevel = Math.max(peakLevel, Math.abs(sample));
-    }
-    anySound ||= hasSound;
-    onLevel(levelFromSamples(chunk));
-    const signal = watchSilence(hasSound, (chunk.length * 1000) / context.sampleRate);
-    if (signal) onSignal(signal);
-    onBuffer(hasSound, (chunk.length * 1000) / context.sampleRate);
-    if (bufferedSamples >= streamChunkSamples) flushChunks();
-    if (tail) {
-      const arrived = tail;
-      tail = null;
-      arrived();
-    }
-  };
-  source.connect(processor);
-  processor.connect(sink);
-  sink.connect(context.destination);
+  try {
+    await tap.listen(stream, (chunk, sampleRate) => {
+      chunks.push(chunk);
+      bufferedSamples += chunk.length;
+      recordedSamples += chunk.length;
+      let hasSound = false;
+      for (const sample of chunk) {
+        if (sample !== 0) hasSound = true;
+        peakLevel = Math.max(peakLevel, Math.abs(sample));
+      }
+      anySound ||= hasSound;
+      onLevel(levelFromSamples(chunk));
+      const signal = watchSilence(hasSound, (chunk.length * 1000) / sampleRate);
+      if (signal) onSignal(signal);
+      onBuffer(hasSound, (chunk.length * 1000) / sampleRate);
+      if (bufferedSamples >= Math.max(1, Math.floor(sampleRate / 4))) flushChunks();
+    });
+  } catch (error) {
+    void tap.close();
+    throw error;
+  }
 
   let closed = false;
   async function close() {
     if (closed) return;
     closed = true;
-    processor.onaudioprocess = null;
-    source.disconnect();
-    processor.disconnect();
-    sink.disconnect();
+    const released = tap.close();
     stopMicrophone();
-    await context.close();
+    await released;
   }
 
   return {
     state: "recording",
     // recorded is false when nothing, or only silence, reached the microphone.
     async stop() {
-      // When stop comes, up to one buffer of audio (4096 samples, about 85 ms) is still on its
-      // way to the processor, often the end of the last word, especially when letting go of a
-      // held mic. Let it arrive before closing; a stuck or closed audio context never delays stop.
+      // When stop comes, up to one buffer of audio (4096 samples, about 85 ms), and more while
+      // the window is busy, is still on its way: often the end of the last word, especially
+      // when letting go of a held mic. Let it arrive before closing; a stuck or closed audio
+      // context never delays stop.
       // For the log, should nothing usable have arrived: closing changes the state.
-      const contextState = context.state;
-      if (!closed && context.state === "running") {
-        await new Promise((resolve) => {
-          tail = resolve;
-          setTimeout(resolve, RECORDER_TAIL_MS);
-        });
-        tail = null;
-      }
+      const { state: contextState, sampleRate } = tap;
+      if (!closed) await tap.flush();
       await close();
       // signal is false when the microphone sent only zeros: muted or switched off.
       if (!recordedSamples || peakLevel < 0.003) {
-        const stats = { samples: recordedSamples, sampleRate: context.sampleRate, peak: peakLevel, anySound, contextState };
+        const stats = { samples: recordedSamples, sampleRate, peak: peakLevel, anySound, contextState };
         return { recorded: false, signal: anySound || !recordedSamples, stats };
       }
       flushChunks();

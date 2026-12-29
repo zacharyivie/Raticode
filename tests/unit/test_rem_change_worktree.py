@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import shlex
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,7 @@ from typing import Any
 import pytest
 
 from gofer.ui import rem_run_prompts as run_prompts
-from gofer.ui import worktree_setup
+from gofer.ui import ticket_patch, worktree_setup
 from gofer.ui.rem_home import RemHome
 from gofer.ui.rem_home_worktree import (
     drop_unused_worktree,
@@ -366,6 +367,89 @@ def test_dev_that_moved_during_the_review_is_rebased_checked_again_and_landed(
     no_merges(project, dev_before)
 
 
+@pytest.mark.parametrize("severity", ["blocker", "should_fix"])
+def test_a_finding_that_sends_the_work_back_keeps_it_off_dev_until_the_repair(
+    home: RemHome,  # noqa: F811
+    tmp_path: Path,
+    severity: str,
+):
+    """A reviewer can pass every criterion and still find a blocker. dev must not move
+    until a review accepts the repaired work."""
+    project = project_repository(tmp_path)
+    prepare(home, project, tmp_path)
+    dev_before = git(project, "rev-parse", "dev")
+
+    def repair(root: Path, _turn: int) -> None:
+        (root / "feature.txt").write_text("feature, without the token\n")
+        git(root, "commit", "-qam", "fix: leave the token out")
+
+    source, turns, reviews, dev_during = change_source(home, project, repair=repair)
+    found = {
+        "axis": "spec",
+        "severity": severity,
+        "file": "feature.txt",
+        "explanation": "It writes the token to the file.",
+    }
+
+    async def reviewed(**kwargs: Any):
+        async for event in source(**kwargs):
+            if event["type"] == "final" and kwargs in reviews and len(reviews) == 1:
+                body = json.loads(event["message"]["body"])
+                event = {
+                    "type": "final",
+                    "message": {"body": json.dumps({**body, "findings": [found]})},
+                }
+            yield event
+
+    home.source = reviewed
+    task = home.create_task({"request_id": "finding", **recipe(project)})["task"]
+    run = wait_run(home, task["id"], {"succeeded", "blocked"}, timeout=30)
+    assert run["state"] == "succeeded", run
+    assert len(turns) == 2 and len(reviews) == 2
+    # dev stood still through the first review, the repair and the second review.
+    assert dev_during == [dev_before] * 4
+    assert "It writes the token to the file." in turns[1]["messages"][-1]["body"]
+    # Both commits landed together once the second review accepted them.
+    assert git(project, "show", "dev:feature.txt") == "feature, without the token"
+    assert (run["landed"]["onto"], run["landed"]["commits"]) == (dev_before, 2)
+
+
+def test_work_with_a_blocker_left_after_both_repairs_never_lands(
+    home: RemHome,  # noqa: F811
+    tmp_path: Path,
+):
+    project = project_repository(tmp_path)
+    prepare(home, project, tmp_path)
+    dev_before = git(project, "rev-parse", "dev")
+    source, turns, reviews, dev_during = change_source(home, project)
+    found = {
+        "axis": "spec",
+        "severity": "blocker",
+        "file": "feature.txt",
+        "explanation": "It writes the token to the file.",
+        "origin": "earlier",
+    }
+
+    async def reviewed(**kwargs: Any):
+        async for event in source(**kwargs):
+            if event["type"] == "final" and kwargs in reviews:
+                body = json.loads(event["message"]["body"])
+                body["findings"] = [{**found, "explanation": f"Round {len(reviews)}: a token."}]
+                event = {"type": "final", "message": {"body": json.dumps(body)}}
+            yield event
+
+    home.source = reviewed
+    task = home.create_task({"request_id": "blocker", **recipe(project)})["task"]
+    run = wait_run(home, task["id"], {"succeeded", "blocked"}, timeout=30)
+    assert run["state"] == "blocked", run
+    assert len(turns) == 3 and len(reviews) == 3
+    assert "The review still has blocking findings." in run["summary_short"]
+    assert set(dev_during) == {dev_before} and git(project, "rev-parse", "dev") == dev_before
+    assert not run.get("landed")
+    # The work is kept on its branch for a retry.
+    assert git(Path(run["worktree"]["checkout"]), "show", "HEAD:feature.txt") == "feature"
+
+
 def late_commit(home: RemHome, *, files: bool) -> str:  # noqa: F811
     """A commit on the change branch the review never saw, as another process makes."""
     root = Path(running_worktree(home)["checkout"])
@@ -650,3 +734,79 @@ def test_worker_instructions_leave_worktree_and_landing_steps_to_raticode(tmp_pa
     assert "Raticode already made this task's git worktree" in worker
     assert "fast-forwards dev" in worker and "setup already ran" in worker
     assert "isn't on dev yet" in review
+
+
+@pytest.mark.parametrize("committed", ["some", "none"])
+def test_new_files_the_worker_never_added_go_back_instead_of_landing_without_them(
+    home: RemHome,  # noqa: F811
+    tmp_path: Path,
+    committed: str,
+):
+    """The reviewer reads the folder, so it passes work whose commit lacks a file. With
+    nothing committed, Rem said the work had landed although dev never moved."""
+    project = project_repository(tmp_path)
+    prepare(home, project, tmp_path)
+    dev_before = git(project, "rev-parse", "dev")
+
+    def first(root: Path) -> list[str]:
+        (root / "helper.txt").write_text("helper\n")
+        # What a stopped sandboxed command leaves behind isn't the worker's.
+        (root / ".bashrc").touch(mode=0o444)
+        if committed == "some":
+            (root / "feature.txt").write_text("feature\n")
+            git(root, "add", "feature.txt")
+            git(root, "commit", "-qm", "feat: feature")
+        return ["pytest tests/test_feature.py"]
+
+    def repair(root: Path, _turn: int) -> None:
+        git(root, "add", "helper.txt")
+        git(root, "commit", "-qm", "feat: helper")
+
+    source, turns, reviews, dev_during = change_source(home, project, first=first, repair=repair)
+    home.source = source
+    task = home.create_task({"request_id": "new-files", **recipe(project)})["task"]
+    run = wait_run(home, task["id"], {"succeeded", "blocked"}, timeout=30)
+    assert run["state"] == "succeeded", run
+    assert len(turns) == 2 and len(reviews) == 2
+    assert dev_during == [dev_before] * 4
+    sent_back = turns[1]["messages"][-1]["body"]
+    assert "new files git doesn't track" in sent_back and "helper.txt" in sent_back
+    assert ".bashrc" not in sent_back
+    assert git(project, "show", "dev:helper.txt") == "helper"
+
+
+@pytest.mark.parametrize(("action", "state"), [("cancel", "cancelled"), ("pause", "paused")])
+def test_a_stop_while_another_task_lands_keeps_the_work_off_dev(
+    home: RemHome,  # noqa: F811
+    tmp_path: Path,
+    action: str,
+    state: str,
+):
+    project = project_repository(tmp_path)
+    prepare(home, project, tmp_path)
+    dev_before = git(project, "rev-parse", "dev")
+    source, _turns, _reviews, _ = change_source(home, project)
+    home.source = source
+    # Another task is landing in this repository, and its check runs under the lock.
+    lock = ticket_patch.repository_lock(str(project))
+    lock.acquire()
+    try:
+        task = home.create_task({"request_id": "stop", **recipe(project)})["task"]
+
+        def landing() -> dict[str, Any] | None:
+            home.tick()
+            with home.store.read() as db:
+                run: dict[str, Any] = json.loads(db.execute("SELECT body FROM runs").fetchone()[0])
+            return run if run.get("phase_label") == "Landing the work on dev" else None
+
+        deadline = time.monotonic() + 30
+        while (run := landing()) is None:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        home.store.mutate_run(run["id"], {"request_id": "stop-run"}, action)
+    finally:
+        lock.release()
+    run = wait_run(home, task["id"], {"cancelled", "paused", "succeeded", "blocked"})
+    assert run["state"] == state, run
+    assert git(project, "rev-parse", "dev") == dev_before
+    assert not run.get("landed")

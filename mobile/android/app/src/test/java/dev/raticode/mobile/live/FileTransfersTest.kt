@@ -69,13 +69,15 @@ class FileTransfersTest {
         assertNull(record(id))
     }
 
-    @Test fun anOfferOverTenMebibytesIsRefused() {
+    @Test fun anOfferOfAnySizeIsTakenButOnlySmallOnesComeInChunks() {
         val id = UUID.randomUUID().toString()
-        refused(offer(id, ByteArray(0), size = FileTransfers.MAX_FILE + 1, sha = "a".repeat(64)))
+        refused(offer(id, ByteArray(0), size = -1, sha = "a".repeat(64)))
         assertNull(record(id))
-        // The limit itself is allowed.
-        assertNull(transfers.receive(state, offer(id, ByteArray(0), size = FileTransfers.MAX_FILE, sha = "a".repeat(64))))
-        assertNotNull(record(id))
+        assertNull(transfers.receive(state, offer(id, ByteArray(0), size = 5L * 1024 * 1024 * 1024, sha = "a".repeat(64))))
+        assertEquals(5L * 1024 * 1024 * 1024, record(id)!!.getLong("size"))
+        // Chunks are joined in memory, so a large file is only ever streamed.
+        refused(chunk(id, 0, bytes(FileTransfers.CHUNK), false))
+        assertTrue(blobs.blobs.isEmpty())
     }
 
     @Test fun anOfferExpiringInThePastNowOrMoreThanADayAheadIsRefused() {
@@ -112,22 +114,32 @@ class FileTransfersTest {
         assertEquals(kept, record(id).toString())
     }
 
-    @Test fun anOfferOverTheFileQuotaIsRefused() {
-        repeat(5) {
+    @Test fun filesFromTheDesktopHaveNoQuotaAndLeaveTheRoomForUploadsAlone() {
+        repeat(120) {
             assertNull(transfers.receive(state, offer(UUID.randomUUID().toString(), ByteArray(0), size = FileTransfers.MAX_FILE, sha = "a".repeat(64))))
         }
-        val over = UUID.randomUUID().toString()
-        val error = assertThrows(LiveStorageLimit::class.java) { transfers.receive(state, offer(over, bytes(1))) }
-        assertTrue(error.message!!.contains("50 MiB"))
-        assertNull(record(over))
+        assertEquals(120, state.getJSONObject("files").length())
+        transfers.offer(state, UUID.randomUUID().toString(), "small.txt", bytes(1))
+        // Past the 50 MiB uploads once stopped at.
+        repeat(8) { transfers.offer(state, UUID.randomUUID().toString(), "$it.bin", bytes(FileTransfers.MAX_FILE.toInt())) }
+        assertThrows(LiveStorageLimit::class.java) { transfers.offer(state, UUID.randomUUID().toString(), "big.bin", bytes(FileTransfers.MAX_FILE.toInt() + 1)) }
     }
 
-    @Test fun anOfferOverTheFileCountIsRefused() {
-        repeat(100) { offered(bytes(1)) }
-        val over = UUID.randomUUID().toString()
-        val error = assertThrows(LiveStorageLimit::class.java) { transfers.receive(state, offer(over, bytes(1))) }
-        assertTrue(error.message!!.contains("100-file"))
-        assertNull(record(over))
+    @Test fun uploadsTheDesktopHasMakeWayAtTheUsersLimit() {
+        val kept = FileTransfers(blobs) { 1000L }
+        fun send(name: String) = kept.offer(state, UUID.randomUUID().toString(), name, bytes(400)).getString("file_id")
+        val old = send("old.bin"); val waiting = send("waiting.bin")
+        // Nothing has arrived yet, so nothing may go.
+        val full = assertThrows(LiveStorageLimit::class.java) { send("new.bin") }
+        assertTrue(full.message!!.contains("Storage"))
+        // Just arrived: it may belong to a message still being written.
+        record(old)!!.put("state", "available")
+        assertThrows(LiveStorageLimit::class.java) { send("new.bin") }
+        record(old)!!.put("expires_at", record(old)!!.getLong("expires_at") - 3700)
+        val added = send("new.bin")
+        assertNull(record(old)); assertNotNull(record(waiting)); assertNotNull(record(added))
+        kept.cleanup(state)
+        assertFalse(old in blobs.blobs); assertTrue(waiting in blobs.blobs)
     }
 
     @Test fun aChunkFromAnotherThreadIsRefused() {

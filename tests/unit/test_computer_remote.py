@@ -32,6 +32,7 @@ class FakeDesktop:
         self.calls: list[dict[str, Any]] = []
         self.active = False
         self.paused = False
+        self.heard = ""
         self.owner = ""
         self.pending: dict[str, dict[str, Any]] = {}
         self.answers: dict[str, str] = {}
@@ -85,6 +86,7 @@ class FakeDesktop:
                 if self.pending
                 else "Rem is using your computer.",
                 "paused": self.paused,
+                "heard": self.heard,
                 "steps": 4,
                 "approvals": list(self.pending.values()),
                 # Fields the phone must never see.
@@ -210,6 +212,11 @@ def test_an_allow_from_the_phone_lets_rems_held_action_go_on(remote, desktop):
     held.join(5)
     assert finished == ["clicked"]
     assert after["approvals"] == [] and after["status"] == "Rem is using your computer."
+    # The card says what live voice just heard, as the desktop's bar does.
+    desktop.heard = "You said “open Mail”. Waiting for Rem."
+    assert send("desktop.read", "computer.status")["value"]["status"] == (
+        "Rem is using your computer. You said “open Mail”. Waiting for Rem."
+    )
     assert {"action": "answer", "id": approval, "value": "allow"} in desktop.calls
 
 

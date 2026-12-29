@@ -2,6 +2,7 @@ package dev.raticode.mobile.live
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.media.MediaDataSource
 import android.media.MediaMetadataRetriever
 import android.os.Build
@@ -28,6 +29,7 @@ object ChatMedia {
     const val CACHE = 24
     const val THUMB_SIDE = 720
     const val FULL_SIDE = 2048
+    private const val BUFFER = 64 * 1024
     private val IMAGES = setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif")
     private val VIDEOS = setOf("mp4", "m4v", "webm", "3gp", "mkv", "mov")
 
@@ -39,20 +41,36 @@ object ChatMedia {
     }
 
     /** Decodes at most [side] pixels on the longer side so one picture cannot exhaust memory. */
-    fun decodeImage(data: ByteArray, side: Int): Bitmap {
+    fun decodeImage(data: ByteArray, side: Int): Bitmap = decodeImage({ data.inputStream() }, side)
+
+    /** Like the other [decodeImage], from a stream that is opened twice: for the picture's size, then the picture. */
+    fun decodeImage(open: () -> java.io.InputStream, side: Int): Bitmap {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
+        open().buffered(BUFFER).use { BitmapFactory.decodeStream(it, null, bounds) }
         require(bounds.outWidth in 1..20000 && bounds.outHeight in 1..20000)
         var sample = 1
         while (maxOf(bounds.outWidth, bounds.outHeight) / sample > side) sample *= 2
-        return requireNotNull(BitmapFactory.decodeByteArray(data, 0, data.size, BitmapFactory.Options().apply { inSampleSize = sample }))
+        return requireNotNull(open().buffered(BUFFER).use { BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample }) })
+    }
+
+    /** Decodes with Android's own decoder, at most about 2,048 pixels on the longer side. HEIC and AVIF need a phone that reads them. */
+    @androidx.annotation.RequiresApi(29)
+    fun drawable(bytes: ByteArray): android.graphics.drawable.Drawable {
+        val source = ImageDecoder.createSource(java.nio.ByteBuffer.wrap(bytes.copyOf()))
+        return ImageDecoder.decodeDrawable(source) { decoder, info, _ ->
+            val side = maxOf(info.size.width, info.size.height)
+            var sample = 1
+            while (side / sample > FULL_SIDE) sample *= 2
+            decoder.setTargetSampleSize(sample)
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        }
     }
 
     /** The video's first frame, fitted inside [side], and its length. Fails when the phone can't read the video. */
-    fun videoPoster(data: ByteArray, side: Int): MediaPreview.Ready {
+    fun videoPoster(source: MediaDataSource, side: Int): MediaPreview.Ready {
         val retriever = MediaMetadataRetriever()
         try {
-            retriever.setDataSource(BytesSource(data))
+            retriever.setDataSource(source)
             val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0
             val hasVideo = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == "yes"
             require(hasVideo || duration > 0)
@@ -65,7 +83,7 @@ object ChatMedia {
 
     fun preview(kind: MediaKind, data: ByteArray): MediaPreview.Ready = when (kind) {
         MediaKind.IMAGE -> MediaPreview.Ready(decodeImage(data, THUMB_SIDE))
-        MediaKind.VIDEO -> videoPoster(data, THUMB_SIDE)
+        MediaKind.VIDEO -> videoPoster(BytesSource(data), THUMB_SIDE)
     }
 
     private fun fit(frame: Bitmap, side: Int): Bitmap {
@@ -114,7 +132,7 @@ object ChatMedia {
 /** A message's files in the groups [ChatMedia.group] makes. */
 data class MediaGroups<T>(val pictures: List<T>, val rows: List<T>, val gone: List<T>)
 
-/** Plays or reads verified bytes from memory, so a video never needs a plaintext copy on disk. */
+/** Plays or reads verified bytes from memory, so a video never needs a plaintext copy on disk. Closing zeroes them. */
 class BytesSource(private val data: ByteArray) : MediaDataSource() {
     override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
         if (position < 0 || position >= data.size) return -1
@@ -123,5 +141,5 @@ class BytesSource(private val data: ByteArray) : MediaDataSource() {
         return count
     }
     override fun getSize(): Long = data.size.toLong()
-    override fun close() {}
+    override fun close() { data.fill(0) }
 }

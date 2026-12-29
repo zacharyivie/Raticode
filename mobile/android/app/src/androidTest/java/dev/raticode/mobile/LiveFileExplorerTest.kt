@@ -331,13 +331,14 @@ class LiveFileExplorerTest {
             screenshot("audio")
             compose.onNodeWithContentDescription("Close").performClick()
             waitFor("back to media again", client) { tagged("explorerEntries") }
-            // Over the phone's 10 MB limit: said up front, nothing is asked of the desktop.
+            // Over 10 MB, which older desktops couldn't send: it streams. This one is empty, so the player says so.
             compose.onNodeWithTag("explorerEntries").performScrollToNode(hasTestTag("entry:huge.mp4"))
-            compose.onNodeWithText("12.0 MB · too large for the phone").assertExists()
             open("huge.mp4", client)
-            assertTrue(shows("larger than the 10 MB a phone can download"))
-            screenshot("too-large")
-            back(); back()
+            waitFor("large file read", client, 30000) { shows("This phone can't play this video.") }
+            screenshot("large-file")
+            compose.onNodeWithContentDescription("Close").performClick()
+            waitFor("back to media after the large file", client) { tagged("explorerEntries") }
+            back()
 
             // The .env file and the link never leave the computer.
             open(".env", client)

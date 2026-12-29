@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from gofer.devices.desktop_control import link_paths
+from gofer.devices.desktop_control import UPDATE_PHONE, link_paths
 from tests.unit.test_device_application import application as application
 from tests.unit.test_device_application import event
 from tests.unit.test_device_desktop_control import phone as phone
@@ -218,7 +218,8 @@ def test_symlinks_folders_and_large_files_are_not_sent(linked):
 
     assert fetch(link)["code"] == "unauthorized"
     assert fetch(brain)["code"] == "unauthorized"
-    assert fetch(big)["code"] == "invalid"
+    # An older phone app takes files up to 10 MB; one with file streams opens any size.
+    assert (fetch(big)["code"], fetch(big)["detail"]) == ("unavailable", UPDATE_PHONE)
     big.unlink()
     assert fetch(big)["code"] == "not_found"
 

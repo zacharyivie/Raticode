@@ -566,6 +566,24 @@ def test_settling_leaves_the_trigger_on_when_switched_over_again_first(
     assert len(store.list_triggers()) == 1
 
 
+def test_a_tick_finds_undone_switches_without_reading_every_task(home: RemHome) -> None:
+    with home.store.connect() as db:
+        for name, switch in {
+            "none": {},
+            "on": {"workflow_switch": {"active": True}},
+            "settled": {"workflow_switch": {"active": False, "trigger_off": True}},
+            "undone": {"workflow_switch": {"active": False, "trigger_off": False}},
+        }.items():
+            db.execute("INSERT INTO tasks VALUES(?,?)", (name, json.dumps({"id": name, **switch})))
+        # A damaged record is left out rather than stopping the others.
+        db.execute("INSERT INTO tasks VALUES('damaged', 'not json')")
+    with home.store.read() as db:
+        assert [row[0] for row in db.execute(flow.UNDONE_SWITCHES)] == ["undone"]
+        [plan] = db.execute(f"EXPLAIN QUERY PLAN {flow.UNDONE_SWITCHES}").fetchall()
+        # Only the index is read: it holds the undone switches alone.
+        assert "USING INDEX task_switch_undone" in plan["detail"]
+
+
 def test_a_cron_schedule_reads_in_words_with_its_expression_only_when_unusual() -> None:
     words = {"kind": "cron", "cron": "0 9 * * mon", "timezone": "Europe/London"}
     assert flow.describe_schedule(words) == "every Monday at 9:00 (Europe/London)"

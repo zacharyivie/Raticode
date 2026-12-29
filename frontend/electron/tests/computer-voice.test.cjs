@@ -84,6 +84,46 @@ test("live voice replies stay local to the current bar and yield to approvals", 
   assert.equal(bar.reply, "New session");
 });
 
+test("the bar shows what live voice heard until Rem answers, and words that didn't answer its question", async t => {
+  let bar;
+  const { start, control, act, owner, instruct, pause } = desktop(t, {
+    overlay: { state: view => { bar = view; }, hideMarks() {} },
+  });
+  start();
+  const hear = words => control.liveVoice("heard", "voice", owner, 0, words);
+  hear("how many rats are in rata code");
+  assert.equal(bar.hint, "You said “how many rats are in rata code”. Waiting for Rem.");
+  // The phone's card gets the same line.
+  assert.equal(control.status().heard, bar.hint);
+  // Muted right after it: the bar still says how to unmute.
+  control.liveVoice("mute", "voice", owner, 0, { muted: true, spoken: true });
+  assert.equal(bar.hint, "You said “how many rats are in rata code”. Waiting for Rem. Say “unmute” or click the microphone.");
+  control.liveVoice("mute", "voice", owner, 0, { muted: false, spoken: true });
+  hear("");
+  assert.equal(bar.hint, undefined);
+  assert.equal(control.status().heard, "");
+  hear("word ".repeat(60));
+  assert.ok(bar.hint.length < 140 && bar.hint.includes("…”"), bar.hint);
+  hear("");
+
+  // A question or a pause: words that didn't answer it looked like they were never heard.
+  await instruct("Show the next day");
+  const answer = (reply, words) => control.liveVoice("answer", "voice", owner, control.liveVoice("status", "voice", owner).interruption, { reply, words });
+  const pending = act();
+  await new Promise(resolve => setImmediate(resolve));
+  answer("", "I guess so");
+  assert.equal(bar.hint, "Heard “I guess so”. Say “yes” to allow or “no” to deny.");
+  answer("no", "No");
+  await pending;
+  assert.equal(bar.hint, undefined);
+  pause();
+  assert.equal(bar.hint, "Say “continue” or press Resume to give control back.", "the earlier miss isn't shown again");
+  answer("", "uh maybe later");
+  assert.equal(bar.hint, "Heard “uh maybe later”. Say “continue” or press Resume to give control back.");
+  answer("yes", "Continue");
+  assert.equal(bar.hint, undefined);
+});
+
 test("a live voice message stays until a newer one replaces it or its x button dismisses it", t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let bar;
@@ -427,6 +467,48 @@ test("saying pause pauses Rem but keeps the queue, and Rem looks again after Res
   await assert.rejects(act(), /Observe the screen again/);
 });
 
+test("live voice started from the phone says so when this computer is locked, until Rem answers", async t => {
+  let locked = true;
+  const asked = [];
+  const { control, owner } = desktop(t, { screenLocked: async () => { asked.push(true); return locked; } });
+  const start = async (id, message) => {
+    control.liveVoice("start", id, owner, 0, message);
+    await new Promise(resolve => setImmediate(resolve));
+    return control.status();
+  };
+  const away = await start("one", { source: "phone" });
+  assert.match(away.reply, /computer is locked/);
+  assert.equal(away.failed, true, "the phone plays its failure tone for it");
+  control.liveVoice("reply", "one", owner, 0, "Your build passed.");
+  assert.deepEqual([control.status().reply, control.status().failed], ["Your build passed.", false]);
+  control.stop();
+  locked = false;
+  assert.equal((await start("two", { source: "phone" })).reply, "");
+  control.stop();
+  // Someone at the computer can see it.
+  locked = true;
+  asked.length = 0;
+  assert.equal((await start("three")).reply, "");
+  assert.deepEqual(asked, []);
+});
+
+test("the phone's status says why its live voice ended, until the next session", t => {
+  const { control, owner } = desktop(t);
+  const end = (source, message) => {
+    control.liveVoice("start", "one", owner, 0, source ? { source } : undefined);
+    const before = control.status().replyNumber;
+    assert.equal(control.status().ending, null, "a new session starts without the last one's reason");
+    control.liveVoice("stop", "one", owner, 0, message);
+    const { active, ending, replyNumber } = control.status();
+    assert.equal(active, false);
+    return [ending, replyNumber - before];
+  };
+  assert.deepEqual(end("phone", { why: "Stopped. Rem didn't get “Open my email”.", failed: true }), [{ text: "Stopped. Rem didn't get “Open my email”.", failed: true }, 1]);
+  assert.deepEqual(end("phone", undefined), [null, 0]);
+  // Someone at the computer sees it on screen.
+  assert.deepEqual(end("", { why: "Nothing was heard.", lost: true }), [null, 0]);
+});
+
 test("the paired phone's status names the session, the queue, the reply and what the window allows", t => {
   let ready = { canStart: true, wakeWord: "computer", phoneWake: true };
   let bar;
@@ -446,6 +528,9 @@ test("the paired phone's status names the session, the queue, the reply and what
   assert.equal(busy.canStart, false, "live voice is already running");
   assert.deepEqual(busy.queue, [{ text: "Open Calendar", state: "waiting" }]);
   assert.equal(busy.reply, "Calendar is open.");
+  // The same words again are a new message for whoever listens on the phone.
+  control.liveVoice("reply", "voice", owner, 0, "Calendar is open.");
+  assert.equal(control.status().replyNumber, busy.replyNumber + 1);
   // Clear queue from the phone keeps the current instruction and drops the waiting ones.
   assert.equal(control.clearQueue(), true);
   assert.deepEqual(control.status().queue, []);
@@ -595,8 +680,11 @@ test("spoken yes and no answer approvals and Rem's question; allowing a warning 
   const taking = next();
   await flushed();
   assert.equal(bar.approvals[0].choices.length, 2);
-  assert.deepEqual(spoken(control, owner, "yes", "yes"), { ...control.liveVoice("status", "voice", owner), answered: "", needsClick: true });
+  assert.deepEqual(spoken(control, owner, "yes", "yes"), { ...control.liveVoice("status", "voice", owner), answered: "", needsClick: true, clickOnly: true });
   assert.equal(spoken(control, owner, "", "Use Auto mode").needsClick, true);
+  // The phone is told, so it doesn't ask for a spoken answer. The bar has its own words.
+  assert.equal(control.status().approvals[0].click, "any");
+  assert.equal("click" in bar.approvals[0], false);
   control.answer(bar.approvals[0].id, "Use Manual mode");
   await taking;
   // Manual mode: the first action in the app waits for an OK, given by voice.
@@ -604,6 +692,7 @@ test("spoken yes and no answer approvals and Rem's question; allowing a warning 
   await flushed();
   assert.equal(bar.approvals.length, 1);
   assert.match(bar.hint, /Say “yes” to allow or “no” to deny/);
+  assert.equal("click" in control.status().approvals[0], false);
   assert.equal(spoken(control, owner, "yes", "Go ahead").answered, "allow");
   assert.equal((await first).result.done, 1);
   // Rem's question: a choice's name, or yes for Continue.
@@ -611,6 +700,15 @@ test("spoken yes and no answer approvals and Rem's question; allowing a warning 
   await flushed();
   assert.equal(spoken(control, owner, "", "Riften.").answered, "Riften");
   assert.equal((await city).result.answer, "Riften");
+  // A choice by its place.
+  for (const [said, answer] of [["The second one.", "Riften"], ["Number three", "Solitude"], ["the last one", "Solitude"], ["First", "Whiterun"]]) {
+    const place = control.handle({ agent: owner, action: "ask", question: "Which city?", choices: ["Whiterun", "Riften", "Solitude"] });
+    await flushed();
+    assert.equal(spoken(control, owner, "", "the second one but bigger").answered, "");
+    assert.equal(spoken(control, owner, "", "number nine").answered, "");
+    assert.equal(spoken(control, owner, "", said).answered, answer, said);
+    assert.equal((await place).result.answer, answer);
+  }
   const save = control.handle({ agent: owner, action: "ask", question: "Save first?" });
   await flushed();
   assert.equal(spoken(control, owner, "yes", "Yeah").answered, "Continue");
@@ -630,7 +728,8 @@ test("a spoken yes can't allow a warning, and a spoken no refuses it like a clic
   await flushed();
   assert.match(bar.approvals[0].text, /^Warning:/);
   assert.match(bar.hint, /Say “no” to deny, or click Allow once/);
-  assert.equal(spoken(control, owner, "yes", "Yes").needsClick, true);
+  assert.equal(control.status().approvals[0].click, "allow");
+  assert.deepEqual([spoken(control, owner, "yes", "Yes")].map(({ needsClick, clickOnly }) => [needsClick, clickOnly]), [[true, undefined]]);
   assert.equal(bar.approvals.length, 1, "the warning still waits for a click");
   assert.equal(spoken(control, owner, "no", "No").answered, "deny");
   assert.equal((await taking).result.instruction, undefined);
@@ -786,6 +885,39 @@ test("Rem answers RT Computer Use's question in a session it directs, from what 
   }]);
   assert.equal(bar.reply, "Answered from what you said: “Continue: the window with the notes tab.”");
   assert.deepEqual(bar.approvals, []);
+});
+
+// Rem's record of what RT Computer Use did (rem_computer_history.py) hears what only the desktop sees.
+test("what happens on the bar reaches Rem's record, with who answered and never an unasked answer", async t => {
+  let bar;
+  const told = [];
+  const { control, owner, instruct } = desktop(t, {
+    overlay: { state: view => { bar = view; }, mark() {}, hideMarks() {} },
+    onQuestion: async ({ question }) => (question.startsWith("Which window") ? { answer: "The left one" } : { answer: "" }),
+    onActivity: async activity => { told.push(activity); throw new Error("the backend is away"); },
+  });
+  const settle = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve)); };
+  control.liveVoice("start", "voice", owner, 0, { talkToRem: true });
+  await instruct("Open my notes");
+  await control.handle({ agent: owner, action: "ask", question: "Which window?", choices: ["The left one", "The right one"] });
+  const asked = control.handle({ agent: owner, action: "ask", question: "Send it now?" });
+  await settle();
+  control.answer(bar.approvals[0].id, "Continue");
+  await asked;
+  control.pause();
+  control.resume();
+  control.stop("button");
+  await settle();
+  assert.ok(told.every(activity => activity.owner === owner));
+  for (const activity of told) delete activity.owner;
+  assert.deepEqual(told, [
+    { kind: "instruction", text: "Open my notes" },
+    { kind: "question", text: "Which window?", answer: "The left one", by: "rem" },
+    { kind: "question", text: "Send it now?", answer: "Continue", by: "user" },
+    { kind: "paused" },
+    { kind: "resumed" },
+    { kind: "stopped", text: "stopped" },
+  ]);
 });
 
 test("Rem leaves a question to the user when it can't tell, and never stops or resumes for them", async t => {
@@ -948,6 +1080,32 @@ test("a soft hold keeps input under way, holds only a new batch, and lets it go 
   assert.equal(control.status().voiceStatus, "Listening");
 });
 
+test("\"No, don't send it\" stops a batch already under way before its send key", async t => {
+  const sent = [];
+  const { control, start, owner, say, next, driver } = desktop(t, { permissions: () => ({ seen: true, auto: true }) });
+  driver.keys = async combo => { sent.push(combo); await new Promise(resolve => setTimeout(resolve, 40)); };
+  start();
+  control.liveVoice("listening", "voice");
+  say("Reply to Sam");
+  await next();
+  const batch = control.handle({ agent: owner, action: "act", screenshot: false, actions: [
+    { type: "key", keys: "ctrl+a", intent: "Select the draft" },
+    { type: "key", keys: "ctrl+c", intent: "Copy it" },
+    { type: "key", keys: "ctrl+Return", intent: "Send the mail" },
+  ] });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  // The user starts "No, don't send it": weak words, so a soft hold.
+  control.liveVoice("hold", "voice", owner, 0, { sequence: 5, soft: true });
+  const reply = await batch;
+  assert.deepEqual(sent, ["ctrl+a"], "nothing after the key under way, and never the send key");
+  assert.equal(reply.result.done, 1);
+  assert.match(reply.result.stopped, /user spoke/);
+  // The screen may have changed under the stopped batch, so Rem looks before acting again.
+  control.liveVoice("release", "voice", owner, 0, { sequence: 5, reason: "decided" });
+  await assert.rejects(control.handle({ agent: owner, action: "act", screenshot: false, actions: [{ type: "key", keys: "right", intent: "Next" }] }),
+    /Observe the screen again/);
+});
+
 test("a strong word after a soft hold stops input as a hard hold does", async t => {
   const { control, start, owner, say, next, act } = desktop(t, { permissions: () => ({ seen: true, auto: true }) });
   start();
@@ -1044,4 +1202,99 @@ test("an open turn stops waiting once it has made many Computer calls, so the ne
   const reply = await next({ finished: first.id, wait: 5 });
   assert.equal(reply.result.empty, true);
   assert.ok(Date.now() - startedAt < 1000, "it didn't wait");
+});
+
+// Rem used to spend its first step on every instruction asking to see the screen: 59 of 72
+// instructions in 17 to 22 December's live voice sessions, a median 1.55 s each.
+test("computer_next brings each instruction with a look at the screen, so Rem's next call can act", async t => {
+  const installed = [{ id: "mail.desktop", name: "Mail" }, { id: "calendar.desktop", name: "Calendar" }];
+  const { control, start, owner, say, next, driver } = desktop(t, { permissions: () => ({ seen: true, auto: true }),
+    encode: () => ({ data: "eA==", mimeType: "image/jpeg" }),
+    apps: { find: () => [], named: text => installed.filter(({ name }) => text.includes(name)) } });
+  let captures = 0;
+  let shade = 0xff;
+  driver.capture = async (rect = { width: 800, height: 600 }) => {
+    captures++;
+    return { width: rect.width, height: rect.height, data: Buffer.alloc(rect.width * rect.height * 4, shade) };
+  };
+  const sent = [];
+  driver.keys = async keys => { sent.push(keys); };
+  start();
+  say("Open Mail", "Show the next day", "Show the day after");
+  const first = await next();
+  assert.equal(first.result.instruction.text, "Open Mail");
+  assert.deepEqual(first.result.installedApps, [{ id: "mail.desktop", name: "Mail" }]);
+  assert.equal(first.result.windows[0].title, "Calendar");
+  assert.deepEqual(first.image, { data: "eA==", mimeType: "image/jpeg" });
+  // Its state is current, so the first act goes out without another look.
+  const act = state => control.handle({ agent: owner, action: "act", screenshot: false, ifState: state,
+    actions: [{ type: "key", keys: "right", intent: "Next day" }] });
+  assert.equal((await act(first.result.state)).result.done, 1);
+  assert.equal(captures, 1);
+  // The next instruction, taken by finishing this one, has its own look.
+  shade = 0x80;
+  const second = await next({ finished: first.result.instruction.id });
+  assert.equal(second.result.instruction.text, "Show the next day");
+  assert.equal(second.result.installedApps, undefined);
+  assert.ok(second.image);
+  assert.equal(captures, 2);
+  assert.equal((await act(second.result.state)).result.done, 1);
+  assert.deepEqual(sent, ["right", "right"]);
+  // Asking again for the instruction Rem is already on needs no new picture.
+  const again = await next();
+  assert.match(again.result.note, /still working/);
+  assert.equal(again.image, undefined);
+  assert.equal(captures, 2);
+  // The screen still looks as in Rem's last picture: the picture isn't sent twice.
+  const third = await next({ finished: second.result.instruction.id });
+  assert.equal(third.result.instruction.text, "Show the day after");
+  assert.equal(third.result.imageUnchanged, true);
+  assert.equal(third.image, undefined);
+  assert.equal(third.result.windows[0].title, "Calendar");
+  assert.equal(captures, 3);
+  // An empty queue has nothing to look for.
+  assert.equal((await next({ finished: third.result.instruction.id })).result.empty, true);
+  assert.equal(captures, 3);
+});
+
+test("a look that fails never loses the instruction it came with", async t => {
+  const { start, say, next, driver } = desktop(t, { permissions: () => ({ seen: true, auto: true }) });
+  start();
+  say("Open Mail");
+  driver.windows = async () => { throw new Error("The window list is unavailable."); };
+  const { result } = await next();
+  assert.equal(result.instruction.text, "Open Mail");
+  assert.equal(result.observationError, "The window list is unavailable.");
+  assert.match(result.message, /computer_observe/);
+});
+
+test("Stop during an instruction's look ends the call, and a correction keeps the instruction and blocks input", async t => {
+  for (const cut of ["stop", "correction"]) {
+    const { control, start, owner, say, next, driver } = desktop(t, { permissions: () => ({ seen: true, auto: true }) });
+    const sent = [];
+    driver.keys = async keys => { sent.push(keys); };
+    start();
+    control.liveVoice("listening", "voice");
+    say("Open Mail");
+    const windows = driver.windows;
+    let looking;
+    const started = new Promise(resolve => { looking = resolve; });
+    let list;
+    driver.windows = () => { looking(); return new Promise(resolve => { list = resolve; }); };
+    const taking = next();
+    await started;
+    if (cut === "stop") control.stop();
+    else control.liveVoice("hold", "voice", owner, 0, 5);
+    list(await windows());
+    driver.windows = windows;
+    const { result } = await taking;
+    assert.equal(typeof result.stopped, "string", cut);
+    assert.equal(result.windows, undefined, cut);
+    assert.equal(result.instruction?.text, cut === "stop" ? undefined : "Open Mail");
+    if (cut === "stop") continue;
+    control.liveVoice("release", "voice", owner, 0, 5);
+    await assert.rejects(control.handle({ agent: owner, action: "act", screenshot: false,
+      actions: [{ type: "key", keys: "right", intent: "Next day" }] }), /Observe the screen again/);
+    assert.deepEqual(sent, []);
+  }
 });

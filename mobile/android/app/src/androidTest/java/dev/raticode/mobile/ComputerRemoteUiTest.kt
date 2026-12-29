@@ -3,20 +3,28 @@ package dev.raticode.mobile
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.unit.dp
 import dev.raticode.mobile.live.ComputerRemote
 import dev.raticode.mobile.live.DesktopViews
+import dev.raticode.mobile.live.LiveClient
 import dev.raticode.mobile.live.ComputerMicMode
 import dev.raticode.mobile.ui.ComputerLiveActions
+import dev.raticode.mobile.ui.ComputerRemoteBanner
 import dev.raticode.mobile.ui.ComputerRemoteContent
 import androidx.compose.ui.graphics.asImageBitmap
+import dev.raticode.mobile.ui.LiveScreen
+import dev.raticode.mobile.ui.NavBarPrefs
 import dev.raticode.mobile.ui.RaticodeTheme
+import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -42,6 +50,17 @@ class ComputerRemoteUiTest {
         compose.waitForIdle()
         Screenshots.take("raticode-computer-remote-$name.png")
     }
+
+    /** The banner is one line: no taller than a touch target. */
+    private fun assertOneLine(tag: String = "computerRemote") {
+        compose.onNodeWithTag(tag).assertHeightIsEqualTo(48.dp)
+    }
+    /** The sheet's own close action, on its drag handle. */
+    private fun closeSheet() {
+        compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss)).performSemanticsAction(SemanticsActions.Dismiss)
+        compose.waitForIdle()
+    }
+    private fun details(textTag: String = "computerRemoteStatus") = compose.onNodeWithTag(textTag).performClick()
 
     /** The desktop's RT Computer Use service, reduced to its gate's held approvals and its admin answers. */
     private class StandInDesktop {
@@ -117,14 +136,17 @@ class ComputerRemoteUiTest {
         val replies = mutableListOf<() -> Unit>()
         show(desktop, sent, delayed = replies)
 
+        compose.onNodeWithTag("computerRemoteReview").performClick()
         compose.onNodeWithTag("computerAnswer-a1-allow").performClick()
         compose.onNodeWithTag("computerAnswer-a1-allow").assertIsNotEnabled()
         compose.onNodeWithTag("computerAnswer-a1-deny").assertIsNotEnabled()
-        val stop = compose.onNodeWithTag("computerRemoteStop")
+        val stop = compose.onNodeWithTag("computerSheetStop")
         stop.assertIsEnabled()
+        compose.onNodeWithTag("computerRemoteStop").assertIsEnabled()
         screenshot("answer-pending")
         stop.performClick()
         stop.assertIsNotEnabled().performTouchInput { click() }
+        compose.onNodeWithTag("computerRemoteStop").assertIsNotEnabled()
         compose.waitForIdle()
         assertEquals(listOf("answer", "stop"), sent.map { it.getString("control") })
         assertFalse(desktop.active)
@@ -167,10 +189,15 @@ class ComputerRemoteUiTest {
         val rem = thread { if (gate.await(10, TimeUnit.SECONDS) && desktop.answers["a1"] == "allow") clicked = true }
         val sent = mutableListOf<JSONObject>()
         show(desktop, sent)
-        compose.onNodeWithText("Rem is using your computer").assertIsDisplayed()
-        compose.onNodeWithText("Let Rem use Firefox?").assertIsDisplayed()
-        compose.onNodeWithText("In Firefox").assertIsDisplayed()
+        assertOneLine()
+        compose.onNodeWithTag("computerRemoteStatus").assertTextEquals("Let Rem use Firefox?")
+        compose.onNodeWithTag("computerRemoteStop").assertIsDisplayed()
         screenshot("waiting")
+        compose.onNodeWithTag("computerRemoteReview").performClick()
+        compose.onNodeWithText("Rem is using your computer").assertIsDisplayed()
+        compose.onNode(hasText("Let Rem use Firefox?") and hasAnyAncestor(hasTestTag("computerApproval-a1"))).assertIsDisplayed()
+        compose.onNodeWithText("In Firefox").assertIsDisplayed()
+        screenshot("review")
         assertFalse(clicked)
 
         compose.onNodeWithTag("computerAnswer-a1-allow").assertTextEquals("Allow").performClick()
@@ -179,7 +206,8 @@ class ComputerRemoteUiTest {
         assertTrue("Rem's held action went on after Allow on the phone", clicked)
         assertEquals("allow", sent.single().getString("value"))
         assertEquals("a1", sent.single().getString("approval_id"))
-        compose.onNodeWithTag("computerApproval-a1").assertDoesNotExist()
+        compose.onNodeWithTag("computerSheet").assertDoesNotExist()
+        assertOneLine()
         compose.onNodeWithTag("computerRemoteStatus").assertTextEquals("Rem is using your computer.")
         screenshot("allowed")
     }
@@ -191,6 +219,7 @@ class ComputerRemoteUiTest {
         val rem = thread { if (gate.await(10, TimeUnit.SECONDS) && desktop.answers["a2"] == "allow") sentEmail = true }
         val sent = mutableListOf<JSONObject>()
         show(desktop, sent)
+        compose.onNodeWithTag("computerRemoteReview").performClick()
         compose.onNodeWithTag("computerAnswer-a2-deny").assertTextEquals("Deny").performClick()
         compose.waitForIdle()
         rem.join(10_000)
@@ -204,7 +233,9 @@ class ComputerRemoteUiTest {
         desktop.hold("a3", "question", "", "You moved the mouse. Should I keep going?", listOf("Continue", "Stop"))
         val sent = mutableListOf<JSONObject>()
         show(desktop, sent)
-        compose.onNodeWithText("You moved the mouse. Should I keep going?").assertIsDisplayed()
+        assertOneLine()
+        compose.onNodeWithTag("computerRemoteReview").performClick()
+        compose.onNodeWithTag("computerApproval-a3").assertIsDisplayed()
         screenshot("question")
         compose.onNodeWithTag("computerAnswer-a3-Continue").performClick()
         compose.waitForIdle()
@@ -217,15 +248,18 @@ class ComputerRemoteUiTest {
         val sent = mutableListOf<JSONObject>()
         val opened = mutableListOf<String>()
         show(desktop, sent, opened)
-        compose.onNodeWithTag("computerRemoteStatus").assertTextEquals("You paused Rem. Tap Resume to give control back.")
+        compose.onNodeWithTag("computerRemoteStatus").assertTextEquals("You paused Rem")
+        assertOneLine()
         screenshot("paused")
         compose.onNodeWithTag("computerRemoteResume").performClick()
         compose.waitForIdle()
         assertFalse(desktop.paused)
         compose.onNodeWithTag("computerRemoteResume").assertDoesNotExist()
 
+        details()
         compose.onNodeWithTag("computerRemoteOpen").performClick()
         assertEquals(listOf("thread-computer-1"), opened)
+        compose.onNodeWithTag("computerSheet").assertDoesNotExist()
 
         compose.onNodeWithTag("computerRemoteStop").performClick()
         compose.waitForIdle()
@@ -269,6 +303,11 @@ class ComputerRemoteUiTest {
                 }
             }
         }
+        assertOneLine()
+        compose.onNodeWithTag("computerRemoteStatus").assertTextEquals("Listening · Rem is looking at your screen.")
+        compose.onNodeWithContentDescription("Phone mic on", substring = true).assertIsDisplayed()
+        screenshot("live-line")
+        details()
         compose.onNodeWithTag("computerRemoteVoice").assertTextEquals("Phone mic on · Listening")
         compose.onNodeWithText("Now").assertIsDisplayed()
         compose.onNodeWithText("Turn the volume down").assertIsDisplayed()
@@ -277,19 +316,25 @@ class ComputerRemoteUiTest {
         screenshot("live-listening")
 
         compose.onNodeWithTag("computerQueueClear").performClick()
-        compose.onNodeWithTag("computerTalkStop").performClick()
+        compose.onNodeWithTag("computerSheetTalkStop").performClick()
         compose.waitForIdle()
         assertEquals(listOf("clear_queue"), sent.map { it.getString("control") })
         assertEquals(1, stopped)
         compose.onNodeWithTag("computerPreviewToggle").performClick()
         compose.waitForIdle()
         compose.onNodeWithContentDescription("Your computer's screen").assertDoesNotExist()
-        compose.onNodeWithText("Show screen").assertIsDisplayed()
+        compose.onNodeWithText("Show screen").performClick()
+        assertTrue(previewShown)
+        // Closing the sheet ends the preview, so the computer stops sending pictures nobody sees.
+        closeSheet()
+        compose.onNodeWithTag("computerSheet").assertDoesNotExist()
+        assertFalse(previewShown)
     }
 
     @Test fun whileIdleThePhoneCanStartLiveVoiceOrListenForTheWakeWord() {
         var talked = 0
         val wake = mutableListOf<Boolean>()
+        var read by mutableStateOf(false)
         var mic by mutableStateOf(ComputerMicMode.OFF)
         val idle = view(JSONObject().put("supported", true).put("active", false).put("can_start", true).put("wake_word", "computer"))
         compose.setContent {
@@ -298,7 +343,8 @@ class ComputerRemoteUiTest {
                     Column(Modifier.safeDrawingPadding()) {
                         ComputerRemoteContent(idle, connected = true, desktopControl = true, requests = ComputerRemote.Requests(),
                             live = ComputerLiveActions(mic, null, false, onTalk = { talked++ }, onStopTalking = {},
-                                onWake = { wake += it; mic = if (it) ComputerMicMode.WAKE else ComputerMicMode.OFF }, onPreview = {})) { _, _ -> }
+                                onWake = { wake += it; mic = if (it) ComputerMicMode.WAKE else ComputerMicMode.OFF }, onPreview = {},
+                                wakeOn = mic == ComputerMicMode.WAKE, readUpdates = read, onReadUpdates = { read = it })) { _, _ -> }
                         // Without the live channel (an older desktop) an idle computer shows nothing, as before.
                         ComputerRemoteContent(idle, connected = true, desktopControl = true, requests = ComputerRemote.Requests()) { _, _ -> }
                     }
@@ -307,15 +353,27 @@ class ComputerRemoteUiTest {
         }
         compose.onNodeWithText("RT Computer Use is ready").assertIsDisplayed()
         compose.onAllNodesWithTag("computerReady").assertCountEquals(1)
+        assertOneLine("computerReady")
         screenshot("live-ready")
         compose.onNodeWithTag("computerTalk").performClick()
         assertEquals(1, talked)
+        details("computerReadyStatus")
+        screenshot("live-ready-details")
         compose.onNodeWithText("Listen for “computer”").performClick()
         compose.waitForIdle()
-        compose.onNodeWithTag("computerReadyStatus").assertTextEquals("Say “computer” and your request.")
+        compose.onNodeWithTag("computerSheetStatus").assertTextEquals("Say “computer” and your request, with the screen off too. Nothing you say leaves this phone before the word.")
+        // Reading updates aloud is a choice, off until it's made.
+        compose.onNodeWithTag("computerReadUpdates").assertIsOff().performClick()
+        compose.waitForIdle()
+        assertTrue(read)
+        screenshot("live-wake-details")
+        compose.onNodeWithText("Stop listening for “computer”").assertIsDisplayed()
+        closeSheet()
+        compose.onNodeWithTag("computerReadyStatus").assertTextEquals("Listening for “computer”")
         compose.onNodeWithTag("computerTalk").assertDoesNotExist()
+        assertOneLine("computerReady")
         screenshot("live-wake")
-        compose.onNodeWithText("Stop listening for “computer”").performClick()
+        compose.onNodeWithTag("computerWakeStop").performClick()
         compose.waitForIdle()
         assertEquals(listOf(true, false), wake)
     }
@@ -326,9 +384,140 @@ class ComputerRemoteUiTest {
                 ComputerRemoteContent(liveView(), connected = true, desktopControl = true, requests = ComputerRemote.Requests()) { _, _ -> }
             }
         }
-        compose.onNodeWithTag("computerRemote").assertIsDisplayed()
+        assertOneLine()
+        details()
+        compose.onNodeWithTag("computerSheetStop").assertIsDisplayed()
         compose.onNodeWithTag("computerQueue").assertDoesNotExist()
-        compose.onNodeWithTag("computerTalk").assertDoesNotExist()
+        compose.onNodeWithTag("computerSheetTalk").assertDoesNotExist()
         compose.onNodeWithTag("computerPreviewToggle").assertDoesNotExist()
+    }
+
+    @Test fun longWordsAndErrorsStayOnOneLineAndReadInFullInTheSheet() {
+        val long = "Rem wants to: send the email to Sam about the delivery on Friday\nand attach the signed contract from Downloads"
+        val waiting = view(JSONObject().put("supported", true).put("active", true).put("label", "Rem").put("status", "Rem is waiting for your OK.")
+            .put("approvals", JSONArray().put(JSONObject().put("id", "a1").put("kind", "action").put("app", "Thunderbird").put("text", long))
+                .put(JSONObject().put("id", "a2").put("kind", "app").put("app", "Firefox").put("text", "Let Rem use Firefox?"))))
+        val idle = view(JSONObject().put("supported", true).put("active", false).put("can_start", true).put("wake_word", "computer"))
+        val refused = "Your computer didn't answer. Check the connection and try again."
+        var shown by mutableStateOf(waiting)
+        compose.setContent {
+            RaticodeTheme(darkTheme = false) {
+                Surface(Modifier.fillMaxSize()) {
+                    Column(Modifier.safeDrawingPadding().width(320.dp)) {
+                        ComputerRemoteContent(shown, connected = true, desktopControl = true, requests = ComputerRemote.Requests(), error = refused,
+                            live = ComputerLiveActions(ComputerMicMode.OFF, null, false, {}, {}, {}, {})) { _, _ -> }
+                    }
+                }
+            }
+        }
+        assertOneLine()
+        compose.onNodeWithTag("computerRemoteReview").assertIsDisplayed()
+        compose.onNodeWithTag("computerRemoteStop").assertIsDisplayed()
+        screenshot("long-line")
+        compose.onNodeWithTag("computerRemoteReview").performClick()
+        compose.onNodeWithText(long).assertIsDisplayed()
+        compose.onNodeWithTag("computerAnswer-a2-allow").assertIsDisplayed()
+        compose.onNodeWithTag("computerRemoteError").assertTextEquals(refused)
+        screenshot("long-review")
+        compose.runOnIdle { shown = idle }
+        compose.onNodeWithTag("computerSheet").assertDoesNotExist()
+        assertOneLine("computerReady")
+        screenshot("error-line")
+        details("computerReadyStatus")
+        compose.onNodeWithTag("computerRemoteError").assertTextEquals(refused)
+    }
+
+    /** The app's own screen, paired with a stand-in desktop, going from page to page along its bottom bar. */
+    @Test fun theBannerLeavesTheBrowserAloneAndComesBackOnOtherPages() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as android.app.Application
+        val savedBar = NavBarPrefs.load(app)
+        NavBarPrefs.save(app, listOf("Threads", "Browser", "Files"))
+        try {
+            val client = compose.runOnUiThread { TestClients.make(app) }
+            compose.waitUntil(10000) { client.loaded }
+            compose.runOnIdle {
+                client.publish("paired", true); client.publish("connected", true); client.publish("desktopControl", true)
+                client.publish("desktopComputerUse", true); client.publish("desktopComputerLive", true)
+                client.publish("desktopViews", mapOf(ComputerRemote.STATUS to
+                    view(JSONObject().put("supported", true).put("active", false).put("can_start", true).put("wake_word", "computer"))))
+            }
+            compose.setContent { RaticodeTheme(darkTheme = true) { LiveScreen(liveClient = client, startPage = "Threads") } }
+            val bar = hasAnyAncestor(hasTestTag("desktopNavigation"))
+            assertOneLine("computerReady")
+            compose.onNodeWithTag("computerTalk").assertIsDisplayed()
+            screenshot("page-threads")
+
+            compose.onNode(hasContentDescription("Browser") and bar).performClick()
+            compose.onNodeWithTag("computerReady").assertDoesNotExist()
+            screenshot("page-browser")
+            // Rem starting work, or waiting for an answer, doesn't bring it back there.
+            compose.runOnIdle { client.publish("desktopViews", mapOf(ComputerRemote.STATUS to liveView())) }
+            compose.onNodeWithTag("computerRemote").assertDoesNotExist()
+
+            compose.onNode(hasContentDescription("Threads") and bar).performClick()
+            assertOneLine()
+            compose.onNodeWithTag("computerRemoteStop").assertIsEnabled()
+            screenshot("page-threads-active")
+        } finally { NavBarPrefs.save(app, savedBar) }
+    }
+
+    /** What the computer sends over the live channel, given to the client as its connection does. */
+    private fun LiveClient.receive(type: String, fields: JSONObject.() -> Unit) {
+        LiveClient::class.java.getDeclaredMethod("receiveLive", JSONObject::class.java).apply { isAccessible = true }
+            .invoke(this, JSONObject().put("version", 2).put("type", type).apply(fields))
+    }
+    private fun LiveClient.state(fields: JSONObject.() -> Unit) = receive("live.computer") { put("state", JSONObject().put("supported", true).apply(fields)) }
+    private fun waitForLine(tag: String, words: String) =
+        compose.waitUntil(ComputerRemote.ERROR_LINE_MS + 7000) { compose.onAllNodes(hasTestTag(tag) and hasTextExactly(words)).fetchSemanticsNodes().isNotEmpty() }
+
+    @Test fun anErrorGivesTheLineBackToWhatRemIsDoingAndEndsWithItsSession() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as android.app.Application
+        val client = compose.runOnUiThread { TestClients.make(app) }
+        compose.waitUntil(10000) { client.loaded }
+        compose.runOnIdle {
+            client.publish("connected", true); client.publish("desktopControl", true)
+            client.publish("desktopComputerUse", true); client.publish("desktopComputerLive", true)
+        }
+        compose.setContent { RaticodeTheme(darkTheme = true) { Surface(Modifier.fillMaxSize()) { Column(Modifier.safeDrawingPadding()) { ComputerRemoteBanner(client) {} } } } }
+        fun working(session: String, status: String, paused: Boolean = false) = client.state {
+            put("active", true); put("label", "Rem"); put("session", session); put("status", status); put("paused", paused); put("thread_id", "thread-computer-1")
+        }
+        fun refuse(detail: String) = client.receive("live.result") { put("id", java.util.UUID.randomUUID().toString()); put("ok", false); put("code", "unavailable"); put("detail", detail) }
+        val refused = "Your computer couldn't do that. Try again."
+
+        working("one", "Rem is looking at your screen.")
+        waitForLine("computerRemoteStatus", "Rem is looking at your screen.")
+        refuse(refused)
+        waitForLine("computerRemoteStatus", refused)
+        // A state right behind the error doesn't take it away before it can be read.
+        working("one", "Rem is typing.")
+        compose.waitForIdle()
+        compose.onNodeWithTag("computerRemoteStatus").assertTextEquals(refused)
+        screenshot("error-new")
+        waitForLine("computerRemoteStatus", "Rem is typing.")
+        screenshot("error-seen")
+        details()
+        compose.onNodeWithTag("computerRemoteError").assertTextEquals(refused)
+        closeSheet()
+
+        refuse(refused)
+        waitForLine("computerRemoteStatus", refused)
+        working("one", "", paused = true)
+        waitForLine("computerRemoteStatus", "You paused Rem")
+        compose.onNodeWithTag("computerRemoteResume").assertIsDisplayed()
+
+        // The next session starts without the old error, on the line and in the details.
+        working("two", "Rem is opening Firefox.")
+        waitForLine("computerRemoteStatus", "Rem is opening Firefox.")
+        details()
+        compose.onNodeWithTag("computerRemoteError").assertDoesNotExist()
+        closeSheet()
+
+        // While idle nothing more may arrive, and the line still goes back.
+        client.state { put("active", false); put("can_start", true) }
+        waitForLine("computerReadyStatus", "RT Computer Use is ready")
+        refuse(refused)
+        waitForLine("computerReadyStatus", refused)
+        waitForLine("computerReadyStatus", "RT Computer Use is ready")
     }
 }

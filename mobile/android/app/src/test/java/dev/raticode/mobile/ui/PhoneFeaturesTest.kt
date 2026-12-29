@@ -17,7 +17,7 @@ class PhoneFeaturesTest {
     }
 
     @Test fun moreAndThePhonesOwnSettingsWorkWithoutAComputer() {
-        listOf(LiveNavigation.MORE, LiveNavigation.NAV_BAR, LiveNavigation.PEOPLE, LiveNavigation.APP_LOCK, LiveNavigation.OPEN_WITH)
+        listOf(LiveNavigation.MORE, LiveNavigation.NAV_BAR, LiveNavigation.PEOPLE, LiveNavigation.APP_LOCK, LiveNavigation.OPEN_WITH, LiveNavigation.STORAGE)
             .forEach { assertFalse(it, PhoneFeatures.needsComputer(it)) }
     }
 

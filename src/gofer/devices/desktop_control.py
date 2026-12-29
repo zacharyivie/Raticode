@@ -82,7 +82,7 @@ from typing import Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from gofer.devices import app_log
-from gofer.devices.files import MAX_FILE
+from gofer.devices.files import MAX_FILE, FileTarget
 from gofer.devices.registry import PairingError
 from gofer.devices.tailnet import is_tailnet_address
 from gofer.devices.wake import clean_address, hardware_address, private_ipv4
@@ -258,6 +258,9 @@ def _verified_work_view(numbers: Any) -> dict[str, Any] | None:
     }
 
 
+UPDATE_PHONE = (
+    "This file is larger than 10 MB. Update Raticode on this phone to open files of any size."
+)
 OUTSIDE = "Only files in an open desktop project or the Second Brain can go to this phone."
 SENSITIVE = (
     "This file may hold passwords, keys or sign-ins, so a link can't send it. "
@@ -1621,13 +1624,17 @@ def _linked_file(candidates: list[str], base: str | None) -> Path:
             continue
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
             raise Refused("unauthorized", "Only regular files, not links or folders, can be sent.")
-        if info.st_size > MAX_FILE:
-            raise Refused("invalid", "This file is larger than the 10 MB phone limit.")
         found = path
         break
     if found is None:
         raise Refused("not_found", "That file no longer exists on the desktop.")
     return found
+
+
+def _event_sized(path: Path) -> None:
+    """Refuse a file too large for file events, which only an older phone app still uses."""
+    if path.stat().st_size > MAX_FILE:
+        raise Refused("unavailable", UPDATE_PHONE)
 
 
 def _snapshot_refused(exc: PairingError) -> Refused:
@@ -2371,19 +2378,13 @@ class DesktopControl:
             before = _text(params.get("before"), 128)
             through = _text(params.get("through"), 128)
             root = _text(params.get("root_id"), 128)
-            if not before and not root:
+            if "root_id" in params and (not root or through):
+                raise Refused("invalid", "Choose a conversation thread.")
+            if not root and not before:
                 raise Refused("invalid", "Choose where the earlier messages end.")
             try:
                 if root:
-                    # A search result opens by ID without walking back through unrelated chat.
-                    messages = store.conversation_thread(root)
-                    if before:
-                        # Only a visible reply in this thread can be its cursor.
-                        end = next((i for i, m in enumerate(messages) if m["id"] == before), None)
-                        if not end:
-                            raise KeyError(before)
-                        messages = messages[:end]
-                    page = {"messages": messages, "root_id": root}
+                    page = store.conversation_page(root, before, count_earlier=True)
                 else:
                     page = store.page(before, through=through or None)
                     page["reply_extras"] = store.reply_extras(page["messages"])
@@ -2409,8 +2410,7 @@ class DesktopControl:
 
             # The newest window of the chat; the phone pages back with rem.history.
             conversation = store.conversation()
-            # Each group of replies the messages the phone gets touch comes whole: the
-            # phone gets the newest PHONE_WINDOW of them (_rem_home).
+            # Only include groups touched by the newest PHONE_WINDOW messages.
             conversation["reply_extras"] = store.reply_extras(
                 [*conversation["messages"], *conversation.get("waiting", [])][-PHONE_WINDOW:]
             )
@@ -2744,6 +2744,7 @@ class DesktopControl:
                 "run_there": self.computers is not None,
                 "media": True,
                 "file_links": True,
+                "file_streams": True,
                 "attachment_files": True,
                 "task_retention": True,
                 "rich_results": True,
@@ -2785,6 +2786,10 @@ class DesktopControl:
                 # Phones send live records (live.watch, live.control, live.audio) instead of
                 # polling computer.status only while this is on (see phone_live).
                 "computer_live": self.computer.available(),
+                "phone_tools": True,
+                # Phones that hear the wake word themselves start live voice with "wake"
+                # only on desktops that say so here.
+                "computer_wake": self.computer.available(),
                 # Phones read workflows.runs, every workflow's runs in one list, only
                 # from desktops that say so here.
                 "workflow_runs": self.workflows.available(),
@@ -3026,6 +3031,9 @@ class DesktopControl:
             # Replies group under their root message (reply_root on a reply, replies on
             # its root); reply_extras are those groups' messages from outside these.
             "reply_groups": True,
+            "conversation_pages": True,
+            # Changes on Clear history, even if new messages arrived before the next poll.
+            "conversation_id": _text(conversation.get("id"), 128),
             "reply_extras": grouped,
             # The Conversations pane: each conversation thread, newest activity first.
             "conversation_threads": _conversation_threads(snapshot.get("conversation_threads")),
@@ -3038,6 +3046,7 @@ class DesktopControl:
             "files_thread": self.files_thread(peer),
             "media": True,
             "file_links": True,
+            "file_streams": True,
             "attachment_files": True,
             "task_retention": True,
             "rich_results": True,
@@ -3157,14 +3166,23 @@ class DesktopControl:
         catalog = self.projects(peer)
         window, extras = self._reply_groups(page["messages"], page.get("reply_extras") or [])
         items = self._phone_messages(peer, window, data, catalog)
-        shown = _newest(items)
-        if page.get("root_id") and len(shown) < len(items):
-            # A long thread still needs its first message to open. Use the room
-            # normally reserved for other groups' messages to keep that root.
-            shown = items[:1] + shown
+        if "has_more" in page:
+            # Always keep the root, including when the newest replies fill the byte
+            # budget. The next cursor is the first reply that actually reached the phone.
+            replies = _newest(items[1:])
+            if len(items) > 1 and not replies:
+                raise Refused("unavailable", "This reply is too large for the phone.")
+            shown = [items[0], *replies]
+        else:
+            shown = _newest(items)
         grouped = _newest(self._phone_messages(peer, extras, data, catalog), REPLY_EXTRAS_BUDGET)
         return {
             "messages": shown,
+            **(
+                {"has_more": page["has_more"] or len(shown) < len(items)}
+                if "has_more" in page
+                else {}
+            ),
             "reply_extras": grouped,
             "earlier": int(page.get("earlier") or 0) + len(items) - len(shown),
             "tickets": _ticket_index(data.get("tickets"), _shown_keys([*shown, *grouped], [])),
@@ -3286,11 +3304,16 @@ class DesktopControl:
                 if not reason:
                     continue
             clean = _alert_text if reason else _text
+            body = clean(message.get("body"), 1500)
+            step = message.get("computer_step")
+            if isinstance(step, dict) and step.get("step"):
+                # What RT Computer Use needs the user to do, first: an alert shows two lines.
+                body = f"{_alert_text(step['step'], 600)}\n{body}"
             found.append(
                 {
                     "id": _text(message.get("id"), 128),
                     "kind": "task_update" if update else "reply",
-                    "body": clean(message.get("body"), 1500),
+                    "body": body,
                     "created_at": _text(message.get("created_at"), 80),
                     "title": clean(work.get("title"), 160),
                     "needs_user": work.get("needs_user") is True,
@@ -3321,8 +3344,17 @@ class DesktopControl:
         if not isinstance(files, list) or not files or not self._asked_by(peer, message):
             return []
         identity = _text(message.get("id"), 128)
+        streams = self.app.streams.used_by(peer)
         result = []
         for position, item in enumerate(files[:REM_FILES]):
+            if streams:
+                shown = self._streamed_reply(item)
+                if shown:
+                    # Read when the phone opens it (stream_target), so nothing is copied here.
+                    source = f"raticode-reply-file:{peer}:{identity}:{position}"
+                    shown["file_id"] = str(uuid5(NAMESPACE_URL, source))
+                    result.append({**shown, "position": position})
+                continue
             row = self.db.execute(
                 "SELECT file,name,size FROM device_rem_files WHERE peer=? AND message=? "
                 "AND position=?",
@@ -3331,6 +3363,12 @@ class DesktopControl:
             if row is None:
                 # Rem approved these files when it wrote the reply, including ones outside
                 # its open folders that the user asked for by path (rem_home.reply_files).
+                shown = self._streamed_reply(item)
+                if shown and shown["size"] > MAX_FILE:
+                    # Too large for an older phone app. Its row says so there, and this
+                    # isn't kept, so updating the app is enough to open the file.
+                    result.append({"file_id": str(uuid4()), **shown})
+                    continue
                 offer = self._offer(peer, item, roots, own_folder=True)
                 row = (offer["file_id"], offer["name"], offer["size"]) if offer else (None, "", 0)
                 self.db.execute(
@@ -3340,6 +3378,69 @@ class DesktopControl:
             if row[0]:
                 result.append({"file_id": row[0], "name": row[1], "size": row[2]})
         return result
+
+    @staticmethod
+    def _streamed_reply(item: Any) -> dict[str, Any] | None:
+        """A reply file's name and size now, or None when it is gone or can't be shown."""
+        path = Path(str(item.get("path") or "")) if isinstance(item, dict) else None
+        if path is None or not path.is_absolute() or not _phone_name(path.name[:160]):
+            return None
+        try:
+            info = path.lstat()
+        except (OSError, ValueError):
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        return {"name": path.name[:160], "size": info.st_size}
+
+    def stream_target(self, peer: str, source: dict[str, Any]) -> FileTarget:
+        """The file a phone's stream names, after every check a file event makes.
+
+        ``source`` names a message, a link, a project file or an offer, never a path the
+        phone made up. Called inside the registry lock.
+        """
+        kind = source.get("kind")
+        params = {key: value for key, value in source.items() if key != "kind"}
+        if kind == "offer":
+            # A file offered in a shared thread; the thread's own grant covers it.
+            offered: FileTarget = self.app.offered_target(peer, params)
+            return offered
+        if not self.allowed(peer):
+            raise Refused("unauthorized", "Use Raticode from this phone is off.")
+        if kind == "link":
+            return self._link_target(peer, params)[0]
+        if kind == "attachment":
+            return self._attachment_target(peer, params)
+        if kind == "explorer":
+            return self._explorer_target(peer, params)[0]
+        if kind == "reply":
+            return self._reply_target(peer, params)
+        raise Refused("invalid", "This file can't be opened from the phone.")
+
+    def _reply_target(self, peer: str, params: dict[str, Any]) -> FileTarget:
+        """A file Rem sent with a reply to this phone, by its place on that reply."""
+        message_id, position = params.get("message_id"), params.get("position")
+        if (
+            not isinstance(message_id, str)
+            or not 0 < len(message_id) <= 200
+            or type(position) is not int
+            or not 0 <= position < REM_FILES
+        ):
+            raise Refused("invalid", "This file can't be opened from the phone.")
+        message = self._need(self.rem, "Rem").store.find_message(message_id)
+        files = (message or {}).get("files")
+        if (
+            message is None
+            or not isinstance(files, list)
+            or position >= len(files)
+            or not isinstance(files[position], dict)
+            or not self._asked_by(peer, message)
+        ):
+            raise Refused("not_found", "This file is no longer in Rem's chat.")
+        # Rem approved these files when it wrote the reply (rem_home.reply_files).
+        return self._scoped_path(
+            Path(str(files[position].get("path") or "")), self._rem_roots(peer), own_folder=True
+        )
 
     def _offer(
         self, peer: str, item: Any, roots: list[str], *, own_folder: bool = False
@@ -3356,7 +3457,20 @@ class DesktopControl:
     def _offer_path(
         self, peer: str, path: Path, roots: list[str], *, own_folder: bool = False
     ) -> dict[str, Any]:
-        """Offer one file from Rem's folders on the phone's Rem chat channel.
+        """Offer one file from Rem's folders on the phone's Rem chat channel."""
+        target = self._scoped_path(path, roots, own_folder=own_folder)
+        thread = self.files_thread(peer)
+        try:
+            # The scoped snapshot refuses symlinks and anything but a regular file.
+            offer: dict[str, Any] = self.app.files.snapshot(peer, thread, target.root, target.path)
+        except PairingError as exc:
+            raise _snapshot_refused(exc) from None
+        self.app._emit(peer, {"thread_id": thread, "request_id": str(uuid4())}, "file.offer", offer)
+        return offer
+
+    @staticmethod
+    def _scoped_path(path: Path, roots: list[str], *, own_folder: bool = False) -> FileTarget:
+        """Where one file from Rem's folders is read from, or a refusal.
 
         ``own_folder`` is for files Rem chose for its chat: files already on one of its
         replies, and links in its chat replies that the user taps. One outside the open
@@ -3377,16 +3491,7 @@ class DesktopControl:
             inside = [path.parent]
         if not inside:
             raise Refused("unauthorized", OUTSIDE)
-        thread = self.files_thread(peer)
-        try:
-            # The scoped snapshot refuses symlinks and anything but a regular file.
-            offer: dict[str, Any] = self.app.files.snapshot(
-                peer, thread, max(inside, key=lambda r: len(r.parts)), path
-            )
-        except PairingError as exc:
-            raise _snapshot_refused(exc) from None
-        self.app._emit(peer, {"thread_id": thread, "request_id": str(uuid4())}, "file.offer", offer)
-        return offer
+        return FileTarget(max(inside, key=lambda r: len(r.parts)), path)
 
     def _rem_roots(self, peer: str) -> list[str]:
         """Folders Rem may send files from, as ``rem.home`` offers them."""
@@ -3488,11 +3593,13 @@ class DesktopControl:
                 return text, True
         return "", False
 
-    def _file_link(self, peer: str, params: dict[str, Any]) -> dict[str, Any]:
-        """Offer the file a tapped link names, without asking Rem or any model.
+    def _link_target(
+        self, peer: str, params: dict[str, Any]
+    ) -> tuple[FileTarget, dict[str, Any] | None]:
+        """The file a tapped link names, and the shared thread's context if it is in one.
 
-        The link must be in a message Rem or an agent wrote, so the phone can't
-        name paths of its own. The scoped snapshot then decides, exactly as for
+        No model runs. The link must be in a message Rem or an agent wrote, so the phone can't
+        name paths of its own. The scoped open then decides, exactly as for
         files Rem attaches, whether the file may leave the desktop.
         """
         source = params.get("source")
@@ -3544,26 +3651,38 @@ class DesktopControl:
             if context is None
             else [p["root"] for p in context.get("projects") or [] if p.get("root")] + [base],
         )
+        if context is not None:
+            try:
+                return self.app.thread_target(context, path), context
+            except PairingError as exc:
+                raise _snapshot_refused(exc) from None
+        # Rem's chat may send any file the desktop account can read, as its reply
+        # files do; a link in a task thread stays within the open folders.
+        return (
+            self._scoped_path(path, roots or self._rem_roots(peer), own_folder=source == "rem"),
+            None,
+        )
+
+    def _file_link(self, peer: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Offer the file a tapped link names to a phone that takes file events."""
+        target, context = self._link_target(peer, params)
+        path, thread = target.path, _text(params.get("thread_id"), 128)
+        _event_sized(path)
         channel = thread if context is not None else self.files_thread(peer)
         key = hashlib.sha256(str(path).encode("utf-8", "surrogatepass")).hexdigest()
         previous = self.db.execute(
             "SELECT file FROM device_link_files WHERE peer=? AND thread=? AND path=?",
             (peer, channel, key),
         ).fetchone()
-        if context is not None:
-            try:
-                offer = self.app._thread_snapshot(peer, thread, context, path)
-            except PairingError as exc:
-                raise _snapshot_refused(exc) from None
-            self.app._emit(
-                peer, {"thread_id": thread, "request_id": str(uuid4())}, "file.offer", offer
+        try:
+            offer: dict[str, Any] = self.app.files.snapshot(
+                peer, channel, target.root, path, target.identity
             )
-        else:
-            # Rem's chat may send any file the desktop account can read, as its reply
-            # files do; a link in a task thread stays within the open folders.
-            offer = self._offer_path(
-                peer, path, roots or self._rem_roots(peer), own_folder=source == "rem"
-            )
+        except PairingError as exc:
+            raise _snapshot_refused(exc) from None
+        self.app._emit(
+            peer, {"thread_id": channel, "request_id": str(uuid4())}, "file.offer", offer
+        )
         # A repeated tap replaces the earlier copy unless the phone is downloading it.
         if (
             previous is not None
@@ -3583,6 +3702,18 @@ class DesktopControl:
             "thread_id": channel,
         }
 
+    def _explorer_target(
+        self, peer: str, params: dict[str, Any]
+    ) -> tuple[FileTarget, os.stat_result]:
+        """A file in an open project, checked by the file explorer's rules."""
+        from gofer.devices import file_explorer
+
+        data_dir = getattr(self.rem, "data_dir", None)
+        _, root, path, info = file_explorer.offer_target(
+            self.projects(peer), params, Path(data_dir) if data_dir else None
+        )
+        return FileTarget(root, path), info
+
     def _file_open(self, peer: str, params: dict[str, Any]) -> dict[str, Any]:
         """Offer a file the phone's file explorer opened, from an open project only.
 
@@ -3594,10 +3725,8 @@ class DesktopControl:
         """
         from gofer.devices import file_explorer
 
-        data_dir = getattr(self.rem, "data_dir", None)
-        _, root, path, info = file_explorer.offer_target(
-            self.projects(peer), params, Path(data_dir) if data_dir else None
-        )
+        (root, path, _, _), info = self._explorer_target(peer, params)
+        _event_sized(path)
         channel = self.files_thread(peer)
         key = hashlib.sha256(str(path).encode("utf-8", "surrogatepass")).hexdigest()
         previous = self.db.execute(
@@ -3790,6 +3919,26 @@ class DesktopControl:
         if isinstance(message.get("reply_root"), str) and message["reply_root"]:
             # The root of the group of replies this message is in (rem_chat_replies).
             item["reply_root"] = _text(message["reply_root"], 128)
+            if "reply_seq" in message:
+                item["reply_seq"] = message["reply_seq"]
+                item["previous_reply_seq"] = message["previous_reply_seq"]
+        running = message.get("running_task")
+        if isinstance(running, dict) and running.get("question") and running.get("open"):
+            # A running task waits on this answer: it shows even while its replies are closed.
+            item["open_question"] = True
+        step = message.get("computer_step")
+        if message.get("role") != "user" and isinstance(step, dict):
+            # What only the user can do before RT Computer Use goes on, or what went wrong,
+            # with Continue (rem.computer_continue) while ``open``. It shows even while its
+            # replies are closed.
+            item["computer_step"] = {
+                "label": _text(step.get("label"), 80),
+                "step": _alert_text(step.get("step"), 600),
+                "open": step.get("open") is True,
+                "note": _text(step.get("note"), 200),
+            }
+            if step.get("open") is True:
+                item["open_question"] = True
         group = _reply_summary(message.get("replies"))
         if group:
             item["replies"] = group
@@ -4283,7 +4432,13 @@ class DesktopControl:
                 ]
             try:
                 if not sent:
-                    rem.submit_message(message, source="phone")
+                    turn = self.app.live.phone_turn(peer, request)
+                    if turn and not (
+                        identifiers or source or refers_to or replaces or "screen" in message
+                    ):
+                        rem.submit_message(message, source="phone", phone_turn=turn)
+                    else:
+                        rem.submit_message(message, source="phone")
             except Exception:
                 # Only this message's new copies: kept files still belong to the earlier one.
                 self._discard(rem, uploaded)
@@ -4304,6 +4459,19 @@ class DesktopControl:
             if not isinstance(identity, str) or not 0 < len(identity) <= 128:
                 raise Refused("invalid", "Take back a message from this chat.")
             rem.take_back(identity)
+            return self._rem_home(peer)
+        if op == "rem.computer_continue":
+            # Continue under Rem's line about RT Computer Use's goal: the same goal goes on
+            # where it stopped. Refused, with the reason, when it can't.
+            identity = params.get("message_id")
+            if not isinstance(identity, str) or not 0 < len(identity) <= 128:
+                raise Refused("invalid", "Choose a message from this chat.")
+            try:
+                rem.continue_computer(identity)
+            except KeyError:
+                raise Refused("not_found", "That message is no longer in Rem's chat.") from None
+            except ValueError as exc:
+                raise Refused("conflict", str(exc)[:300]) from None
             return self._rem_home(peer)
         if op == "rem.send_to":
             # Send to… under the user's message: the Rem they chose answers it instead.
@@ -4505,13 +4673,7 @@ class DesktopControl:
 
         def work() -> None:
             try:
-                chosen = voice_tidy.current(None, rem)
-                context = (
-                    voice_tidy.chat_context(rem)
-                    if chosen.get("available") and chosen.get("context")
-                    else ""
-                )
-                result = voice_tidy.tidy(heard, chosen, data_dir, context=context)
+                result = voice_tidy.tidy_for_chat(heard, rem, data_dir)
             except Exception as exc:  # noqa: BLE001 - the phone still gets its words back
                 logger.warning("Phone voice tidy failed: %s", type(exc).__name__)
                 result = {"text": heard, "tidied": False, "reason": "Tidying failed."}
@@ -4733,12 +4895,12 @@ class DesktopControl:
             raise Refused(code, str(exc)[:1000]) from None
         return self._rem_decisions({"decisions": changed})
 
-    def _rem_attachment(self, peer: str, params: dict[str, Any]) -> dict[str, Any]:
-        """Offer one file attached to the user's message in Rem's chat to the phone.
+    def _attachment_target(self, peer: str, params: dict[str, Any]) -> FileTarget:
+        """One file attached to the user's message in Rem's chat.
 
         The phone names the message and the attachment, never a path. The file is read
         from Rem's chat attachment folder, where the desktop window and every phone's
-        uploads are stored, through the same scoped snapshot as any other phone file.
+        uploads are stored, through the same scoped open as any other phone file.
         """
         from gofer.ui.chat_media import attachment_thread_dir
         from gofer.ui.rem_home import REM_ATTACHMENT_THREAD
@@ -4777,17 +4939,18 @@ class DesktopControl:
         path = folder / storage
         if not path.is_file():
             raise Refused("not_found", "This file is no longer on the desktop.")
-        if path.stat().st_size > MAX_FILE:
-            raise Refused(
-                "unavailable",
-                "This file is larger than the 10 MB the phone can hold. Open it on the desktop.",
-            )
         # The stored name has a unique prefix; the phone gets the name it was attached with.
         name = _text(attachment.get("name"), 160)
+        return FileTarget(folder, path, name=name if _phone_name(name) else None)
+
+    def _rem_attachment(self, peer: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Offer one of the user's attachments to a phone that takes file events."""
+        target = self._attachment_target(peer, params)
+        _event_sized(target.path)
         thread = self.files_thread(peer)
         try:
             offer: dict[str, Any] = self.app.files.snapshot(
-                peer, thread, folder, path, name=name if _phone_name(name) else None
+                peer, thread, target.root, target.path, name=target.name
             )
         except PairingError as exc:
             if str(exc) == "scoped_file_unavailable":

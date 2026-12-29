@@ -1,6 +1,7 @@
 package dev.raticode.mobile.ui
 
 import android.graphics.SurfaceTexture
+import android.media.MediaDataSource
 import android.media.MediaPlayer
 import android.view.Surface
 import android.view.TextureView
@@ -82,7 +83,7 @@ internal fun RemMediaFile(client: LiveClient, file: RemFile, kind: MediaKind, on
             MediaImageViewer(shown, file.name, loading = full == null && !failed,
                 note = if (failed && shown == null) "This picture couldn't be read on this phone." else null, onClose = { viewing = false })
         }
-        MediaKind.VIDEO -> VideoPlayerDialog(file.name, remember(poster) { poster?.asImageBitmap() }, load = { done -> client.readMedia(file.id, done) },
+        MediaKind.VIDEO -> VideoPlayerDialog(file.name, remember(poster) { poster?.asImageBitmap() }, load = { done -> client.openMedia(file.id, done) },
             onClose = { viewing = false }, onOpenElsewhere = { viewing = false; onOpen(file.id, file.name) })
     }
 }
@@ -320,30 +321,31 @@ private fun GalleryPicture(label: String, ready: Boolean, poster: android.graphi
 }
 
 /**
- * A full-screen player for a downloaded video. It plays the verified bytes from memory and zeroes them when
- * closed. When this phone can't play the format, it offers another app instead.
+ * A full-screen player for a video or sound, which it plays while it loads and closes at the end. [poster] stands in for the
+ * picture until the video shows its first frame. When this phone can't play the format, it offers another app instead.
  */
 @Composable
-internal fun VideoPlayerDialog(label: String, poster: ImageBitmap?, load: ((ByteArray?) -> Unit) -> Unit, onClose: () -> Unit,
+internal fun VideoPlayerDialog(label: String, poster: ImageBitmap?, load: ((MediaDataSource?) -> Unit) -> Unit, onClose: () -> Unit,
                                onOpenElsewhere: (() -> Unit)?, audio: Boolean = false) {
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        var data by remember { mutableStateOf<ByteArray?>(null) }
+        var data by remember { mutableStateOf<MediaDataSource?>(null) }
         var problem by remember { mutableStateOf<String?>(null) }
+        var showing by remember { mutableStateOf(false) }
         DisposableEffect(Unit) {
             var open = true
-            load { bytes -> if (!open) bytes?.fill(0) else if (bytes == null) problem = "This video couldn't be read on this phone." else data = bytes }
+            load { source -> if (!open) source?.close() else if (source == null) problem = "This ${if (audio) "sound file" else "video"} couldn't be read. Check that your computer is connected." else data = source }
             onDispose { open = false }
         }
         Box(Modifier.fillMaxSize().background(Color.Black).testTag("videoPlayer")) {
-            val bytes = data
-            if (bytes != null && problem == null) VideoSurface(bytes, label, if (audio) "sound file" else "video") { problem = it }
+            val source = data
+            if (source != null && problem == null) VideoSurface(source, label, if (audio) "sound file" else "video", onShowing = { showing = true }) { problem = it }
             // Sound has no picture: show what is playing instead of a black frame.
             if (audio && problem == null) Column(Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Icon(ThreadIcons.Music, null, Modifier.size(72.dp), tint = Color.White.copy(alpha = .8f))
                 Text(label, color = Color.White, textAlign = TextAlign.Center, style = MaterialTheme.typography.titleMedium)
             }
-            else if (problem == null) {
+            else if (problem == null && !showing) Box(Modifier.fillMaxSize().testTag("videoLoading")) {
                 if (poster != null) Image(poster, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
                 CircularProgressIndicator(Modifier.align(Alignment.Center).size(28.dp), color = Color.White, strokeWidth = 2.dp)
             }
@@ -360,7 +362,7 @@ internal fun VideoPlayerDialog(label: String, poster: ImageBitmap?, load: ((Byte
 }
 
 @Composable
-private fun BoxScope.VideoSurface(data: ByteArray, label: String, noun: String, onProblem: (String) -> Unit) {
+private fun BoxScope.VideoSurface(data: MediaDataSource, label: String, noun: String, onShowing: () -> Unit, onProblem: (String) -> Unit) {
     val player = remember(data) { MediaPlayer() }
     var playing by remember(data) { mutableStateOf(false) }
     var prepared by remember(data) { mutableStateOf(false) }
@@ -369,13 +371,16 @@ private fun BoxScope.VideoSurface(data: ByteArray, label: String, noun: String, 
     var seeking by remember(data) { mutableStateOf<Float?>(null) }
     var aspect by remember(data) { mutableFloatStateOf(16f / 9f) }
     val failed by rememberUpdatedState(onProblem)
+    val shown by rememberUpdatedState(onShowing)
     DisposableEffect(data) {
         player.setOnPreparedListener { duration = it.duration.coerceAtLeast(0); prepared = true; it.start(); playing = true }
         player.setOnVideoSizeChangedListener { _, w, h -> if (w > 0 && h > 0) aspect = w.toFloat() / h }
-        player.setOnCompletionListener { playing = false; position = duration }
+        player.setOnInfoListener { _, what, _ -> if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) shown(); false }
+        player.setOnCompletionListener { playing = false; position = duration; shown() }
         player.setOnErrorListener { _, _, _ -> playing = false; failed("This phone can't play this $noun."); true }
-        runCatching { player.setDataSource(BytesSource(data)); player.prepareAsync() }.onFailure { failed("This phone can't play this $noun.") }
-        onDispose { player.release(); data.fill(0) }
+        runCatching { player.setDataSource(data); player.prepareAsync() }.onFailure { failed("This phone can't play this $noun.") }
+        // Closed first: a player waiting for a part that isn't here yet would hold up its own release.
+        onDispose { data.close(); player.release() }
     }
     // Leaving the app pauses playback, as other players do.
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -384,7 +389,14 @@ private fun BoxScope.VideoSurface(data: ByteArray, label: String, noun: String, 
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
-    LaunchedEffect(playing) { while (playing) { runCatching { position = player.currentPosition }; delay(250) } }
+    LaunchedEffect(playing) {
+        while (playing) {
+            runCatching { position = player.currentPosition }
+            // For a player that never says when its first frame showed.
+            if (position > 0) shown()
+            delay(250)
+        }
+    }
     fun toggle() {
         if (!prepared) return
         runCatching { if (playing) player.pause() else { if (position >= duration && duration > 0) player.seekTo(0); player.start() } }

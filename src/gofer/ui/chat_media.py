@@ -477,7 +477,9 @@ def start_chat_transcription(
     return result
 
 
-def stream_chat_transcription(payload: dict[str, Any]) -> dict[str, str | bool]:
+def stream_chat_transcription(
+    payload: dict[str, Any],
+) -> dict[str, str | bool | list[tuple[int, float]]]:
     session = _get_transcription_session(payload)
     pcm = _decode_audio_payload(payload, maximum=CHAT_AUDIO_CHUNK_MAX_BYTES)
     if len(pcm) % 2:
@@ -497,9 +499,17 @@ def stream_chat_transcription(payload: dict[str, Any]) -> dict[str, str | bool]:
                 pcm, discard_on_endpoint=discard, live_voice=True, answering=answering
             )
             phrase = _combined_transcription(finals)
+            heard: dict[str, str | bool | list[tuple[int, float]]] = {
+                "text": partial,
+                "phrase": phrase,
+            }
             if discard and finals:
-                return {"text": partial, "phrase": phrase, "endpoint": True}
-            return {"text": partial, "phrase": phrase}
+                heard["endpoint"] = True
+            # Where the user paused in the phrase, for the spoken controls in it. Two phrases
+            # finished by one chunk are joined, so the offsets would no longer fit.
+            if len(finals) == 1 and phrase and session.recognizer.pauses is not None:
+                heard["pauses"] = list(session.recognizer.pauses)
+            return heard
         speech = session.speech
         if speech is not None and not speech.failure:
             speech.push(pcm)
@@ -508,7 +518,7 @@ def stream_chat_transcription(payload: dict[str, Any]) -> dict[str, str | bool]:
         if switched:
             _fall_back_to_offline(session)
         text = _accept_offline_audio(session, pcm)
-        result: dict[str, str | bool] = {"text": text}
+        result: dict[str, str | bool | list[tuple[int, float]]] = {"text": text}
         if switched:
             result.update({"engine": session.engine, "notice": session.notice})
         return result

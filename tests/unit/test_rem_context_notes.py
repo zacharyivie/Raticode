@@ -75,14 +75,14 @@ def root(tmp_path: Path) -> Path:
 class Store:
     def __init__(self, config: dict[str, Any]) -> None:
         self.config = config
+        self.snapshot: dict[str, Any] = {}
 
     @contextmanager
     def read(self) -> Iterator[None]:
         yield None
 
     def setting(self, db: None, name: str) -> dict[str, Any]:
-        assert name == "config"
-        return self.config
+        return {"config": self.config, "workspace_snapshot": self.snapshot}[name]
 
 
 def server(tmp_path: Path, library: BrainLibrary, root: Path, brain_ids: list[str]) -> Any:
@@ -317,19 +317,17 @@ def test_notes_past_the_cap_get_a_shorter_passage_then_stop() -> None:
 
 def test_rem_sees_the_newest_desktop_threads_and_how_many_there_are(tmp_path: Path) -> None:
     fake = server(tmp_path, None, tmp_path, [])  # type: ignore[arg-type]
-    fake.rem_home.store.config.update(
-        brain={"enabled": False},
-        workspace_snapshot={
-            "threads": [
-                {"id": f"t{n}", "title": f"Thread {n}", "updatedAt": f"2026-11-{n + 1:02d}"}
-                for n in range(30)
-            ]
-        },
-    )
+    fake.rem_home.store.config.update(brain={"enabled": False})
+    fake.rem_home.store.snapshot = {
+        "threads": [
+            {"id": f"t{n}", "title": f"Thread {n}", "updatedAt": f"2026-11-{n + 1:02d}"}
+            for n in range(30)
+        ]
+    }
     desktop = GoferUiServer._rem_home_context(fake, "anything")["desktop"]
     assert [t["id"] for t in desktop["threads"]] == [
         f"t{n}" for n in range(29, 29 - DESKTOP_LISTED, -1)
     ]
     assert desktop["threads_total"] == 30
     # The stored snapshot keeps every thread for the threads lookup.
-    assert len(fake.rem_home.store.config["workspace_snapshot"]["threads"]) == 30
+    assert len(fake.rem_home.store.snapshot["threads"]) == 30

@@ -165,6 +165,7 @@ from gofer.rattish.trigger_approval import (
 )
 from gofer.rattish.triggers import (
     MAX_MISSED_COUNTED,
+    OFF_WHILE_QUEUED,
     PAUSED_SKIP_MESSAGE,
     RUNS_ONLY_WHILE_RUNNING_NOTICE,
     Approval,
@@ -1842,8 +1843,19 @@ class TriggerEngine:
         with self._lock:
             for trigger_id in list(self._waiting):
                 waiting = self._waiting[trigger_id]
+                # As the trigger is now: it may have been turned off, or its approval,
+                # limits or inputs changed, since this start joined the queue.
+                trigger = self._triggers.get(trigger_id)
+                if trigger is not None and not trigger.enabled:
+                    del self._waiting[trigger_id]
+                    self.store.update_event(
+                        waiting.event_id, status="skipped", message=OFF_WHILE_QUEUED
+                    )
+                    continue
                 if not self._may_try(trigger_id, now):
                     continue
+                if trigger is not None:
+                    waiting.occurrence = replace(waiting.occurrence, trigger=trigger)
                 try:
                     if self._workflow_busy(waiting.occurrence.trigger.source_path):
                         continue

@@ -104,8 +104,9 @@ test("a file silent past the limit is stopped with what it started, and named in
 });
 
 test("a file that keeps printing is not stopped, however long it runs", async () => {
-  const script = "let n = 0; const timer = setInterval(() => { console.log(n); if (++n === 6) { clearInterval(timer); } }, 100);";
-  const lane = runLane("chatty", ["-e", script], { silenceMs: 400 });
+  // The limit leaves room for Node's own start on a busy computer; the file runs longer.
+  const script = "let n = 0; const timer = setInterval(() => { console.log(n); if (++n === 8) { clearInterval(timer); } }, 400);";
+  const lane = runLane("chatty", ["-e", script], { silenceMs: 2500 });
   await lane.done;
   assert.equal(lane.silentFor, null);
   assert.equal(lane.code, 0);

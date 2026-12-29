@@ -25,6 +25,7 @@ import contextvars
 import hashlib
 import json
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -38,12 +39,15 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 from pydantic import ValidationError
 
 from gofer.core.turn_context import payload_sizes
+from gofer.devices.phone_tools import MATCHES, OUTCOMES, checked_tool
 from gofer.ui import rem_decisions as decision_book
 from gofer.ui import rem_home_memory as memory_book
 from gofer.ui import rem_plans as plans
 from gofer.ui import rem_task_after as after_tasks
 from gofer.ui import rems
+from gofer.ui.rem_computer_use import HISTORY_RULES
 from gofer.ui.rem_home_lookups import LABELS as LOOKUP_LABELS
+from gofer.ui.rem_home_lookups import UNTRUSTED as UNTRUSTED_LOOKUPS
 from gofer.ui.rem_home_lookups import RemLookups, task_listing
 from gofer.ui.rem_home_models import (
     Decision,
@@ -118,8 +122,12 @@ def in_background(read: Callable[[], Read], name: str) -> Future[Read]:
 
 def voice_read_key(session: str, query: str, interruption: int = 0) -> str:
     """The tag of reads made for [query], said in live voice session [session] after its
-    [interruption]th takeover or question: reads from before one never fit after it."""
-    digest = hashlib.sha256(query.encode("utf-8")).hexdigest()
+    [interruption]th takeover or question: reads from before one never fit after it.
+
+    Case and punctuation don't count: the speech model may still change them between the
+    words read for while they were being said and the finished phrase."""
+    words = " ".join(re.findall(r"[\w'’]+", query.lower()))
+    digest = hashlib.sha256(words.encode("utf-8")).hexdigest()
     return f"{session}:{interruption}:{digest}"
 
 
@@ -131,7 +139,8 @@ def voice_interruption(message: dict[str, Any]) -> int:
 
 @dataclass(frozen=True)
 class EarlyReads:
-    """Recall and the workspace, read early for a spoken phrase while Rem answered another.
+    """Recall and the workspace, read early for a spoken phrase: while Rem answered another,
+    or while live voice waited for the silence that ends the phrase.
 
     ``key`` (voice_read_key) says which words, in which live voice session, they were read
     for; ``reads`` resolves to ``{"recall": ..., "workspace": ...}``. A reply uses them only
@@ -497,6 +506,7 @@ class ReplyPrompt:
         turn_rules: Callable[..., str],
         started: float | None = None,
         early: EarlyReads | None = None,
+        phone_call: Callable[[dict[str, str]], str] | None = None,
     ) -> None:
         # When this reply began (time.monotonic) and how long each slow read of its
         # preparation took, in seconds, for the log line before the first model call.
@@ -508,6 +518,7 @@ class ReplyPrompt:
         self.home, self.config, self.query, self.projects = home, config, query, projects
         self.memories, self.memory_settings = memories, memory_settings
         self.decided_book = decided_book
+        self.phone_call = phone_call
         self.from_phone, self.from_workflow = from_phone, from_workflow
         self.workflow_acts, self.outside_input = workflow_acts, outside_input
         # The clock, the chat rules and the rules of one message come from RemHome's caller.
@@ -636,6 +647,11 @@ class ReplyPrompt:
         self.decided = ""
         # Task changes the repaired decision still had malformed, taken out of it.
         self.left_out: list[ControlProblem] = []
+        # Whether the last decision's reads showed the model RT Computer Use's own words
+        # (the computer lookup): untrusted, so its caller keeps it from starting work.
+        self.read_untrusted = False
+        # The same for any decision of this reply: a failed one's raw answer isn't kept.
+        self.saw_untrusted = False
 
     def build(self, request: dict[str, Any]) -> PromptBlocks:
         """The decision prompt for [request]; the same records either way.
@@ -748,8 +764,13 @@ class ReplyPrompt:
             self.steps["recall"] = 0.0
         return early.reads
 
-    def decide(self, prompt: str, seen_screen: bool = False) -> Decision:
-        """Rem's decision for [prompt], after any recall reads and one repair."""
+    def decide(
+        self, prompt: str, seen_screen: bool = False, *, computer_refusal: str = ""
+    ) -> Decision:
+        """Rem's decision for [prompt], after any recall reads and one repair.
+
+        [computer_refusal] says why this decision may not read what RT Computer Use did.
+        """
         config, query = self.config, self.query
         # Which part of a slow reply's preparation was slow.
         together = self.together()
@@ -774,8 +795,10 @@ class ReplyPrompt:
         # Reads chosen while the model saw phone screen text may quote it, and the reads
         # are stored with any delegated task. They help that answer only and aren't kept.
         reads = [] if seen_screen else self.recall_requests
+        self.read_untrusted = False
         # What this prompt already shows, so a later read adds only what's new.
         shown, threads_shown = dict(self.shown_messages), set(self.shown_threads)
+        checked_contacts = False
         for attempt in range(READ_ATTEMPTS + 2):
             self.home.authorize(config, {})
             if self.home.conversation_cancel.is_set():
@@ -783,6 +806,39 @@ class ReplyPrompt:
             # Every ask after the first follows a read, a lookup or the
             # note that no reads remain.
             self.raw = self._ask(prompt, sizes, "read" if attempt else "first")
+            if "phone_tool" in self.raw:
+                tool = checked_tool(self.raw["phone_tool"], query)
+                if (
+                    not self.phone_call
+                    or seen_screen
+                    or not tool
+                    or (
+                        tool["name"] == "contacts"
+                        and (checked_contacts or attempt >= READ_ATTEMPTS)
+                    )
+                    or set(self.raw) != {"phone_tool"}
+                ):
+                    return Decision(
+                        reply="I couldn't verify that phone request. Nothing was opened or sent."
+                    )
+                lookup = tool["name"] == "contacts"
+                self.home._turn_label(
+                    "Looking for a contact" if lookup else "Check your phone to continue"
+                )
+                status = self.phone_call(tool)
+                if self.home.conversation_cancel.is_set():
+                    raise InterruptedError("Rem was interrupted")
+                if lookup and status in MATCHES:
+                    checked_contacts = True
+                    prompt += "\nPhone lookup result: " + encode({**tool, "status": status})
+                    prompt += (
+                        " (saved_only means no saved match and no contacts permission). "
+                        "Call or text with the original name to let the user choose, or reply now."
+                    )
+                    continue
+                # The phone reports the outcome. No second side effect or speculative success.
+                self.decided = prompt
+                return Decision(reply=OUTCOMES.get(status, OUTCOMES["unknown"]))
             if "recall" not in self.raw:
                 break
             if attempt == READ_ATTEMPTS + 1:
@@ -809,8 +865,19 @@ class ReplyPrompt:
                     brain_library=self.home.brain_library,
                     data_dir=self.home.data_dir,
                     linked_threads=self.recall_reader.linked_threads,
+                    workspace_snapshot=self.home.store.workspace_snapshot,
                     commit_landing=self.home.commit_landing,
+                    computer_refusal=computer_refusal,
                 ).run(request.lookups)
+                if not computer_refusal and any(
+                    lookup.kind in UNTRUSTED_LOOKUPS for lookup in request.lookups
+                ):
+                    # From here the model has RT Computer Use's own words: like a screen's,
+                    # reads it picks now may quote them, and aren't kept for a worker.
+                    if not self.read_untrusted:
+                        prompt += "\n" + HISTORY_RULES
+                    self.read_untrusted = self.saw_untrusted = seen_screen = True
+                    reads = []
             if not request.reads_chat():
                 # Lookups alone: fresh facts for this answer, never replayed for a
                 # worker, which can look them up itself.

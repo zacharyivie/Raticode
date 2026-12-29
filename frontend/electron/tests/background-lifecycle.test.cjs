@@ -35,6 +35,7 @@ test('cold startup creates the shell while backend and terminal readiness are pe
   const context = {
     shellPathReady: new Promise(resolve => { releaseShellPath = resolve; }),
     BrowserWindow: {}, session: {}, protocol: { handle() {} }, startReportPdfService: async () => ({ env: {} }),
+    startThumbnailService: async () => ({ env: {} }), thumbnailService: undefined,
     reportPdfService: undefined, agentBrowserService: undefined,
     startAgentBrowserService: async () => ({}), agentBrowser: { handle() {} }, agentBrowserCapabilities: {},
     removeLegacyAgentBrowserConnection() {}, getGoferDataDir: () => '/data',

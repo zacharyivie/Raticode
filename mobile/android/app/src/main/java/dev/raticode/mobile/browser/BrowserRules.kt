@@ -34,7 +34,7 @@ object BrowserRules {
         data class Load(val url: String) : Target
         /** A plain http page: explain, and offer the https address and the phone's browser. */
         data class Insecure(val url: String) : Target
-        /** Another app handles it (mail, phone, maps, store, intent links). Opens only after the user agrees. */
+        /** Another app handles it (mail, phone, maps, store, intent links). Opens only after a tap, and some only after a question (see [opensOnTap]). */
         data class App(val url: String) : Target
         /** Never opened: scripts, local files, content providers and browser-internal pages. */
         data class Blocked(val url: String, val reason: String) : Target
@@ -106,6 +106,41 @@ object BrowserRules {
             else -> Target.Blocked(url, BLOCKED_OTHER)
         }
     }
+
+    private val WAITS = setOf("mailto", "sms", "smsto", "mms", "geo")
+    private val PHONE = Regex("^tel:(//)?[+0-9().,;=a-z_ -]+$", RegexOption.IGNORE_CASE)
+
+    /**
+     * Whether a tap on a link to [url] opens its app without a question. The apps for these only show the number, message,
+     * mail or place, and wait for the user to call or send. A number with `*` or `#`, plain or percent-encoded, asks
+     * first: phones read some of those as commands.
+     */
+    fun opensOnTap(url: String): Boolean = when (val scheme = SCHEME.find(url)?.groupValues?.get(1)?.lowercase()) {
+        "tel" -> PHONE.matches(url.replace("%20", " ").replace("%2B", "+", ignoreCase = true).replace("%28", "(").replace("%29", ")"))
+        else -> scheme in WAITS
+    }
+
+    private val GOOGLE = Regex("google\\.([a-z]{2,3}|com?\\.[a-z]{2})")
+
+    /** Whether [url] is a page of Google Maps or Waze, which their apps also open. */
+    fun mapPage(url: String): Boolean {
+        val host = host(url)
+        val path = url.substringAfter("://").substringBefore('?').substringBefore('#').substringAfter('/', "").lowercase()
+        return when {
+            host == "maps.app.goo.gl" -> path.isNotEmpty()
+            host == "goo.gl" || GOOGLE.matches(host) -> path == "maps" || path.startsWith("maps/")
+            host.startsWith("maps.") -> GOOGLE.matches(host.removePrefix("maps."))
+            host == "waze.com" -> path == "ul" || path.startsWith("ul/") || path.startsWith("live-map")
+            else -> false
+        }
+    }
+
+    /**
+     * Whether a tapped link to [url] on page [from] is offered to a map app. A link inside a map page the user is already
+     * reading stays in the browser, and so does one in a [private] tab.
+     */
+    fun mapForApp(url: String, from: String?, tapped: Boolean, private: Boolean): Boolean =
+        tapped && !private && mapPage(url) && (from == null || !mapPage(from))
 
     private val BLANK = Regex("^about:blank([?#].*)?$", RegexOption.IGNORE_CASE)
 
@@ -190,6 +225,15 @@ object BrowserRules {
     }
 
     // Page view -----------------------------------------------------------------
+
+    /**
+     * Whether Forward fits on the toolbar of a window [widthDp] wide while leaving the address readable. When it doesn't,
+     * Forward is in the menu instead. Back, Reload, Tabs and the menu always stay.
+     */
+    fun forwardFits(widthDp: Int, hasPageBack: Boolean): Boolean {
+        val buttons = (if (hasPageBack) 6 else 5) * 48
+        return widthDp - 8 - buttons >= 96
+    }
 
     /**
      * The user agent for "Desktop site": the phone's own engine version with a desktop Linux platform and without the

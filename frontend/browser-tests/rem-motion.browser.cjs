@@ -36,11 +36,14 @@ const entry = `import React from "react"; import { createRoot } from "react-dom/
   const tasks = () => [{ id: "task-working", revision: 1, state: "enabled", type: "develop", title: "Make the spinners smooth", schedule: { kind: "once" },
     acceptance_criteria: [], active_run: { id: "run-working", state: "executing", step: "work", started_at: started, created_at: started, heartbeat_at: new Date().toISOString(), turns: polls } }];
   window.fetch = async input => {
-    const url = String(input);
-    if (url.endsWith("/tasks")) polls += 1;
+    const { pathname, searchParams } = new URL(String(input), location.href);
+    const list = pathname.endsWith("/tasks");
+    if (list) polls += 1;
     window.__polls = polls;
-    const payload = url.endsWith("/conversation") ? { conversation: { id: "rem", turn_state: "idle" }, messages: [] }
-      : url.endsWith("/tasks") ? { tasks: tasks(), version: "v" + polls } : url.includes("/tasks/task-working") ? { task: { ...tasks()[0], prompt: "Smooth." } } : {};
+    const payload = pathname.endsWith("/conversation") ? { conversation: { id: "rem", turn_state: "idle" }, messages: [] }
+      // As the server answers: a window that holds a version gets only what changed since.
+      : list && searchParams.has("changes") ? { base: "v" + (polls - 1), changed: tasks(), order: ["task-working"], version: "v" + polls }
+      : list ? { tasks: tasks(), version: "v" + polls } : pathname.includes("/tasks/task-working") ? { task: { ...tasks()[0], prompt: "Smooth." } } : {};
     return new Response(JSON.stringify(payload), { headers: { "Content-Type": "application/json" } });
   };
   window.__rem = store;

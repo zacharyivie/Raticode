@@ -1258,7 +1258,7 @@ def test_ui_server_tidies_a_dictation_that_continues_earlier_words(monkeypatch, 
 
     calls: list[tuple[str, str]] = []
 
-    def fake_tidy(heard, chosen, data_dir, *, context="", before=""):
+    def fake_tidy(heard, chosen, data_dir, *, context="", before="", **_options):
         calls.append((heard, before))
         return {"text": heard.capitalize(), "tidied": True, "reason": ""}
 

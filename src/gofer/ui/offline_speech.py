@@ -96,6 +96,16 @@ LIVE_MAX_PHRASE_SECONDS = 15.0
 # After a takeover or prompt, live voice waits for a pause before it listens again.
 # Background sound can't make that wait longer than this.
 LIVE_MAX_DISCARD_SECONDS = 8.0
+# That wait ends once the speaker has been quiet this long: the phrase the takeover or
+# prompt interrupted is over. Waiting the full 2.4 s dropped whole sentences begun sooner.
+# When nobody had spoken for this long before it, there is no such phrase, and nothing said
+# after it is dropped. Sound after this much quiet is new speech: the stream that starts
+# when the wait ends hears it again from its start.
+LIVE_FRESH_QUIET_SECONDS = 1.2
+# Heard again from just before that new speech, whose first sound can be soft.
+LIVE_FRESH_LEAD_SAMPLES = SAMPLE_RATE * 3 // 10
+# While Rem waits on an answer, speech begun sooner than this after the question isn't one.
+LIVE_ANSWER_AFTER_SECONDS = 1.0
 # While Rem waits on the user (a question, an approval or a takeover), a phrase of up to
 # ANSWER_MAX_WORDS words ends this long after the speaker's voice stops, not 2.4 s: an
 # answer is short, and the user is waiting to see it taken.
@@ -105,9 +115,17 @@ ANSWER_MAX_WORDS = 8
 # long after the speaker's voice stops, not 2.4 s, so live voice mutes about a second after
 # "mute" is said. Only a pause this long after the word splits "mute ... the video" in two.
 MUTE_SILENCE_SECONDS = 0.6
+# The model sometimes writes "mute" as "nute", which isn't a word (spokenControls.js).
 _ENDS_WITH_MUTE = re.compile(
-    r"(?:^|[^\w'’])(?:un[\s-]?)?mute(?:[\s,]+please)?[\s.,!?]*$", re.IGNORECASE
+    r"(?:^|[^\w'’])(?:un[\s-]?)?[mn]ute(?:[\s,]+please)?[\s.,!?]*$", re.IGNORECASE
 )
+# A phrase that ends with "pause" also ends sooner, like an answer (ANSWER_SILENCE_SECONDS):
+# input is already held, and the user is waiting to see Rem pause. Longer than for "mute",
+# since "pause... the video" is a common request.
+_ENDS_WITH_PAUSE = re.compile(r"(?:^|[^\w'’])pause(?:[\s,]+please)?[\s.,!?]*$", re.IGNORECASE)
+# Gaps at least this long between two words are passed on with the phrase. The window decides
+# which are pauses between sentences (spokenControls.js).
+SPOKEN_PAUSE_SECONDS = 0.4
 # Live voice's spoken controls, spelled in the model's tokens (tokens.txt), with how much
 # each is boosted. "Stop" has two spellings: the model writes it "▁ S to p" more often
 # than "▁St op". Its boost is lower, because at 3 five of 60 people saying "go" became
@@ -127,6 +145,10 @@ LIVE_COMMANDS: tuple[tuple[str, float], ...] = (
     ("▁con tin u e", 3.0),
     ("▁Re s um e", 3.0),
     ("▁res um e", 3.0),
+    ("▁Re s u me", 3.0),
+    ("▁res u me", 3.0),
+    ("▁pa u se", 1.5),
+    ("▁ P aus e", 1.5),
     ("▁mu te", 2.0),
     ("▁M u te", 2.0),
     ("▁M ut e", 2.0),
@@ -397,8 +419,19 @@ class OfflineRecognizer:
     phrase_start: int = 0
     # The end of the current phrase's last loud frame, or None before one.
     last_loud: int | None = None
-    # Where the current interruption's discarding began, or None outside one.
+    # Live voice only, in samples heard since the dictation began: how many so far, where
+    # the speaker's last sound ended, and where the sound after the last pause
+    # (LIVE_FRESH_QUIET_SECONDS) began.
+    heard: int = 0
+    sound_end: int | None = None
+    sound_start: int | None = None
+    # Where the current interruption's discarding began (samples heard), or None outside one.
     discard_start: int | None = None
+    # The current phrase's words after the last chunk.
+    partial: str = ""
+    # Where the user paused in the phrase finished last: the offset of each word said after a
+    # pause (SPOKEN_PAUSE_SECONDS), with its seconds. None without word timings. Live voice only.
+    pauses: list[tuple[int, float]] | None = None
     levels: deque[float] = field(default_factory=lambda: deque(maxlen=LIVE_LEVEL_FRAMES))
     frame_carry: list[float] = field(default_factory=list)
 
@@ -433,10 +466,23 @@ class OfflineRecognizer:
                     self.stream = self._new_stream()
                     self.stream_samples = 0
                     self._silence(LEAD_IN_SAMPLES)
+            # Nobody was speaking when the takeover or prompt came: nothing to drop. While Rem
+            # waits on an answer, words said that soon aren't one, so the wait stays.
+            nothing_unfinished = (
+                live_voice
+                and discard_on_endpoint
+                and not answering
+                and self.discard_start is None
+                and not self.partial
+                and self.heard - (self.sound_end or 0) >= LIVE_FRESH_QUIET_SECONDS * SAMPLE_RATE
+            )
+            if nothing_unfinished:
+                discard_on_endpoint = False
             self.stream.accept_waveform(SAMPLE_RATE, samples)
             self.recent = _last(self.recent, samples, CARRY_OVER_SAMPLES)
             self.phrase_samples += len(samples)
             self.stream_samples += len(samples)
+            self.heard += len(samples)
             if live_voice:
                 self._listen(samples, discard_on_endpoint)
             self._decode()
@@ -448,38 +494,62 @@ class OfflineRecognizer:
                 if answering and len(text.split()) <= ANSWER_MAX_WORDS
                 else ENDPOINT_SILENCE_SECONDS
             )
+            if discard_on_endpoint:
+                pause = LIVE_FRESH_QUIET_SECONDS
             # "Mute" or "unmute" said last: live voice acts on it after a short pause.
             if live_voice and _ENDS_WITH_MUTE.search(text):
                 pause = MUTE_SILENCE_SECONDS
+            elif live_voice and _ENDS_WITH_PAUSE.search(text):
+                pause = min(pause, ANSWER_SILENCE_SECONDS)
             ended = model_endpoint or (
                 live_voice and self._phrase_over(text, discard_on_endpoint, pause)
             )
             if ended:
                 if not model_endpoint and self._speaker_quiet(pause) and not discard_on_endpoint:
                     text = self._words_before_quiet(text)
+                self.pauses = self._pauses(text) if live_voice else None
                 self.phrase_samples = 0
                 if text or discard_on_endpoint:
                     finals.append(text)
                 text = ""
-                if discard_on_endpoint:
-                    # Keep recognizing Stop through an interruption. At the next
-                    # endpoint, even a silent one, drop all look-ahead audio too.
-                    self.stream = self._new_stream()
-                    self.stream_samples = 0
-                    self._silence(LEAD_IN_SAMPLES)
-                    self._phrase_begins()
-                else:
-                    # The next phrase may already have started (CARRY_OVER_SAMPLES).
-                    self.stream = self._new_stream()
-                    self.stream_samples = 0
-                    self._silence(LEAD_IN_SAMPLES)
-                    self.stream.accept_waveform(SAMPLE_RATE, self.recent)
-                    self._phrase_begins()
-                    self.stream_samples += len(self.recent)
-                    self.phrase_samples = len(self.recent)
-                    if live_voice:
-                        self._listen_again(self.recent)
+                # The next phrase may already have started (CARRY_OVER_SAMPLES). Stop is
+                # recognized through an interruption; at the next endpoint, even a silent
+                # one, all look-ahead audio is dropped too, except speech begun since.
+                carried = self._fresh_sound(answering) if discard_on_endpoint else self.recent
+                # A phrase that ended sooner than that second (on "mute") had its last word in
+                # it: heard again, "Put the TV on mute" was followed by a "Mute" of its own. The
+                # sound since the user's voice stopped is enough.
+                if not model_endpoint and not discard_on_endpoint and self._speaker_quiet(pause):
+                    carried = carried[max(0, len(carried) - self._quiet_samples()) :]
+                self.stream = self._new_stream()
+                self.stream_samples = 0
+                self._silence(LEAD_IN_SAMPLES)
+                if len(carried):
+                    self.stream.accept_waveform(SAMPLE_RATE, carried)
+                self._phrase_begins()
+                self.stream_samples += len(carried)
+                self.phrase_samples = len(carried)
+                if live_voice:
+                    self._listen_again(carried)
+            self.partial = text
+            if nothing_unfinished and not finals:
+                # The endpoint the window waits for after an interruption, at once.
+                finals.append("")
         return finals, text
+
+    def _fresh_sound(self, answering: bool) -> Any:
+        """The end of ``recent`` that holds speech begun after the interruption being
+        discarded and after a pause, so it isn't part of the interrupted phrase."""
+        start = self.sound_start
+        since = self.discard_start
+        if start is None or since is None:
+            return _zeros(0)
+        if answering:
+            since += int(LIVE_ANSWER_AFTER_SECONDS * SAMPLE_RATE)
+        if start < since:
+            return _zeros(0)
+        count = self.heard - start + LIVE_FRESH_LEAD_SAMPLES
+        return self.recent[-count:]
 
     def _phrase_begins(self) -> None:
         """A new phrase starts at the stream's current position."""
@@ -506,8 +576,9 @@ class OfflineRecognizer:
     def _listen(self, samples: Any, discarding: bool) -> None:
         """Marks the loud frames of a live voice chunk against the speaker's level."""
         start = self.stream_samples - len(samples) - len(self.frame_carry)
+        heard = self.heard - len(samples) - len(self.frame_carry)
         if discarding and self.discard_start is None:
-            self.discard_start = self.stream_samples - len(samples)
+            self.discard_start = self.heard - len(samples)
         values = [*self.frame_carry, *_as_floats(samples)]
         whole = len(values) - len(values) % LIVE_FRAME_SAMPLES
         for offset in range(0, whole, LIVE_FRAME_SAMPLES):
@@ -516,6 +587,10 @@ class OfflineRecognizer:
             threshold = max(LIVE_SPEECH_FLOOR, _percentile(self.levels) * LIVE_QUIET_RATIO)
             if level >= threshold:
                 self.last_loud = start + offset + LIVE_FRAME_SAMPLES
+                quiet = heard + offset - (self.sound_end or 0)
+                if self.sound_start is None or quiet >= LIVE_FRESH_QUIET_SECONDS * SAMPLE_RATE:
+                    self.sound_start = heard + offset
+                self.sound_end = heard + offset + LIVE_FRAME_SAMPLES
         self.frame_carry = values[whole:]
 
     def _quiet_samples(self) -> int:
@@ -541,7 +616,7 @@ class OfflineRecognizer:
         ``pause`` is how long the speaker must be quiet first.
         """
         if discarding:
-            waited = self.stream_samples - (self.discard_start or self.stream_samples)
+            waited = 0 if self.discard_start is None else self.heard - self.discard_start
             return self._speaker_quiet(pause) or waited >= LIVE_MAX_DISCARD_SECONDS * SAMPLE_RATE
         if not text:
             return False
@@ -551,20 +626,65 @@ class OfflineRecognizer:
         # they may be the speaker talking softly.
         return self.last_loud is not None and self._speaker_quiet(pause)
 
-    def _words_before_quiet(self, text: str) -> str:
-        """The phrase's words up to shortly after the speaker's last loud frame."""
+    def _timed_tokens(self) -> list[tuple[str, float]]:
+        """The phrase's tokens with when the model heard each, in seconds into the stream."""
         result_all = getattr(self.engine, "get_result_all", None)
-        if result_all is None or self.last_loud is None:
-            return text
+        if result_all is None:
+            return []
         result = result_all(self.stream)
         tokens = list(getattr(result, "tokens", None) or [])
         times = list(getattr(result, "timestamps", None) or [])
-        if not tokens or len(tokens) != len(times):
-            return text
+        if len(tokens) != len(times):
+            return []
         # Token times count from the start of the stream's current segment.
         offset = float(getattr(result, "start_time", 0.0) or 0.0)
+        return [(str(token), offset + time) for token, time in zip(tokens, times, strict=True)]
+
+    def _pauses(self, text: str) -> list[tuple[int, float]] | None:
+        """Where the user paused in ``text``: the offset of each word said after a pause, with
+        the pause's seconds, or None when the model gave no word timings.
+
+        The model often leaves out the punctuation between "how many rats are in Raticode"
+        and "Mute", so the window finds a spoken control in a longer phrase by the pause
+        before it (spokenControls.js). Nothing here changes the words.
+        """
+        # When each word began and when its last token was heard. The model writes a full stop
+        # or a comma during the pause after a word, so that is no part of the word's time.
+        timed = self._timed_tokens()
+        if not timed:
+            return None
+        spoken: list[tuple[str, float, float]] = []
+        for token, time in timed:
+            letters = any(character.isalnum() for character in token)
+            if token[:1] in (" ", "▁") or not spoken:
+                spoken.append((token.strip(" ▁"), time, time))
+            else:
+                word, start, end = spoken[-1]
+                # A space of its own starts the word its next token writes.
+                began = start if word else time
+                spoken[-1] = (word + token, began, time if letters else end)
+        # A space with no word of its own, which the model writes after a full stop.
+        spoken = [item for item in spoken if item[0]]
+        pauses: list[tuple[int, float]] = []
+        at = 0
+        for index, (word, start, _) in enumerate(spoken):
+            found = text.find(word, at)
+            if found < 0:
+                # The words after the user's voice were left out, or are written otherwise.
+                break
+            at = found + len(word)
+            seconds = round(start - spoken[index - 1][2], 2) if index else 0.0
+            if seconds >= SPOKEN_PAUSE_SECONDS:
+                pauses.append((found, seconds))
+        return pauses
+
+    def _words_before_quiet(self, text: str) -> str:
+        """The phrase's words up to shortly after the speaker's last loud frame."""
+        timed = self._timed_tokens()
+        if not timed or self.last_loud is None:
+            return text
         cutoff = self.last_loud / SAMPLE_RATE + LIVE_TRIM_MARGIN_SECONDS
-        kept = [token for token, time in zip(tokens, times, strict=True) if offset + time <= cutoff]
+        kept = [token for token, time in timed if time <= cutoff]
         count = len("".join(kept).split())
         words = text.split()
         # Never return nothing for a phrase that had words: they may be the speaker's.

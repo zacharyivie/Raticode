@@ -664,7 +664,7 @@ def main(argv: list[str] | None = None) -> int:
                 (args.samples,),
             ).fetchall()
         ids = [row[0] for row in reversed(rows)]
-        snapshot = (config.get("workspace_snapshot") or {}) if isinstance(config, dict) else {}
+        snapshot = home.store.workspace_snapshot()
         from gofer.ui.rem_thread_listing import desktop_listing
 
         home.context = lambda query: {

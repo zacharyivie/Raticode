@@ -18,6 +18,9 @@ from gofer.devices.registry import PairingError
 
 # Each phone's share of desktop thread history. When it is full, older threads make room.
 HISTORY_SHARE = 64 * 1024 * 1024
+# The parts of a stored thread that lists and polls read. The rest is its messages, up to
+# HISTORY_SHARE for one phone.
+SUMMARY_FIELDS = ("metadata", "organization", "delete_requested")
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -252,6 +255,8 @@ class DeviceWorkspace:
         # Each stored thread's place in the room order, by peer, checked against its
         # version, so a full share isn't decrypted whole on every exchange.
         self._room_cache: dict[str, dict[str, tuple[Any, Any, Any]]] = {}
+        # Each stored thread's SUMMARY_FIELDS, by peer, with the nonce they were read under.
+        self._summaries: dict[str, dict[str, tuple[bytes, dict[str, Any]]]] = {}
         # Threads taken out for room, until the desktop's next exchange or poll hears it.
         self._taken_out: dict[str, list[str]] = {}
 
@@ -318,6 +323,34 @@ class DeviceWorkspace:
             "SELECT value FROM device_workspace_threads WHERE peer=? AND thread=?", (peer, thread)
         ).fetchone()
         return self.app._decode(peer, row[0]) if row else None
+
+    @_locked
+    def summary(self, peer: str, thread: str) -> dict[str, Any] | None:
+        """A stored thread's ``SUMMARY_FIELDS``, or None. Callers must not change it.
+
+        The desktop window and the phone each ask about every shared thread every few
+        seconds. A thread is only decrypted and decoded again once its stored copy
+        changes: each write encrypts under a new random nonce, the first 12 bytes, so
+        the same nonce is the same copy, also after a rolled-back transaction.
+        """
+        kept = self._summaries.setdefault(peer, {})
+        row = self.db.execute(
+            "SELECT substr(value,1,12) FROM device_workspace_threads WHERE peer=? AND thread=?",
+            (peer, thread),
+        ).fetchone()
+        if row is None:
+            kept.pop(thread, None)
+            return None
+        if thread not in kept or kept[thread][0] != row[0]:
+            stored = self.value(peer, thread) or {}
+            kept[thread] = (row[0], {key: stored[key] for key in SUMMARY_FIELDS if key in stored})
+        return kept[thread][1]
+
+    @_locked
+    def forget_peer(self, peer: str) -> None:
+        """Drop what is kept in memory about an unpaired phone's threads."""
+        for kept in (self._room_cache, self._summaries, self._taken_out):
+            kept.pop(peer, None)
 
     @_transacted
     def put(
@@ -478,8 +511,7 @@ class DeviceWorkspace:
 
     @_locked
     def local_turns(self, peer: str, thread: str) -> list[dict[str, Any]]:
-        value = self.value(peer, thread)
-        native = (value or {}).get("metadata", {}).get("id")
+        native = (self.summary(peer, thread) or {}).get("metadata", {}).get("id")
         jobs = self.app.local_chat_jobs
         return [
             {
@@ -1205,7 +1237,8 @@ class DeviceWorkspace:
         resources: bool = False,
         activity: bool = False,
     ) -> dict[str, Any]:
-        value = self.value(peer, thread) or {}
+        stored = self.summary(peer, thread)
+        value = stored or {}
         meta = {**value.get("metadata", {}), **value.get("organization", {})}
         running = self.busy(peer, thread, context)
         return {
@@ -1217,7 +1250,7 @@ class DeviceWorkspace:
                 if context.get("desktop_parity")
                 else {}
             ),
-            "can_manage": bool(value) and peer in self.enabled(),
+            "can_manage": stored is not None and peer in self.enabled(),
             "delete_pending": value.get("delete_requested", False),
             "effort": context.get("effort") or "",
             "permission_mode": context.get("permission_mode") or "",

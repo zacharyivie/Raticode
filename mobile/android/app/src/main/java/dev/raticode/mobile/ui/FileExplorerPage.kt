@@ -107,7 +107,7 @@ internal fun FileExplorerPage(client: LiveClient, onBack: (() -> Unit)?, onAskRe
                     if (id == null) (client.desktopViews[key] as? ExplorerProjects)?.let { list ->
                         ProjectRows(list) { chosen -> project = chosen.id; projectName = chosen.name; goTo("") }
                     } else folder?.let { shown ->
-                        FolderRows(shown, filter.orEmpty()) { entry ->
+                        FolderRows(shown, filter.orEmpty(), client.fileStreams) { entry ->
                             if (entry.folder) goTo(FileExplorer.child(path, entry.name))
                             else {
                                 open = FileExplorer.child(path, entry.name); openSize = entry.size ?: -1; openModified = entry.modified
@@ -207,7 +207,7 @@ private fun Tile(icon: androidx.compose.ui.graphics.vector.ImageVector, tint: an
 }
 
 /** The second line of a row: what it is, how big, and when it changed. */
-internal fun entryDetail(entry: ExplorerEntry, now: Long = System.currentTimeMillis()): String {
+internal fun entryDetail(entry: ExplorerEntry, now: Long = System.currentTimeMillis(), anySize: Boolean = false): String {
     val changed = FileExplorer.modified(entry.modified, now)
     fun join(vararg parts: String) = parts.filter { it.isNotBlank() }.joinToString(" · ")
     return when {
@@ -217,20 +217,20 @@ internal fun entryDetail(entry: ExplorerEntry, now: Long = System.currentTimeMil
         entry.locked -> "May hold passwords or keys · stays on your computer"
         else -> {
             val size = entry.size?.let(FileExplorer::size).orEmpty()
-            val tooLarge = (entry.size ?: 0) > FileTransfers.MAX_FILE && !FileExplorer.readsText(FileExplorer.viewer(entry.name))
-            join(size, if (tooLarge) "too large for the phone" else changed)
+            val tooLarge = !anySize && (entry.size ?: 0) > FileTransfers.MAX_FILE && !FileExplorer.readsText(FileExplorer.viewer(entry.name))
+            join(size, if (tooLarge) "update your computer to open" else changed)
         }
     }
 }
 
 @Composable
-private fun FolderRows(folder: ExplorerFolder, query: String, onOpen: (ExplorerEntry) -> Unit) {
+private fun FolderRows(folder: ExplorerFolder, query: String, anySize: Boolean, onOpen: (ExplorerEntry) -> Unit) {
     val shown = remember(folder, query) { FileExplorer.filter(folder.entries, query) }
     if (folder.entries.isEmpty()) { Note("This folder is empty.", Modifier.padding(20.dp)); return }
     if (shown.isEmpty()) { Note("Nothing in this folder matches “${query.trim()}”.", Modifier.padding(20.dp)); return }
     LazyColumn(Modifier.fillMaxSize().testTag("explorerEntries"), contentPadding = PaddingValues(bottom = 16.dp)) {
         items(shown, key = { it.name }) { entry ->
-            val detail = entryDetail(entry)
+            val detail = entryDetail(entry, anySize = anySize)
             Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = if (entry.folder) "Open folder" else "Open file") { onOpen(entry) }
                 .heightIn(min = 64.dp).padding(horizontal = 16.dp, vertical = 8.dp).semantics(mergeDescendants = true) {}
                 .testTag("entry:${entry.name}"), verticalAlignment = Alignment.CenterVertically) {
@@ -258,8 +258,8 @@ private fun FolderRows(folder: ExplorerFolder, query: String, onOpen: (ExplorerE
 
 /**
  * One file, full screen. Text, code, Markdown, HTML and SVG come from the desktop as text (the first 256 KB, or the
- * whole file on request); everything else downloads through the normal end-to-end file transfer, up to 10 MB, and
- * is shown here or opened in another app.
+ * whole file on request); everything else, of any size, is read from the computer as it is shown here, or
+ * whole for another app. An older desktop sends files of up to 10 MB, which download first.
  */
 @RequiresApi(29)
 @Composable
@@ -300,12 +300,14 @@ internal fun FileViewerPage(client: LiveClient, projectId: String, projectName: 
         exportId = null
     }
     val save = { id: String, saveName: String -> exportId = id; exporter.launch(saveName) }
-    val opener = rememberFileOpener(client, save)
+    val opener = rememberFileOpener(client, onSave = save)
     LaunchedEffect(ready, pending) {
         val id = local?.id
         if (ready && id != null) when (pending) { "open" -> { pending = null; opener(id, name) }; "save" -> { pending = null; save(id, name) } }
     }
-    val tooLarge = (size ?: 0) > FileTransfers.MAX_FILE
+    // An older desktop sends at most 10 MB; one with file streams sends any size.
+    val tooLarge = !client.fileStreams && (size ?: 0) > FileTransfers.MAX_FILE
+    val tooLong = (size ?: 0) > FileKinds.WHOLE_TEXT
     fun elsewhere() { if (local != null && ready) opener(local.id, name) else pending = "open" }
 
     val isText = readsText || (whole && FileExplorer.readsText(viewer))
@@ -361,19 +363,19 @@ internal fun FileViewerPage(client: LiveClient, projectId: String, projectName: 
                         when {
                             shown == null -> {}
                             shown.binary -> Centered {
-                                ProblemCard(if (tooLarge) "This file isn't text, and it's larger than the 10 MB a phone can download. Open it on your computer."
+                                ProblemCard(if (tooLarge) "This file isn't text. ${FileExplorer.TOO_LARGE}"
                                     else "This file isn't text, so the phone can't show it here.", if (tooLarge) null else ({ elsewhere() }))
                             }
                             else -> {
                                 Box(Modifier.weight(1f)) { content() }
-                                if (shown.truncated) TruncatedBar(shown.size, tooLarge) { whole = true }
+                                if (shown.truncated) TruncatedBar(shown.size, tooLarge || tooLong) { whole = true }
                             }
                         }
                     }
                 }
                 whole && FileExplorer.readsText(viewer) && ready ->
                     if (wholeText == null) Centered { CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.dp) } else content()
-                tooLarge && !ready -> Centered { ProblemCard("This file is ${FileExplorer.size(size ?: 0)}, larger than the 10 MB a phone can download. Open it on your computer.", null) }
+                tooLarge && !ready -> Centered { ProblemCard(FileExplorer.TOO_LARGE, null) }
                 !ready -> DownloadState(fetch, local, client.connected) { client.dismissExplorerFetch(); client.openExplorerFile(projectId, path, size, modified) }
                 else -> DownloadedContent(client, local!!.id, name, viewer, onClose, ::elsewhere) { id -> save(id, name) }
             }
@@ -395,9 +397,7 @@ private fun wholeTextOf(client: LiveClient, local: LiveClient.LiveFile?): String
     LaunchedEffect(local?.id, local?.state) {
         val id = local?.id ?: return@LaunchedEffect
         if (local.state != "available") return@LaunchedEffect
-        client.readMedia(id) { bytes ->
-            text = try { bytes?.let { FileKinds.previewText(it, it.size)?.text } ?: "" } finally { bytes?.fill(0) }
-        }
+        client.readWholeText(id) { text = it ?: "" }
     }
     return text
 }
@@ -418,7 +418,7 @@ internal fun TextContent(text: String, lines: List<String>, name: String, viewer
 private fun TruncatedBar(size: Long, tooLarge: Boolean, onWhole: () -> Unit) {
     Surface(color = MaterialTheme.colorScheme.surfaceVariant, modifier = Modifier.fillMaxWidth().testTag("truncatedBar")) {
         Row(Modifier.padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp).navigationBarsPadding(), verticalAlignment = Alignment.CenterVertically) {
-            Text(if (tooLarge) "Showing the first 256 KB of ${FileExplorer.size(size)}. The rest is on your computer."
+            Text(if (tooLarge) "Showing the first 256 KB of ${FileExplorer.size(size)}. Open it in another app to see the rest."
                 else "Showing the first 256 KB of ${FileExplorer.size(size)}.", Modifier.weight(1f).padding(vertical = 8.dp),
                 style = MaterialTheme.typography.bodySmall)
             if (!tooLarge) TextButton(onClick = onWhole) { Text("Show all") }
@@ -479,11 +479,11 @@ private fun DownloadState(fetch: FileExplorer.Fetch?, local: LiveClient.LiveFile
 private fun DownloadedContent(client: LiveClient, id: String, name: String, viewer: FileViewer, onClose: () -> Unit, onElsewhere: () -> Unit,
                               onSave: (String) -> Unit) {
     when (viewer) {
-        FileViewer.IMAGE -> PictureView({ done -> client.readMedia(id, done) }, name, onElsewhere)
-        FileViewer.PDF -> PdfView({ done -> client.readMedia(id, done) }, name, onElsewhere)
+        FileViewer.IMAGE -> PictureView({ done -> client.openDrawable(id, done) }, name, onElsewhere)
+        FileViewer.PDF -> PdfView({ done -> client.openPdf(id, done) }, name, onElsewhere)
         FileViewer.VIDEO, FileViewer.AUDIO -> {
             Centered { ProblemCard("Playing $name.", onElsewhere) }
-            VideoPlayerDialog(name, null, load = { done -> client.readMedia(id, done) }, onClose = onClose,
+            VideoPlayerDialog(name, null, load = { done -> client.openMedia(id, done) }, onClose = onClose,
                 onOpenElsewhere = { onClose(); onElsewhere() }, audio = viewer == FileViewer.AUDIO)
         }
         else -> Centered {

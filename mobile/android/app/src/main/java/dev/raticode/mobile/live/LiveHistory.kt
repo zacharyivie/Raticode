@@ -52,8 +52,9 @@ object LiveHistory {
      */
     fun makeRoom(state: JSONObject, keep: String?, incoming: Int = 0, maxBytes: Int = CACHE_BYTES) {
         var messages = (state.optJSONArray("messages") ?: JSONArray()).let { a -> (0 until a.length()).map { a.getJSONObject(it) } }
-        fun bytes() = messages.sumOf { it.toString().length.toLong() }
-        fun full() = messages.size + incoming > LiveJournal.MAX_MESSAGES || bytes() > maxBytes
+        fun size(message: JSONObject) = JournalJson.length(message).toLong()
+        var bytes = messages.sumOf(::size)
+        fun full() = messages.size + incoming > LiveJournal.MAX_MESSAGES || bytes > maxBytes
         if (!full()) return
         val evicted = mutableSetOf<String>()
         // Later positions were merged more recently; evict from the oldest thread first.
@@ -61,9 +62,9 @@ object LiveHistory {
             .entries.sortedBy { it.value }.map { it.key }.filter { it != keep }
         for (thread in order) {
             if (!full()) break
-            val before = messages.size
-            messages = messages.filterNot { it.getString("thread") == thread && it.has("history_index") && it.optString("state") in completed }
-            if (messages.size != before) evicted.add(thread)
+            val (dropped, kept) = messages.partition { it.getString("thread") == thread && it.has("history_index") && it.optString("state") in completed }
+            messages = kept; bytes -= dropped.sumOf(::size)
+            if (dropped.isNotEmpty()) evicted.add(thread)
         }
         if (messages.size + incoming > LiveJournal.MAX_MESSAGES)
             throw LiveStorageLimit("Too many unsent or unresolved messages are stored on this phone. Reconnect to deliver them first.")

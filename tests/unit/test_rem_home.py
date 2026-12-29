@@ -3883,9 +3883,8 @@ def test_clear_history_erases_context_and_journals_but_keeps_user_files(
     old_conversation = home.store.conversation()["conversation"]["id"]
     with home.store.connect() as db:
         home.store.set_setting(db, "memories", {"old": {"text": "corrupted old context"}})
-        config = home.store.setting(db, "config")
-        config["workspace_snapshot"] = {"threads": [{"id": finished["thread_id"]}]}
-        home.store.set_setting(db, "config", config)
+        threads = [{"id": finished["thread_id"]}]
+        home.store.set_setting(db, "workspace_snapshot", {"threads": threads})
         ids = [r[0] for r in db.execute("SELECT id FROM threads")]
     from gofer.ui.chat_sessions import _digest
 
@@ -3916,7 +3915,7 @@ def test_clear_history_erases_context_and_journals_but_keeps_user_files(
         for table in ("runs", "revisions", "threads", "thread_messages", "receipts", "events"):
             assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
         assert not home.store.setting(db, "memories")
-        assert "workspace_snapshot" not in home.store.setting(db, "config")
+        assert not home.store.setting(db, "workspace_snapshot")
     for identity in ids:
         assert not (home.jobs.directory / identity).exists()
         assert not (home.steering.directory / f"{identity}.json").exists()
@@ -5051,6 +5050,8 @@ def test_transient_classification():
     wrapped.__cause__ = ConnectionError("Connection reset by peer")
     assert transient(wrapped)
     assert not transient(ValueError("401 Unauthorized"))
+    assert transient(ValueError("API Error: 500."))
+    assert not transient(ValueError("Raticode used version 2.1.500 at /usr/bin/claude"))
     assert not transient(TimeoutError("Worker stop could not be confirmed"))
     assert not transient(ValueError("Reviewer did not return criterion evidence"))
 

@@ -83,7 +83,7 @@ from gofer.ui.brain_summaries import (
     file_summary,
     summary_stale,
 )
-from gofer.ui.report_links import LinkCheck
+from gofer.ui.report_links import LinkCheck, RealPaths
 from gofer.utils.atomic_output import atomic_binary_output, open_binary_input
 from gofer.utils.git_pointer import gitfile_folder
 from gofer.utils.instants import stored_instant
@@ -115,6 +115,9 @@ _WRITE_ACTIONS = frozenset({sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite
 HEALTH_RECHECK_SECONDS = 60.0
 # How long a library connection waits for another writer before "database is locked".
 BUSY_TIMEOUT = 30.0
+# How long the background check waits for another writer when it starts a refresh. It holds
+# the library's lock while it waits, and it looks again in 15 seconds, so it gives up early.
+REFRESH_BUSY_TIMEOUT = 1.0
 # Report records save_note couldn't store because the library was busy. The desktop's
 # background check stores them (BrainLibrary.apply_pending_reports).
 PENDING_REPORTS = "pending-reports"
@@ -357,6 +360,10 @@ def evidence_reply(citations: list[dict[str, Any]], marks: list[dict[str, Any]])
             "says why. Fix them and save a new copy to keep every citation."
         ),
     }
+
+
+# The record kinds that can hold evidence, the only ones ``evidence_references`` reads.
+EVIDENCE_KINDS = ("citations", "reports", "collections")
 
 
 def evidence_references(library: dict[str, Any]) -> list[dict[str, Any]]:
@@ -748,6 +755,7 @@ class BrainLibrary:
         self._session = secrets.token_hex(4)
         self._outside_epoch = 0
         self._outside_digest = ""
+        self._outside_rest = ""
         self._availability: tuple[tuple[str, bool], ...] | None = None
         # Filesystem results for Library health, reused until the next recheck.
         self._fs_checked_at: float | None = None
@@ -756,9 +764,10 @@ class BrainLibrary:
         self._link_checks: dict[tuple[str, str, str], LinkCheck] = {}
         self._exists: dict[str, bool] = {}
         # True/False, or the reason a path is unsafe (source_path's ValueError).
-        self._sources: dict[str, bool | str] = {}
+        self._sources: dict[tuple[str, str], bool | str] = {}
         self._open_checks: dict[str, list[dict[str, Any]]] = {}
         self._twin_checks: dict[str, list[tuple[str, str]]] = {}
+        self._real_paths = RealPaths()
         self._health_cache: (
             tuple[Any, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]] | None
         ) = None
@@ -814,7 +823,7 @@ class BrainLibrary:
             self.monitor.start()
 
     @contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
+    def connect(self, busy_timeout: float | None = None) -> Iterator[sqlite3.Connection]:
         """A connection whose writes to the snapshot's tables move the library revision.
 
         The revision moves in the same transaction as the write, so a reader never sees
@@ -822,12 +831,15 @@ class BrainLibrary:
         server, Rem's Second Brain tools) shares the stored revision.
 
         Inside ``read_snapshot`` on the same thread, this is the snapshot's connection.
+        ``busy_timeout`` is how long to wait for another writer, ``BUSY_TIMEOUT`` if left out.
         """
         shared = getattr(self._reader, "db", None)
         if shared is not None:
             yield shared
             return
-        db = sqlite3.connect(self.database, timeout=BUSY_TIMEOUT)
+        db = sqlite3.connect(
+            self.database, timeout=BUSY_TIMEOUT if busy_timeout is None else busy_timeout
+        )
         db.row_factory = sqlite3.Row
         wrote = False
 
@@ -845,6 +857,10 @@ class BrainLibrary:
                     db.execute("UPDATE library_revision SET value=value+1 WHERE id=1")
         finally:
             db.close()
+
+    def in_shared_connection(self) -> bool:
+        """Whether this thread is inside ``read_snapshot`` or ``write_transaction``."""
+        return getattr(self._reader, "db", None) is not None
 
     @contextmanager
     def write_transaction(self) -> Iterator[sqlite3.Connection]:
@@ -1021,14 +1037,20 @@ class BrainLibrary:
         While nothing changed it answers ``{unchanged, revision}`` without decoding
         entities or running health, like Rem home's polled views (``rem_poll_result``).
         Library health's filesystem checks still run at most once a minute, or right
-        away after ``recheck``; the answer stays ``unchanged`` when they find nothing new.
+        away after ``recheck``, on their own; only a new answer runs health again.
         """
+        from gofer.ui.brain_health import recheck_unchanged
+
         if recheck:
             self.recheck_health()
-        if known and not self._fs_due():
-            token = self._token(self.revision())
-            if token == known and self._brain_availability() == self._availability:
-                return {"unchanged": True, "revision": token}
+        if known:
+            revision = self.revision()
+            if (
+                self._token(revision) == known
+                and self._brain_availability() == self._availability
+                and (not self._fs_due() or recheck_unchanged(self, revision))
+            ):
+                return {"unchanged": True, "revision": known}
         payload = self.snapshot(passages=passages)
         if known and payload["revision"] == known:
             return {"unchanged": True, "revision": known}
@@ -1265,14 +1287,24 @@ class BrainLibrary:
                 (kind, item["id"], item["brainId"], encode(item)),
             )
 
-    def _portable(self, brain_id: str) -> None:
+    def _portable(self, brain_id: str, documents: list[dict[str, Any]] | None = None) -> None:
+        """Write the brain's portable copy of its records, ``.raticode/brain.json``.
+
+        ``documents`` are the brain's documents exactly as stored, from a caller that just
+        wrote them, so they aren't all read and decoded again.
+        """
         brain = self.brain(brain_id)
         if brain["settings"]["metadata"] != "portable":
             return
         path = source_path(Path(brain["root"]), ".raticode/brain.json")
         path.parent.mkdir(exist_ok=True)
         # Text snapshots are evidence, not regenerable caches. Do not export grants or secrets.
-        library = {kind: self.entities(kind, brain_id) for kind in KINDS}
+        library = {
+            kind: self._in_stored_order(brain_id, documents)
+            if kind == "documents" and documents is not None
+            else self.entities(kind, brain_id)
+            for kind in KINDS
+        }
         # Project names and topic names are newer records. Leave them out until used,
         # so older Raticode builds can still open brains that don't have any.
         for kind in ("projects", "topics"):
@@ -1318,6 +1350,19 @@ class BrainLibrary:
                 "externalSources": external,
             },
         )
+
+    def _in_stored_order(
+        self, brain_id: str, documents: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Copies of a brain's documents in the order ``entities`` lists them, so brain.json
+        keeps its order whichever way it was written."""
+        by_id = {doc["id"]: doc for doc in documents}
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT id FROM entities WHERE kind='documents' AND brain=? ORDER BY rowid",
+                (brain_id,),
+            ).fetchall()
+        return [dict(by_id[row[0]]) for row in rows]
 
     def open(self, params: dict[str, Any]) -> dict[str, Any]:
         raw = Path(str(params.get("root", ""))).expanduser()
@@ -1415,6 +1460,46 @@ class BrainLibrary:
         self.start_task("index", {"brainId": brain_id}, label=f"Indexing {brain['name']}")
         return brain
 
+    def _brain_states(self) -> list[dict[str, Any]]:
+        """The brains with what a snapshot adds: whether the folder exists, and its backups."""
+        moment = datetime.now(UTC)
+        brains = self.brains()
+        for brain in brains:
+            brain["state"] = "available" if Path(brain["root"]).is_dir() else "unavailable"
+            brain["backup"] = backup_settings(brain)
+            brain["backupWarning"] = backup_warning(brain, moment)
+        return brains
+
+    def _capabilities(self) -> dict[str, Any]:
+        from gofer.core.provider_profiles import load_provider_profiles
+        from gofer.ui.brain_privacy import research_profiles
+
+        return {
+            "pdf": importlib.util.find_spec("pypdf") is not None,
+            "ocr": bool(shutil.which("tesseract") and shutil.which("pdftoppm")),
+            "semantic": importlib.util.find_spec("fastembed") is not None,
+            "home": str(Path.home()),
+            "embeddingProfiles": [
+                name
+                for name, profile in load_provider_profiles(self.folder.parent).items()
+                if profile.subscription == "openai_api"
+            ],
+            "researchProfiles": research_profiles(self.folder.parent),
+        }
+
+    def _beyond_health(
+        self, brains: list[dict[str, Any]], capabilities: dict[str, Any] | None = None
+    ) -> str:
+        """What a snapshot shows, health aside, that can change without a library write."""
+        return json.dumps(
+            [
+                [[b["id"], b["state"], b.get("backupWarning")] for b in brains],
+                self._capabilities() if capabilities is None else capabilities,
+            ],
+            sort_keys=True,
+            default=str,
+        )
+
     def snapshot(self, *, passages: bool = False) -> dict[str, Any]:
         """The whole library for the Second Brain view.
 
@@ -1427,15 +1512,8 @@ class BrainLibrary:
             # tagged with the older revision, so the next poll fetches it again.
             revision = self.revision()
             self._fs_window()
-            brains = self.brains()
-            available = []
-            moment = datetime.now(UTC)
-            for brain in brains:
-                brain["state"] = "available" if Path(brain["root"]).is_dir() else "unavailable"
-                brain["backup"] = backup_settings(brain)
-                brain["backupWarning"] = backup_warning(brain, moment)
-                if brain["state"] == "available":
-                    available.append(brain["id"])
+            brains = self._brain_states()
+            available = [brain["id"] for brain in brains if brain["state"] == "available"]
             payload: dict[str, Any] = {
                 kind: [item for item in self.entities(kind) if item["brainId"] in available]
                 for kind in KINDS
@@ -1456,14 +1534,6 @@ class BrainLibrary:
                 ]
                 pref = db.execute("SELECT body FROM preferences WHERE key='view'").fetchone()
             view = json.loads(pref[0]) if pref else {}
-            from gofer.core.provider_profiles import load_provider_profiles
-            from gofer.ui.brain_privacy import research_profiles
-
-            profile_names = [
-                name
-                for name, profile in load_provider_profiles(self.folder.parent).items()
-                if profile.subscription == "openai_api"
-            ]
             availability = tuple((brain["id"], brain["state"] == "available") for brain in brains)
             # Health depends on the rows, which folders exist, today's date (check-by
             # reminders) and the filesystem results of the current recheck window.
@@ -1487,24 +1557,10 @@ class BrainLibrary:
             if not passages:
                 for doc in payload["documents"]:
                     lighten(doc)
-            capabilities = {
-                "pdf": importlib.util.find_spec("pypdf") is not None,
-                "ocr": bool(shutil.which("tesseract") and shutil.which("pdftoppm")),
-                "semantic": importlib.util.find_spec("fastembed") is not None,
-                "home": str(Path.home()),
-                "embeddingProfiles": profile_names,
-                "researchProfiles": research_profiles(self.folder.parent),
-            }
+            capabilities = self._capabilities()
+            self._outside_rest = self._beyond_health(brains, capabilities)
             outside = hashlib.sha256(
-                json.dumps(
-                    [
-                        health,
-                        [[b["id"], b["state"], b.get("backupWarning")] for b in brains],
-                        capabilities,
-                    ],
-                    sort_keys=True,
-                    default=str,
-                ).encode()
+                json.dumps([health, self._outside_rest], sort_keys=True, default=str).encode()
             ).hexdigest()
             if outside != self._outside_digest:
                 self._outside_digest = outside
@@ -1783,9 +1839,10 @@ class BrainLibrary:
             }
             targets = link_targets(touched)
             for doc in touched:
-                doc["cites"] = list(
-                    {linked_document(doc, link, targets) for link in doc.get("links", [])} - {None}
-                )
+                # Sorted: a set of IDs has another order in each process, which would make an
+                # unchanged document look changed and be written again.
+                found = {linked_document(doc, link, targets) for link in doc.get("links", [])}
+                doc["cites"] = sorted(doc_id for doc_id in found if doc_id)
             # Extraction can overlap UI edits. Preserve the latest mutable metadata at publication.
             fresh = {doc["id"]: doc for doc in stored}
             for doc in touched:
@@ -1852,7 +1909,7 @@ class BrainLibrary:
             if wrote:
                 # brain.json is written under the same write lock, so a publish from
                 # another process can't land between this generation and its copy.
-                self._portable(brain_id)
+                self._portable(brain_id, touched)
         if brain["settings"].get("semantic"):
             self.embed(brain_id, cancel or threading.Event())
         if brain["settings"]["formats"].get("ocr"):
@@ -1914,7 +1971,7 @@ class BrainLibrary:
             return reanchor(evidence, old_text[evidence["docId"]], entry[2])
 
         brains: set[str] = set()
-        for kind in ("citations", "reports", "collections"):
+        for kind in EVIDENCE_KINDS:
             for item in self.entities(kind):
                 if kind == "citations":
                     evidence = [item]
@@ -1929,22 +1986,35 @@ class BrainLibrary:
         return brains
 
     def _resolve_citations(self, brain_id: str) -> None:
-        documents = {doc["id"]: doc for doc in self.entities("documents")}
-        for report in self.entities("reports"):
+        reports = self.entities("reports")
+        brain_ids = [brain["id"] for brain in self.brains()]
+        # Most citations only need their document's version. Whole documents, which hold
+        # every passage and earlier version, are decoded for the few that need passages.
+        headers = self.document_headers(
+            brain_ids, {citation["docId"] for report in reports for citation in report["citations"]}
+        )
+        decoded: dict[str, list[dict[str, Any]]] = {}
+
+        def passages(doc_id: str) -> list[dict[str, Any]]:
+            if doc_id not in decoded:
+                decoded[doc_id] = self.entity("documents", doc_id)["blocks"]
+            return decoded[doc_id]
+
+        for report in reports:
             before = encode(report["citations"])
             for citation in report["citations"]:
-                doc = documents.get(citation["docId"])
+                doc = headers.get(citation["docId"])
                 if not doc or doc.get("missing"):
                     citation["state"] = "unavailable"
                 elif doc["version"] != citation["version"]:
                     matches = [
-                        block for block in doc["blocks"] if citation["quote"] in block["text"]
+                        block for block in passages(doc["id"]) if citation["quote"] in block["text"]
                     ]
                     citation["state"] = "changed" if len(matches) == 1 else "relocate"
                 elif citation["state"] in {"unavailable", "changed", "relocate"} and (
                     # Re-reading the same version can leave a quote with no passage.
                     not citation.get("blockId")
-                    or any(block["id"] == citation["blockId"] for block in doc["blocks"])
+                    or any(block["id"] == citation["blockId"] for block in passages(doc["id"]))
                 ):
                     citation["state"] = "unreviewed"
             if encode(report["citations"]) != before:
@@ -1953,7 +2023,7 @@ class BrainLibrary:
     def _referenced_documents(self, brain_id: str) -> set[str]:
         references = {
             item["docId"]
-            for item in evidence_references({kind: self.entities(kind) for kind in KINDS})
+            for item in evidence_references({kind: self.entities(kind) for kind in EVIDENCE_KINDS})
         }
         references |= {
             item["docId"]
@@ -2859,8 +2929,14 @@ class BrainLibrary:
             db.execute("UPDATE tasks SET body=? WHERE id=?", (encode(task), task_id))
 
     def start_task(
-        self, kind: str, params: dict[str, Any], *, label: str | None = None
+        self,
+        kind: str,
+        params: dict[str, Any],
+        *,
+        label: str | None = None,
+        busy_timeout: float | None = None,
     ) -> dict[str, Any]:
+        """Record a task and start its worker thread. ``busy_timeout`` is as for ``connect``."""
         operations = {
             "index",
             "ocr",
@@ -2924,7 +3000,6 @@ class BrainLibrary:
                         and task["brainId"] == brain_id
                         and task["state"] == "running"
                     )
-                self._scan_pending.add(brain_id)
             from gofer.ui.brain_privacy import provider_is_local
 
             fields = {
@@ -3003,8 +3078,12 @@ class BrainLibrary:
                 "localProvider": provider_is_local(request["provider"], self.folder.parent),
                 "request": {**request, "kind": kind, "brainId": brain_id, "label": label},
             }
-            with self.connect() as db:
+            with self.connect(busy_timeout) as db:
                 db.execute("INSERT INTO tasks VALUES(?,?)", (task["id"], encode(task)))
+            if kind == "index":
+                # Only once the task is stored: a mark left by a failed start would keep
+                # this brain from being refreshed again until Raticode restarts.
+                self._scan_pending.add(brain_id)
             cancel = threading.Event()
             self.cancel[task["id"]] = cancel
             worker = threading.Thread(
@@ -3414,7 +3493,8 @@ class BrainLibrary:
     def _monitor(self) -> None:
         # One bad pass must not end the thread: scheduled jobs and refreshes would stop
         # for the rest of the session.
-        failure = RepeatingFailure(log, "Second Brain background check")
+        # A re-index another process is publishing costs one pass, not an error.
+        failure = RepeatingFailure(log, "Second Brain background check", transient=database_busy)
         while not self.stop.wait(15):
             try:
                 self._monitor_pass()
@@ -3428,6 +3508,7 @@ class BrainLibrary:
             self.apply_pending_reports()
         except sqlite3.Error as exc:
             log.debug("Kept queued Second Brain reports (%s)", type(exc).__name__)
+        busy: sqlite3.OperationalError | None = None
         for brain in self.brains():
             if self.stop.is_set():
                 return
@@ -3447,8 +3528,17 @@ class BrainLibrary:
                     and (self.needs_scan(brain["id"]) or self._needs_embedding(brain))
                 ):
                     self.start_task(
-                        "index", {"brainId": brain["id"]}, label=f"Refreshing {brain['name']}"
+                        "index",
+                        {"brainId": brain["id"]},
+                        label=f"Refreshing {brain['name']}",
+                        busy_timeout=REFRESH_BUSY_TIMEOUT,
                     )
+            except sqlite3.OperationalError as exc:
+                # Usually a Rem thread's process indexing the note it just saved, which is
+                # often the file this refresh was for. The rest of the pass still runs.
+                if not database_busy(exc):
+                    raise
+                busy = exc
             except (ValueError, OSError) as exc:
                 # A refresh already running or a folder that is gone: checked again later.
                 log.debug("Skipped refreshing brain %s (%s)", brain.get("id"), type(exc).__name__)
@@ -3484,6 +3574,9 @@ class BrainLibrary:
             except (ValueError, OSError) as exc:
                 log.debug("Skipped scheduled job %s (%s)", job.get("id"), type(exc).__name__)
                 continue
+        if busy is not None:
+            # Counted by the caller, which warns when every pass finds the library busy.
+            raise busy
 
     def _event_jobs(self, brain_id: str, added: list[str], changed: list[str]) -> None:
         cited = {

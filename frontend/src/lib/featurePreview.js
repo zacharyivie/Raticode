@@ -24,7 +24,7 @@ export const FEATURE_PREVIEWS = Object.freeze([
   {
     id: "computer-use",
     label: "RT Computer Use",
-    description: "Let Rem see your screen and use your mouse and keyboard in threads where you turn on Computer. Linux with X11 or XWayland. KDE can also share a native Wayland app.",
+    description: "Let Rem see your screen and use your mouse and keyboard in threads where you turn on Computer. Linux with X11 or XWayland, macOS, and Windows 10 and 11. KDE can also share a native Wayland app.",
     badge: "Experimental",
     plugin: null,
     backend: true,

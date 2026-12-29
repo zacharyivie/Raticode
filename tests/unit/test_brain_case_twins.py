@@ -12,7 +12,7 @@ import pytest
 from gofer.ui import brain_packages
 from gofer.ui.brain_backups import existing_backups
 from gofer.ui.brain_library import BrainLibrary
-from gofer.ui.case_twins import CaseTwinError, case_twins, existing_twin
+from gofer.ui.case_twins import CaseTwinError, brain_twins, case_twins, existing_twin
 from gofer.ui.report_outputs import ReportTools
 from gofer.ui.second_brain import SecondBrain
 from tests.helpers.brain_library import library as library  # noqa: F401 - fixture
@@ -166,3 +166,27 @@ def test_restore_refuses_a_package_with_both_accent_spellings(tmp_path):
         archive.writestr("files/café.md", "two")
     with pytest.raises(ValueError, match="duplicate or ambiguous"):
         checked_archive(package)
+
+
+def test_the_walk_skips_links_and_private_folders_and_keeps_its_order(tmp_path, monkeypatch):
+    root = tmp_path / "brain"
+    for name in ("b/two.md", "b/One.md", "a/x.md", "z.md", ".git/config", "b/.git/HEAD"):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x", encoding="utf-8")
+    (root / ".raticode").mkdir()
+    (root / ".raticode" / "brain.json").write_text("{}", encoding="utf-8")
+    (root / "linked").symlink_to(root / "b", target_is_directory=True)
+    (root / "a" / "link.md").symlink_to(root / "z.md")
+    seen: list[list[str]] = []
+
+    def paired(paths: list[str]) -> list[tuple[str, str]]:
+        seen.append(paths)
+        return []
+
+    monkeypatch.setattr("gofer.ui.case_twins.case_twins", paired)
+    brain_twins(root)
+    # A folder's own files come first, so the shorter path is the one a twin is named after.
+    assert seen == [["z.md", "a/x.md", "b/One.md", "b/two.md"]]
+    brain_twins(tmp_path / "gone")
+    assert seen[1] == []

@@ -12,6 +12,7 @@ const require = createRequire(import.meta.url);
 const { busyTerminals, unixTerminalShell } = require("./terminal-shell.cjs");
 const { restoreShellPath } = require("./shell-path.cjs");
 const { startReportPdfService } = require("./report-pdf.cjs");
+const { startThumbnailService } = require("./file-thumbnails.cjs");
 const shellPathReady = restoreShellPath();
 const {
   app,
@@ -33,6 +34,7 @@ const {
   protocol,
   systemPreferences,
   webContents,
+  powerMonitor,
 } = require("electron");
 protocol.registerSchemesAsPrivileged([{ scheme: "raticode-media", privileges: { standard: true, secure: true, stream: true } }]);
 const { createMediaPreviews, hasMediaPreview } = require("./media-preview.cjs");
@@ -43,6 +45,7 @@ const { helpMenuTemplate } = require("./help-menu.cjs");
 const { studioContextMenuTemplate } = require("./studio-context-menu.cjs");
 const { raticodeReleaseSigning } = require("../package.json");
 const pty = require("node-pty");
+const { reviewTaskCommand } = require("./task-command.cjs");
 const { previousBrands: LEGACY_BRANDS } = require("./brand-compat.json");
 // Keep existing packaged profiles, including trusted folders and browser state.
 // An explicit --user-data-dir always takes precedence.
@@ -113,6 +116,7 @@ const { X11_SWITCH, relaunchNeeded } = require("./gecko-display.cjs");
 const { DESKTOP_SHORTCUT_ID, createGlobalDictation, hasToggleFlag, shortcutSupport, toAccelerator, toggleCommand } = require("./global-dictation.cjs");
 const { MAC_PRIVACY_URL, SCREEN_SHORTCUT_ID, captureSupport, createScreenContext, createScreenShortcut } = require("./screen-context.cjs");
 const { createAppBadge } = require("./app-badge.cjs");
+const { noticeBody } = require("./notice-text.cjs");
 const { createTray } = require("./background-tray.cjs");
 const { createLinuxShortcuts, desktopFileInstalled } = require("./linux-shortcuts.cjs");
 const { DESKTOP_PREFIX: WORKFLOW_SHORTCUT_PREFIX, createWorkflowShortcuts, runCommand: workflowShortcutCommand, shortcutFromArgv } = require("./workflow-shortcuts.cjs");
@@ -126,6 +130,7 @@ const safeFiles = require("./safe-files.cjs");
 const { migrateSource } = require("./rattish-migration.cjs");
 const { installPermissionPolicy, isStudioDocument, studioCsp } = require("./studio-policy.cjs");
 const { createSystemMicrophoneGate, describeSpeechHelper } = require("./voice-diagnostics.cjs");
+const { screenLocked } = require("./screen-lock.cjs");
 const { DOCUMENT_POLICY: HANG_DOCUMENT_POLICY, watchWindowHangs } = require("./window-hang.cjs");
 const { createIpcSecurity, isPathInside, isSafeExternalUrl } = require("./security.cjs");
 // The pictures a page preview may draw from its own folder (htmlPreview.js); never SVG.
@@ -170,6 +175,7 @@ let backendReady;
 let backgroundTray;
 let backendProcess;
 let reportPdfService;
+let thumbnailService;
 let agentBrowserService;
 // RT Computer Use's service, only while its Feature Preview is on.
 let computerUse = null;
@@ -610,6 +616,7 @@ function startBackend(port = 0) {
       env: {
         ...featureEnv(featureChoices(), process.env),
         ...reportPdfService?.env,
+        ...thumbnailService?.env,
         GOFER_DESKTOP_GRANT_SECRET: desktopGrantSecret,
         GOFER_UI_EMIT_READY_TOKEN: "1",
         ...singleInstanceSocket,
@@ -1065,6 +1072,7 @@ app.on("activate", showMainWindow);
 // failure (Try again) starts any service that didn't start then; a running one is kept.
 async function startServicesAndBackend(port) {
   reportPdfService ||= await startReportPdfService({ BrowserWindow, session });
+  thumbnailService ||= await startThumbnailService({ BrowserWindow, session });
   if (!agentBrowserService) {
     agentBrowserService = await startAgentBrowserService(agentBrowser.handle, agentBrowserCapabilities);
     // In-process Electron tests reach the service without exporting its token.
@@ -1104,7 +1112,7 @@ async function syncComputerUse() {
       dataDir: getGoferDataDir,
       permissions: () => computerPermissions(featurePreviewFile()),
       actionLimit: () => computerActionLimit(featurePreviewFile()),
-      BrowserWindow, globalShortcut, ipcMain, nativeImage, screen,
+      BrowserWindow, globalShortcut, ipcMain, nativeImage, screen, desktopCapturer, systemPreferences,
       onVoiceState: (state) => {
         if (state.openThread) showMainWindow();
         const contents = mainWindow?.webContents;
@@ -1112,6 +1120,7 @@ async function syncComputerUse() {
       },
       // The paired phone's mic, wake word and Talk taps, relayed by the backend.
       phoneReady: () => computerPhoneReady,
+      screenLocked: () => screenLocked({ powerMonitor }),
       onPhone: (payload) => {
         const contents = mainWindow?.webContents;
         if (!contents || contents.isDestroyed()) return false;
@@ -1133,6 +1142,10 @@ async function syncComputerUse() {
         if (contents && !contents.isDestroyed()) contents.send("gofer:browser-open-tab", { url });
       },
       backendRequest,
+      // Rem's chat already shows the step to a user who is looking at Raticode.
+      onNeedsUser: (notice) => {
+        if (!mainWindow?.isFocused?.()) showWorkflowNotice({ ...notice, onClick: showMainWindow });
+      },
       userData: app.getPath("userData"),
       ozone: app.commandLine.getSwitchValue("ozone-platform"),
     });
@@ -1390,7 +1403,7 @@ async function backendRequest(method, requestPath, body) {
 const shownNotices = new Set();
 function showWorkflowNotice({ title, body = "", onClick }) {
   if (isQuitting || isSmokeTest || !Notification.isSupported()) return null;
-  const notice = new Notification({ title: String(title).slice(0, 120), body: String(body).slice(0, 300) });
+  const notice = new Notification({ title: String(title).slice(0, 120), body: noticeBody(body) });
   shownNotices.add(notice);
   const forget = () => shownNotices.delete(notice);
   notice.on("click", () => { forget(); onClick?.(); });
@@ -1623,6 +1636,10 @@ function setupIpcHandlers() {
     featurePreview,
     setFeaturePreview,
     rendererLog,
+    reviewTaskCommand: (_event, proposal) => reviewTaskCommand(proposal, {
+      BrowserWindow, parent: mainWindow, pty, request: backendRequest,
+      computerActive: () => Boolean(computerUse?.control?.status().active),
+    }),
     remSettings,
     configureRem,
     archiveRem,

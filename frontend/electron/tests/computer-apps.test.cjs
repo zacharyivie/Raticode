@@ -76,6 +76,41 @@ test("Discord prefers the existing app and launches the installed Flatpak only w
   assert.equal(inputs.length, 3);
 });
 
+test("an instruction names installed apps by their whole name or a word few apps share", t => {
+  const { apps, files } = fixture(t);
+  const named = text => apps.named(text).map(({ name }) => name);
+  assert.deepEqual(named("Open Pixelorama, then tell Bob on discord").sort(), ["Discord", "Pixelorama"]);
+  assert.deepEqual(named("Draw a pixel"), []);
+  const add = name => { files[`/usr/share/applications/${name}.desktop`] = `[Desktop Entry]\nName=${name}\nType=Application\nExec=/usr/bin/true`; };
+  add("Bitwig Studio");
+  for (const name of ["Text Editor", "Photo Editor", "Icon Editor", "Menu Editor"]) add(name);
+  assert.deepEqual(named("Make a beat in Bitwig."), ["Bitwig Studio"]);
+  assert.deepEqual(named("Open the editor"), [], "a word many apps share names none of them");
+  assert.deepEqual(named("Open the text editor"), ["Text Editor"]);
+  assert.deepEqual(named(""), []);
+});
+
+test("computer_next keeps the KDE app view Rem has open instead of closing it for its look", async t => {
+  const { control, inputs, driver } = native(t);
+  driver.capture = async () => ({ width: 100, height: 100, data: Buffer.alloc(100 * 100 * 4, 0xff) });
+  const owner = "a".repeat(32);
+  const grant = { owner: "", isActive: () => true };
+  const send = body => control.handle({ agent: owner, ...body }, grant);
+  control.liveVoice("start", "voice", owner);
+  control.liveVoice("update-queue", "voice", owner, 0, { items: ["Open the menu", "Close the menu"].map(text => ({ id: null, text })), heard: "" });
+  const first = (await send({ action: "next" })).result;
+  assert.equal(first.desktopWindows[0].waylandApp, "firefox", "the first look lists KDE's windows");
+  const view = (await send({ action: "observe", waylandApp: "firefox" })).result;
+  const second = (await send({ action: "next", finished: first.instruction.id })).result;
+  assert.equal(second.instruction.text, "Close the menu");
+  assert.deepEqual([second.driver, second.screen], ["wayland", view.screen]);
+  assert.equal(inputs.some(([op]) => op === "closed"), false, "the shared view stays open");
+  inputs.length = 0;
+  const click = await send({ action: "act", waylandApp: "firefox", ifState: second.state, screenshot: false,
+    actions: [{ type: "click", x: 6, y: 8, intent: "Close the menu" }] });
+  assert.equal(click.result.done, 1);
+});
+
 test("manual launch checks the installed desktop entry again after approval", async t => {
   const { control, files, inputs, open } = fixture(t, { auto: false });
   const pending = open("Discord");
@@ -576,10 +611,11 @@ test("KDE refuses hidden paths and hidden files in a Save or Open dialog, even i
 test("fileDialogRefusal names hidden segments, lone dots, variables and internal addresses only", () => {
   const { fileDialogRefusal } = require("../computer-control.cjs");
   const typed = text => fileDialogRefusal({ type: "type", text });
-  for (const text of [".bashrc", "a/.git/config", "C:\\Users\\me\\.ssh\\id_rsa", "$HOME/x", " .env", "Down/\u200b.ssh/k"]) {
+  for (const text of [".bashrc", "a/.git/config", "C:\\Users\\me\\.ssh\\id_rsa", "$HOME/x", " .env", "Down/\u200b.ssh/k",
+    "%APPDATA%\\Microsoft\\run.cmd", "C:\\Users\\me\\AppData\\Roaming\\x.cmd", "shell:startup", "::{20D04FE0}", "/Users/me/Library/LaunchAgents/a.plist"]) {
     assert.ok(typed(text), text);
   }
-  for (const text of ["me.jpg", "../Pictures/me.jpg", "./report.pdf", "archive.tar.gz", "/home/test/Downloads/notes v2.txt", ".."]) {
+  for (const text of ["me.jpg", "../Pictures/me.jpg", "./report.pdf", "archive.tar.gz", "/home/test/Downloads/notes v2.txt", "..", "100% done.txt", "Startup plan.txt"]) {
     assert.equal(typed(text), "", text);
   }
   assert.ok(fileDialogRefusal({ type: "key", keys: "ctrl+h" }));
@@ -588,13 +624,20 @@ test("fileDialogRefusal names hidden segments, lone dots, variables and internal
   for (const text of [".", " . ", "Downloads/.", "a\\."]) assert.ok(typed(text), text);
   for (const keys of ["period", ".", "kp_decimal", "ctrl+period"]) assert.ok(fileDialogRefusal({ type: "key", keys }), keys);
   // Shift+. is the dot on layouts such as French AZERTY, so any dot key is refused.
-  for (const keys of ["shift+period", "shift+.", "Shift+.", "super+period"]) assert.ok(fileDialogRefusal({ type: "key", keys }), keys);
+  for (const keys of ["shift+period", "shift+.", "Shift+.", "super+period", "cmd+>", ">", "period+a", "ctrl+h+a"]) assert.ok(fileDialogRefusal({ type: "key", keys }), keys);
   // A line break in typed text is pressed as Return, whatever follows it.
   for (const text of ["Documents\r.bashrc", "~\r.config\rautostart", "notes.txt\n", "a\u2028b"]) assert.ok(typed(text), JSON.stringify(text));
   assert.equal(typed("ssh/authorized_keys"), "", "the rest alone is an ordinary name");
   assert.equal(typed("me."), "", "a dot inside a name isn't a hidden segment");
   assert.equal(fileDialogRefusal({ type: "key", keys: "h" }), "");
   assert.equal(fileDialogRefusal({ type: "key", keys: "ctrl+a" }), "");
+  // Dialogs drop quotes, Windows drops a trailing dot and follows old names and short names.
+  for (const text of ['".ssh\\config"', '".bashrc"', '"AppData\\Local\\x"', '"shell:startup"', "C:\\Users\\me\\Start Menu\\Programs\\Startup\\a.bat",
+    "C:\\Users\\me\\AppData.\\Roaming", "C:\\Users\\me\\Application Data\\x", "C:\\Users\\All Users\\x", "C:\\PROGRA~3\\x", "C:AppData\\x"]) {
+    assert.ok(typed(text), text);
+  }
+  for (const text of ['"My report.pdf"', "C:\\Users\\me\\Documents\\v1.2.", "100% done.txt", "~/Pictures"]) assert.equal(typed(text), "", text);
+  for (const keys of ["$", "%", "dollar", "shift+4", "shift+5"]) assert.ok(fileDialogRefusal({ type: "key", keys }), keys);
 });
 
 // The desktop portal shows its screen sharing and remote control chooser as a
@@ -712,6 +755,31 @@ test("KDE shows native Firefox's own downloads panel and menus instead of maskin
   const refused = await send({ browser: "firefox", actions: [{ type: "click", x: 0, y: 4 }] });
   assert.equal(refused.result.done, 0);
   assert.equal(inputs.filter(([op]) => op === "PointerButton").length, 2);
+});
+
+// Steam's Games menu, 2026-12-23: Rem opened it and saw a gray box. KWin gives an X11
+// app's menus no parent, whatever WM_TRANSIENT_FOR says, and marks them as not managed.
+test("KDE shows and clicks an X11 app's own menus, such as Steam's, which KWin lists without a parent", async t => {
+  const { send, inputs, state } = native(t);
+  await send({ action: "observe", waylandApp: "firefox" });
+  const menu = { pid: 50, app: "firefox", popup: true, unmanaged: true, parent: "" };
+  state.windows.push(
+    { ...menu, id: "{menu}", frame: { x: 22, y: 2, width: 3, height: 2 } },
+    { ...menu, id: "{untyped}", popup: false, frame: { x: 26, y: 2, width: 2, height: 2 } },
+    { ...menu, id: "{foreign}", pid: 60, frame: { x: 22, y: 6, width: 2, height: 2 } },
+    { ...menu, id: "{window}", popup: false, unmanaged: false, frame: { x: 26, y: 6, width: 2, height: 2 } },
+  );
+  const { image, result } = await send({ action: "observe", screenshot: true, waylandApp: "firefox" });
+  const pixel = (x, y) => image.data[4 * (y * image.width + x)];
+  assert.equal(pixel(0, 0), 100, "the app's open menu is visible");
+  assert.equal(pixel(4, 0), 100, "a menu that names no window type is visible");
+  assert.equal(pixel(0, 4), 42, "another process's menu stays masked, even with the same class");
+  assert.equal(pixel(4, 4), 42, "another window of the app stays masked");
+  assert.equal(result.windows.filter(w => w.app === "an overlapping window").length, 2);
+  assert.equal((await send({ waylandApp: "firefox", actions: [{ type: "click", x: 1, y: 1 }] })).result.done, 1);
+  assert.deepEqual(inputs.slice(-3), [["PointerMotionAbsolute", 32, 3, 3], ["PointerButton", 272, 1], ["PointerButton", 272, 0]]);
+  assert.equal((await send({ waylandApp: "firefox", actions: [{ type: "click", x: 0, y: 4 }] })).result.done, 0);
+  assert.equal(inputs.filter(([op]) => op === "PointerButton").length, 2, "nothing was clicked through the masked menu");
 });
 
 test("KDE portal stops input on Pause, Stop and grant expiry, and not when the mouse moves", async t => {

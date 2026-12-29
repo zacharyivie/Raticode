@@ -102,11 +102,11 @@ class LiveStorageTest {
         val store = DeviceStore(context); store.reset(); val transfers = FileTransfers(store); val state = store.load()
         val files = JSONObject()
         val completed = id(); val thread = id()
-        repeat(100) { index -> files.put(if (index == 0) completed else id(), JSONObject().put("state", "available").put("size", 0)) }
+        repeat(100) { index -> files.put(if (index == 0) completed else id(), JSONObject().put("direction", "upload").put("state", if (index == 0) "available" else "offered").put("size", 0).put("expires_at", Long.MAX_VALUE)) }
         state.put("files", files)
         val unrelated = id(); store.writeBlob(unrelated, byteArrayOf(7))
         val failure = assertThrows(LiveStorageLimit::class.java) { transfers.offer(state, thread, "new.bin", byteArrayOf()) }
-        assertTrue(failure.message!!.contains("100-file"))
+        assertTrue(failure.message!!.startsWith("100 files"))
         transfers.remove(state, completed); store.save(state); transfers.cleanup(state)
         transfers.offer(state, thread, "new.bin", byteArrayOf())
         assertEquals(100, state.getJSONObject("files").length())

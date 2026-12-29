@@ -136,6 +136,9 @@ object RemConversations {
             for (message in source) if (message.id == id || message.replyRoot == id) byId[message.id] = message
         }
         val root = byId.remove(id) ?: return emptyList()
+        if (byId.values.any { it.replySeq > 0 }) {
+            return listOf(root) + byId.values.sortedBy { it.replySeq.takeIf { seq -> seq > 0 } ?: Long.MAX_VALUE }
+        }
         val order = LinkedHashSet<String>()
         if (direct.isEmpty()) {
             order.addAll(root.replies?.ids.orEmpty())
@@ -168,6 +171,19 @@ object RemConversations {
         if (messages.firstOrNull()?.id != thread.id) return null
         if (thread.latestId.isNotBlank()) return thread.latestId.takeIf { id -> messages.any { it.id == id } }
         return messages.getOrNull(thread.replies)?.id
+    }
+
+    /** The reply after the newest gap. An empty cursor requests the latest page, null means complete. */
+    fun before(thread: RemConversationThread, messages: List<RemMessage>): String? {
+        if (messages.isEmpty()) return ""
+        val replies = messages.drop(1).filter { it.state != RemRich.WAITING }
+        val newest = replies.lastOrNull()?.replySeq ?: 0
+        if (newest > 0 && newest < (thread.seq ?: 0)) return ""
+        for (i in replies.indices.reversed()) {
+            val previous = replies[i].previousReplySeq
+            if (previous > (replies.getOrNull(i - 1)?.replySeq ?: 0)) return replies[i].id
+        }
+        return if (replies.size < thread.replies) replies.firstOrNull()?.id.orEmpty() else null
     }
 
     /**

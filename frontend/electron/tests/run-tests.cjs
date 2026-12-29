@@ -37,6 +37,7 @@ const FRONTEND = path.join(__dirname, "..", "..");
 // The agent guards took 84 s then, about 60 s of it a Firefox tab waiting for a frame that
 // never loaded; since 16 November its Firefox part takes about 20 s.
 const SEPARATE = [
+  "electron/tests/task-command.test.cjs", // Real Electron with interactive command review
   "electron/tests/chrome-signin.test.cjs", // 36 s
   // Held controls in a first-person arena on its own Xvfb; times reflexes, so not beside
   // the busy unit process: 13 s.
@@ -75,6 +76,7 @@ const SEPARATE = [
   "electron/tests/computer-bar.test.cjs", // real Electron on Xvfb, RT Computer Use's bar buttons
   "electron/tests/computer-bar-markdown.test.cjs", // real Electron, Rem's reply as Markdown on RT Computer Use's bar
   "electron/tests/computer-bar-mute.test.cjs", // real Electron, live voice's microphone button on RT Computer Use's bar
+  "electron/tests/microphone-busy-window.test.cjs", // real Electron, live voice's microphone while the window is busy: 5 s
   "electron/tests/computer-bar-question.test.cjs", // real Electron, Rem's note under a question on RT Computer Use's bar
 ];
 

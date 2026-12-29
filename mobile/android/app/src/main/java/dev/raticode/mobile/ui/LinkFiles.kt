@@ -63,7 +63,7 @@ internal fun rememberChatLinks(client: LiveClient, openWeb: (String) -> Boolean 
         exportId = null
     }
     val save = { id: String, name: String -> exportId = id; exporter.launch(name) }
-    val open = rememberFileOpener(client, save)
+    val open = rememberFileOpener(client, showMedia = true, onSave = save)
     var unopened by remember { mutableStateOf<String?>(null) }
     unopened?.let { url ->
         AlertDialog(onDismissRequest = { unopened = null }, title = { Text("No browser") },

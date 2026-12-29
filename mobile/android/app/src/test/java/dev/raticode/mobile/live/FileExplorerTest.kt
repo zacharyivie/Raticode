@@ -140,14 +140,14 @@ class FileExplorerTest {
         FileExplorer.remember(state, "p", "new.mp4", "new-file", big, "")
         RemAttachments.remember(state, "a1", "attachment")
         // 45 MB held; 10 more needs one copy gone, and the oldest explorer copy goes first.
-        assertEquals(listOf("old-file"), RemAttachments.evictions(state, 10L * 1024 * 1024, FileExplorer.files(state)))
-        assertEquals(listOf("old-file", "new-file"), RemAttachments.evictions(state, 25L * 1024 * 1024, FileExplorer.files(state)))
-        assertEquals(listOf("old-file", "new-file", "attachment"), RemAttachments.evictions(state, 39L * 1024 * 1024, FileExplorer.files(state)))
-        assertNull(RemAttachments.evictions(state, 41L * 1024 * 1024, FileExplorer.files(state)))
+        assertEquals(listOf("old-file"), RemAttachments.evictions(state, 10L * 1024 * 1024, 40L * 1024 * 1024, FileExplorer.files(state)))
+        assertEquals(listOf("old-file", "new-file"), RemAttachments.evictions(state, 25L * 1024 * 1024, 40L * 1024 * 1024, FileExplorer.files(state)))
+        assertEquals(listOf("old-file", "new-file", "attachment"), RemAttachments.evictions(state, 39L * 1024 * 1024, 40L * 1024 * 1024, FileExplorer.files(state)))
+        assertEquals(listOf("old-file", "new-file", "attachment"), RemAttachments.evictions(state, 41L * 1024 * 1024, 40L * 1024 * 1024, FileExplorer.files(state)))
         // Without an attachment map the explorer copies can still make room.
         val plain = state(Triple("x", "available", big), Triple("y", "available", big), Triple("z", "available", big))
         FileExplorer.remember(plain, "p", "x", "x", big, "")
-        assertEquals(listOf("x"), RemAttachments.evictions(plain, 1L * 1024 * 1024, FileExplorer.files(plain)))
+        assertEquals(listOf("x"), RemAttachments.evictions(plain, 1L * 1024 * 1024, 40L * 1024 * 1024, FileExplorer.files(plain)))
     }
 
     @Test fun queuedExplorerRequestsAreDroppedBeforeReconnecting() {

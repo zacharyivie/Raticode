@@ -1,0 +1,11 @@
+{
+  "op": "thumb",
+  "id": 5,
+  "source": {
+    "kind": "attachment",
+    "message_id": "message-1",
+    "file_id": "file-1"
+  },
+  "side": 480,
+  "version": "0123456789abcdef0123456789abcdef"
+}

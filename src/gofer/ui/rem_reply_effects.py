@@ -428,8 +428,12 @@ class ReplyEffects:
                 task["next_occurrence_at"] = None
                 home.store.put(db, "tasks", task)
             elif carries:
-                # Found by its ID, like every other answer to a request.
-                home.store.message(db, decision.reply, identity=f"reply-{pending}", **note)
+                # Keep the answer's identity and author even if another Rem owns the task.
+                if after_tasks.pending(task):
+                    note = {**note, "work": home.store.work_before_run(task)}
+                home.store.message(
+                    db, decision.reply, identity=f"reply-{pending}", rem_id=rems.current(), **note
+                )
             else:
                 waits = after_tasks.pending(task)
                 home.store.message(
@@ -438,16 +442,7 @@ class ReplyEffects:
                     if waits
                     else f"Scheduled {task.get('title', '')}.",
                     request=str(pending),
-                    # A card with no run yet follows the task until its first run starts.
-                    work={
-                        **rems.tag(rems.of(task)),
-                        "task_id": task["id"],
-                        "run_id": "",
-                        "thread_id": "",
-                        "title": task.get("title", ""),
-                        "type": task.get("type", ""),
-                        "state": "waiting" if waits else "queued",
-                    },
+                    work=home.store.work_before_run(task),
                 )
 
     def post_reply(

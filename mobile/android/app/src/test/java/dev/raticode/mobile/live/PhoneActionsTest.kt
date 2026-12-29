@@ -173,16 +173,12 @@ class PhoneActionsTest {
         assertEquals(listOf(PhoneAction.Timer(60, "")), home.messages[1].phoneActions.actions)
     }
 
-    /** The assistant role grants these without asking if the app ever lists them. Phone actions must never need them. */
-    /**
-     * The assistant role grants the whole SMS group and the call log without asking if the app lists them. Only placing
-     * calls and sending texts are allowed, for voice mode's own commands; reading texts, the call log or contacts never.
-     */
-    @Test fun manifestListsOnlyCallingAndSendingNotReading() {
+    /** Contacts search requires separate opt-in. No write access, call history or inbox. */
+    @Test fun manifestAllowsCallsTextsAndOptionalContactSearch() {
         val manifest = File("src/main/AndroidManifest.xml").readText()
         val listed = Regex("uses-permission[^>]*android:name=\"([^\"]+)\"").findAll(manifest).map { it.groupValues[1] }.toList()
         assertTrue(listed.isNotEmpty())
-        val allowed = setOf("android.permission.CALL_PHONE", "android.permission.SEND_SMS")
+        val allowed = setOf("android.permission.CALL_PHONE", "android.permission.SEND_SMS", "android.permission.READ_CONTACTS")
         val forbidden = Regex("SMS|MMS|WAP_PUSH|CALL_PHONE|CALL_LOG|CONTACTS|SYSTEM_ALERT_WINDOW|ACCESSIBILITY|NOTIFICATION_LISTENER|QUERY_ALL_PACKAGES|PHONE_STATE|PHONE_NUMBERS|ANSWER_PHONE|CELL_BROADCAST")
         assertFalse(listed.toString(), listed.filter { it !in allowed }.any { forbidden.containsMatchIn(it) })
         assertTrue(listed.containsAll(allowed))

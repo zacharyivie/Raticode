@@ -50,6 +50,7 @@ internal class GeckoBrowser private constructor(private val app: Application) {
         const val OPEN_FEEDBACK_MS = 2500L
         /** How long a tab waits after its page process ended before it reopens (see [sessionLost]). */
         const val REOPEN_AFTER_LOSS_MS = 1500L
+        private const val ANSWER_FIRST = "Answer the open question first, then try again."
         @Volatile private var instance: GeckoBrowser? = null
         fun get(context: Context): GeckoBrowser = instance ?: synchronized(this) {
             instance ?: GeckoBrowser(context.applicationContext as Application).also { instance = it; BrowserMedia.attach(context) }
@@ -335,8 +336,36 @@ internal class GeckoBrowser private constructor(private val app: Application) {
             is BrowserRules.Target.Load -> load(id, target.url)
             // Gecko's HTTPS-only mode upgrades it, and says so if the site has no secure version.
             is BrowserRules.Target.Insecure -> load(id, target.url)
-            is BrowserRules.Target.App -> notice = "Raticode (gecko) opens web pages only."
+            is BrowserRules.Target.App -> askToOpen(id, target.url)
             is BrowserRules.Target.Blocked -> notice = target.reason
+        }
+    }
+
+    /**
+     * A page's link to another app. After a tap, a phone number, message, mail or map address opens at once and anything
+     * else asks; without one nothing opens (see [BrowserAppLinks.plainAddress]). A private tab always asks, because the
+     * other app keeps what it is given. An extension's popup has no tab and opens none.
+     */
+    private fun appLink(tab: String, url: String, tapped: Boolean, frame: Boolean) {
+        if (tab.isNotEmpty() && (tab != active || !inFront)) return
+        if (!tapped || tab.isEmpty()) { if (!frame) notice = BrowserAppLinks.STOPPED; return }
+        val plain = if (isPrivate(tab)) null else BrowserAppLinks.plainAddress(url)
+        if (plain == null) askToOpen(tab, url)
+        else if (asks.isNotEmpty()) notice = ANSWER_FIRST
+        else opened(tab, BrowserAppLinks.open(app, url, plain))
+    }
+
+    private fun askToOpen(tab: String, url: String) {
+        if (asks.isNotEmpty()) { notice = ANSWER_FIRST; return }
+        asks.add(Ask.Confirm(BrowserAppLinks.ASK_TITLE, "${BrowserAppLinks.ASK_TEXT}\n${url.take(300)}", "Open", "Cancel") { yes ->
+            if (yes) opened(tab, BrowserAppLinks.open(app, url)) })
+    }
+
+    private fun opened(tab: String, result: BrowserAppLinks.Opened) {
+        when (result) {
+            BrowserAppLinks.Opened.App -> {}
+            is BrowserAppLinks.Opened.Page -> if (saved.tabs.any { it.id == tab }) load(tab, result.url)
+            is BrowserAppLinks.Opened.Nothing -> notice = result.notice
         }
     }
 
@@ -387,13 +416,7 @@ internal class GeckoBrowser private constructor(private val app: Application) {
         session.permissionDelegate = permissions
         session.promptDelegate = Prompts(id)
         session.mediaSessionDelegate = sound(id)
-        session.scrollDelegate = object : GeckoSession.ScrollDelegate {
-            override fun onScrollChanged(session: GeckoSession, scrollX: Int, scrollY: Int) { if (id == active) scrollListener?.invoke(scrollY) }
-        }
     }
-
-    /** Told where the page in the active tab has scrolled to, in CSS pixels, which match dp on a phone-sized page. */
-    var scrollListener: ((Int) -> Unit)? = null
 
     private fun navigation(id: String) = object : GeckoSession.NavigationDelegate {
         override fun onLocationChange(session: GeckoSession, url: String?, perms: MutableList<GeckoSession.PermissionDelegate.ContentPermission>, hasUserGesture: Boolean) {
@@ -417,10 +440,22 @@ internal class GeckoBrowser private constructor(private val app: Application) {
             if (GeckoRules.looksLikeExtension(uri)) { offerInstall(uri); return GeckoResult.deny() }
             if (uri.startsWith("moz-extension://")) return if (extensions.any { uri.startsWith(it.native.metaData.baseUrl) }) GeckoResult.allow() else GeckoResult.deny()
             return when (val target = BrowserRules.classify(uri)) {
-                is BrowserRules.Target.Load, is BrowserRules.Target.Insecure -> GeckoResult.allow()
-                is BrowserRules.Target.App -> { notice = "Raticode (gecko) doesn't open other apps from pages."; GeckoResult.deny() }
+                is BrowserRules.Target.Load, is BrowserRules.Target.Insecure -> {
+                    val map = id == active && inFront && asks.isEmpty() && !request.isDirectNavigation &&
+                        BrowserRules.mapForApp(uri, request.triggerUri ?: pages[id]?.url, request.hasUserGesture, isPrivate(id))
+                    if (map && BrowserAppLinks.openMap(app, uri)) GeckoResult.deny() else GeckoResult.allow()
+                }
+                is BrowserRules.Target.App -> { appLink(id, target.url, request.hasUserGesture, frame = false); GeckoResult.deny() }
                 is BrowserRules.Target.Blocked -> { notice = target.reason; GeckoResult.deny() }
             }
+        }
+
+        // A frame's own pages load as before; its links to other apps follow the page's rule.
+        override fun onSubframeLoadRequest(session: GeckoSession, request: GeckoSession.NavigationDelegate.LoadRequest): GeckoResult<AllowOrDeny> {
+            val target = BrowserRules.classify(request.uri)
+            if (target !is BrowserRules.Target.App || request.uri.startsWith("moz-extension:") || request.uri.startsWith("resource:")) return GeckoResult.allow()
+            appLink(id, target.url, request.hasUserGesture, frame = true)
+            return GeckoResult.deny()
         }
 
         // target=_blank and window.open become tabs. Gecko has already applied its pop-up rule (see onPopupPrompt).

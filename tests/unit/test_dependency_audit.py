@@ -271,6 +271,37 @@ def test_a_reviewed_exception_allows_only_its_advisory_version_and_dates(
     assert [v["id"] for d in report["dependencies"] for v in d["vulns"]] == ["CVE-2026-1"]
 
 
+def test_an_exception_never_outlives_a_fix_a_second_copy_or_a_missing_reason(audit: Any) -> None:
+    advisory = {"id": "CVE-2026-137940", "aliases": ["GHSA-rr9w-vmjp-9cg9"], "fix_versions": []}
+    pillow = [{"name": "Pillow", "version": "13.0.0", "vulns": [advisory]}]
+    entry = {
+        "advisory": "GHSA-rr9w-vmjp-9cg9",
+        "package": "pillow",
+        "version": "13.0.0",
+        "reason": "ImageMath is never called.",
+        "expires": "2027-01-31",
+    }
+    day = date(2026, 12, 22)
+    assert audit.unexcused(pillow, [entry], day) == []
+    # A fix shipped: the exception no longer covers the advisory, so the release relocks.
+    fixed = [{**pillow[0], "vulns": [{**advisory, "fix_versions": ["13.0.1"]}]}]
+    assert audit.unexcused(fixed, [entry], day) == [
+        "GHSA-rr9w-vmjp-9cg9 in pillow 13.0.0 is fixed in 13.0.1: "
+        "relock to the fix instead of keeping its exception."
+    ]
+    # A second copy with a later expiry can't hide the first one's expiry.
+    expired = {**entry, "expires": "2026-12-01"}
+    failures = audit.unexcused(pillow, [expired, {**entry, "expires": "2099-01-01"}], day)
+    assert "The exception for GHSA-rr9w-vmjp-9cg9 in pillow 13.0.0 is listed twice." in failures
+    assert any("expired on 2026-12-01" in failure for failure in failures)
+    # Every exception says why the advisory can't reach Raticode.
+    for reason in (None, "", "   "):
+        unexplained = {**entry, "reason": reason}
+        assert audit.unexcused(pillow, [unexplained], day) == [
+            "The exception for GHSA-rr9w-vmjp-9cg9 in pillow 13.0.0 gives no reason."
+        ]
+
+
 def test_the_projects_python_exceptions_are_explained_exact_and_short_lived() -> None:
     path = Path(__file__).resolve().parents[2] / "python-audit-exceptions.json"
     for item in json.loads(path.read_text(encoding="utf8"))["exceptions"]:

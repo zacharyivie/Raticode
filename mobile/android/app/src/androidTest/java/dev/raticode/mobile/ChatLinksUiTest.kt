@@ -3,12 +3,16 @@ package dev.raticode.mobile
 import android.content.ActivityNotFoundException
 import android.content.ContextWrapper
 import android.content.Intent
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.raticode.mobile.live.ChatLink
 import dev.raticode.mobile.live.LinkSource
@@ -44,6 +48,31 @@ class ChatLinksUiTest {
         compose.onNodeWithText("docs").performClick()
         assertEquals(listOf(ChatLink.File("/home/me/Fixture report.md", "Fixture report.md") to source,
             ChatLink.Web("https://example.com/docs") to source), tapped)
+    }
+
+    @Test fun aLinkDressedAsAnotherSiteShowsWhereItGoes() {
+        compose.setContent {
+            RaticodeTheme {
+                CompositionLocalProvider(LocalChatLinks provides ChatLinkHandler { _, _ -> }) {
+                    androidx.compose.material3.Surface(androidx.compose.ui.Modifier.fillMaxSize()) {
+                        androidx.compose.foundation.layout.Column(androidx.compose.ui.Modifier.statusBarsPadding().padding(16.dp),
+                            androidx.compose.foundation.layout.Arrangement.spacedBy(12.dp)) {
+                            ChatMarkdown("Sign in again at [https://bank.com](https://evil.example/login) to finish.")
+                            ChatMarkdown("Read [the release notes](https://example.com/notes) or [example.com](https://www.example.com/help).")
+                            ChatMarkdown("Same words, with a character nobody sees: [https://bank\u200B.com](https://evil.example/login)")
+                            ChatMarkdown("Your router at [http://192.168.1.1](https://evil.example)")
+                            ChatMarkdown("Copied from the page: \u202Ehttps://evil.example.com/moc.knab//:sptth")
+                        }
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText("Sign in again at https://bank.com (evil.example) to finish.").assertExists()
+        compose.onNodeWithText("Read the release notes or example.com.").assertExists()
+        compose.onNodeWithText("Same words, with a character nobody sees: https://bank\u200B.com (evil.example)").assertExists()
+        compose.onNodeWithText("Your router at http://192.168.1.1 (evil.example)").assertExists()
+        compose.onNodeWithText("Copied from the page: https://evil.example.com/moc.knab//:sptth").assertExists()
+        Screenshots.take("raticode-chat-link-other-site.png")
     }
 
     @Test fun theFileSheetFollowsTheDownload() {

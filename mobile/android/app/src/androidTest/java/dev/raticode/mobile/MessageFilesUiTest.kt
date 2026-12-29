@@ -33,7 +33,7 @@ class MessageFilesUiTest {
             LiveClient.LiveFile("f2", "rem", "second.png", "available", "upload", 2048, 2048))
         val opened = mutableListOf<String>()
         val host = AttachmentHost(files = { held }, previews = { mapOf("f0" to MediaPreview.Ready(picture), "f2" to MediaPreview.Ready(picture)) },
-            requestPreview = {}, openImage = { _, done -> done(picture) }, readMedia = { _, done -> done(null) }, readText = { _, done -> done(null) },
+            requestPreview = {}, openImage = { _, done -> done(picture) }, openMedia = { _, done -> done(null) }, readText = { _, done -> done(null) },
             open = { _, name -> opened += name }, fetches = { mapOf("g" to RemAttachments.Fetch.Gone) })
         compose.setContent {
             RaticodeTheme {
@@ -72,7 +72,7 @@ class MessageFilesUiTest {
         val downloads = listOf(LiveClient.LiveFile("d0", "rem", "shot-1.png", "available", "download", 2048, 2048),
             LiveClient.LiveFile("d1", "rem", "shot-2.png", "available", "download", 2048, 2048))
         val host = AttachmentHost(files = { downloads }, previews = { mapOf("d0" to MediaPreview.Ready(picture), "d1" to MediaPreview.Ready(picture)) },
-            requestPreview = {}, openImage = { _, done -> done(picture) }, readMedia = { _, done -> done(null) }, readText = { _, done -> done(null) },
+            requestPreview = {}, openImage = { _, done -> done(picture) }, openMedia = { _, done -> done(null) }, readText = { _, done -> done(null) },
             open = { _, _ -> }, linkCopies = { copies }, canFetchLinks = { true },
             fetchLink = { link, _, _ -> asked += link.name; copies = copies + (ChatLinks.KEY + link.destination to "d${asked.size - 1}") })
         compose.setContent {

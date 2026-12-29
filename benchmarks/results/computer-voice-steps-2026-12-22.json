@@ -1,0 +1,486 @@
+[
+ {
+  "name": "codex gpt-6.1-terra",
+  "turns": 6,
+  "instructions": 24,
+  "before_p50": 4642,
+  "after_p50": 2718,
+  "before_p90": 7115,
+  "after_p90": 4382,
+  "paired_ratio": 0.613,
+  "ci95": [
+   0.487,
+   0.697
+  ],
+  "first_before": 6174,
+  "first_after": 2799,
+  "later_before": 4153,
+  "later_after": 2688,
+  "looks_before": 18,
+  "looks_after": 0,
+  "turn_before_s": 50.3,
+  "turn_after_s": 38.7,
+  "correct_before": 6,
+  "correct_after": 6,
+  "faster_pairs": 20,
+  "trials": [
+   {
+    "seed": 1,
+    "before": [
+     {
+      "ms": 6051.893,
+      "looks": 1
+     },
+     {
+      "ms": 4328.834000000001,
+      "looks": 1
+     },
+     {
+      "ms": 2467.5639999999985,
+      "looks": 0
+     },
+     {
+      "ms": 2804.990999999998,
+      "looks": 0
+     }
+    ],
+    "after": [
+     {
+      "ms": 2630.443,
+      "looks": 0
+     },
+     {
+      "ms": 2989.5610000000006,
+      "looks": 0
+     },
+     {
+      "ms": 2838.746000000001,
+      "looks": 0
+     },
+     {
+      "ms": 2412.5879999999997,
+      "looks": 0
+     }
+    ],
+    "before_s": 43.1,
+    "after_s": 43.2,
+    "before_ok": true,
+    "after_ok": true
+   },
+   {
+    "seed": 2,
+    "before": [
+     {
+      "ms": 5908.699,
+      "looks": 1
+     },
+     {
+      "ms": 6879.09,
+      "looks": 2
+     },
+     {
+      "ms": 2608.521999999997,
+      "looks": 0
+     },
+     {
+      "ms": 4677.735000000004,
+      "looks": 1
+     }
+    ],
+    "after": [
+     {
+      "ms": 2783.669,
+      "looks": 0
+     },
+     {
+      "ms": 2774.281,
+      "looks": 0
+     },
+     {
+      "ms": 2534.5769999999993,
+      "looks": 0
+     },
+     {
+      "ms": 2495.077000000001,
+      "looks": 0
+     }
+    ],
+    "before_s": 52.3,
+    "after_s": 32.8,
+    "before_ok": true,
+    "after_ok": true
+   },
+   {
+    "seed": 3,
+    "before": [
+     {
+      "ms": 6719.749,
+      "looks": 1
+     },
+     {
+      "ms": 7114.933999999999,
+      "looks": 2
+     },
+     {
+      "ms": 2784.223000000002,
+      "looks": 0
+     },
+     {
+      "ms": 4561.109000000004,
+      "looks": 1
+     }
+    ],
+    "after": [
+     {
+      "ms": 2814.472,
+      "looks": 0
+     },
+     {
+      "ms": 4382.119,
+      "looks": 0
+     },
+     {
+      "ms": 2661.0370000000003,
+      "looks": 0
+     },
+     {
+      "ms": 2784.510000000002,
+      "looks": 0
+     }
+    ],
+    "before_s": 56.7,
+    "after_s": 37.8,
+    "before_ok": true,
+    "after_ok": true
+   },
+   {
+    "seed": 11,
+    "before": [
+     {
+      "ms": 5604.312,
+      "looks": 1
+     },
+     {
+      "ms": 4606.165,
+      "looks": 1
+     },
+     {
+      "ms": 2743.9069999999992,
+      "looks": 0
+     },
+     {
+      "ms": 2470.8679999999986,
+      "looks": 0
+     }
+    ],
+    "after": [
+     {
+      "ms": 3908.114,
+      "looks": 0
+     },
+     {
+      "ms": 2722.080999999999,
+      "looks": 0
+     },
+     {
+      "ms": 2479.280999999999,
+      "looks": 0
+     },
+     {
+      "ms": 2545.2530000000006,
+      "looks": 0
+     }
+    ],
+    "before_s": 43.2,
+    "after_s": 41.7,
+    "before_ok": true,
+    "after_ok": true
+   },
+   {
+    "seed": 12,
+    "before": [
+     {
+      "ms": 6295.207,
+      "looks": 1
+     },
+     {
+      "ms": 5857.968000000001,
+      "looks": 1
+     },
+     {
+      "ms": 2695.8590000000004,
+      "looks": 0
+     },
+     {
+      "ms": 5158.0459999999985,
+      "looks": 1
+     }
+    ],
+    "after": [
+     {
+      "ms": 2643.068,
+      "looks": 0
+     },
+     {
+      "ms": 2482.060999999999,
+      "looks": 0
+     },
+     {
+      "ms": 2475.958999999999,
+      "looks": 0
+     },
+     {
+      "ms": 2510.3560000000034,
+      "looks": 0
+     }
+    ],
+    "before_s": 53.4,
+    "after_s": 32.4,
+    "before_ok": true,
+    "after_ok": true
+   },
+   {
+    "seed": 13,
+    "before": [
+     {
+      "ms": 8037.813,
+      "looks": 1
+     },
+     {
+      "ms": 7827.748999999998,
+      "looks": 2
+     },
+     {
+      "ms": 3056.853000000003,
+      "looks": 0
+     },
+     {
+      "ms": 3977.513999999999,
+      "looks": 0
+     }
+    ],
+    "after": [
+     {
+      "ms": 2925.436,
+      "looks": 0
+     },
+     {
+      "ms": 2714.0200000000004,
+      "looks": 0
+     },
+     {
+      "ms": 4463.466,
+      "looks": 0
+     },
+     {
+      "ms": 4973.952000000001,
+      "looks": 0
+     }
+    ],
+    "before_s": 48.4,
+    "after_s": 39.6,
+    "before_ok": true,
+    "after_ok": true
+   }
+  ]
+ },
+ {
+  "name": "claude_code claude-sonnet-5-6",
+  "turns": 4,
+  "instructions": 16,
+  "before_p50": 1955,
+  "after_p50": 2184,
+  "before_p90": 3719,
+  "after_p90": 2575,
+  "paired_ratio": 1.094,
+  "ci95": [
+   1.005,
+   1.164
+  ],
+  "first_before": 3597,
+  "first_after": 2143,
+  "later_before": 1845,
+  "later_after": 2192,
+  "looks_before": 4,
+  "looks_after": 0,
+  "turn_before_s": 26.1,
+  "turn_after_s": 26.5,
+  "correct_before": 4,
+  "correct_after": 4,
+  "faster_pairs": 6,
+  "trials": [
+   {
+    "seed": 51,
+    "before": [
+     {
+      "ms": 3474.49,
+      "looks": 1
+     },
+     {
+      "ms": 2052.3230000000003,
+      "looks": 0
+     },
+     {
+      "ms": 1860.3790000000008,
+      "looks": 0
+     },
+     {
+      "ms": 1806.960000000001,
+      "looks": 0
+     }
+    ],
+    "after": [
+     {
+      "ms": 1899.831,
+      "looks": 0
+     },
+     {
+      "ms": 1983.1409999999996,
+      "looks": 0
+     },
+     {
+      "ms": 1942.9490000000005,
+      "looks": 0
+     },
+     {
+      "ms": 2178.5870000000014,
+      "looks": 0
+     }
+    ],
+    "before_s": 29.2,
+    "after_s": 30.1,
+    "before_ok": true,
+    "after_ok": true
+   },
+   {
+    "seed": 52,
+    "before": [
+     {
+      "ms": 3250.41,
+      "looks": 1
+     },
+     {
+      "ms": 2756.209,
+      "looks": 0
+     },
+     {
+      "ms": 1671.7030000000013,
+      "looks": 0
+     },
+     {
+      "ms": 1841.335000000001,
+      "looks": 0
+     }
+    ],
+    "after": [
+     {
+      "ms": 2156.697,
+      "looks": 0
+     },
+     {
+      "ms": 2759.7469999999994,
+      "looks": 0
+     },
+     {
+      "ms": 2319.5560000000005,
+      "looks": 0
+     },
+     {
+      "ms": 2125.894000000002,
+      "looks": 0
+     }
+    ],
+    "before_s": 23.2,
+    "after_s": 23.8,
+    "before_ok": true,
+    "after_ok": true
+   },
+   {
+    "seed": 53,
+    "before": [
+     {
+      "ms": 3736.802,
+      "looks": 1
+     },
+     {
+      "ms": 2049.852,
+      "looks": 0
+     },
+     {
+      "ms": 1747.6329999999998,
+      "looks": 0
+     },
+     {
+      "ms": 1681.1090000000004,
+      "looks": 0
+     }
+    ],
+    "after": [
+     {
+      "ms": 2575.257,
+      "looks": 0
+     },
+     {
+      "ms": 2346.031,
+      "looks": 0
+     },
+     {
+      "ms": 2194.7180000000008,
+      "looks": 0
+     },
+     {
+      "ms": 1999.2549999999992,
+      "looks": 0
+     }
+    ],
+    "before_s": 23.7,
+    "after_s": 25.1,
+    "before_ok": true,
+    "after_ok": true
+   },
+   {
+    "seed": 54,
+    "before": [
+     {
+      "ms": 3718.535,
+      "looks": 1
+     },
+     {
+      "ms": 1759.6820000000007,
+      "looks": 0
+     },
+     {
+      "ms": 1848.8799999999992,
+      "looks": 0
+     },
+     {
+      "ms": 2395.245000000001,
+      "looks": 0
+     }
+    ],
+    "after": [
+     {
+      "ms": 2128.994,
+      "looks": 0
+     },
+     {
+      "ms": 2519.9629999999997,
+      "looks": 0
+     },
+     {
+      "ms": 2189.9500000000007,
+      "looks": 0
+     },
+     {
+      "ms": 2231.2440000000006,
+      "looks": 0
+     }
+    ],
+    "before_s": 28.5,
+    "after_s": 27.8,
+    "before_ok": true,
+    "after_ok": true
+   }
+  ]
+ }
+]

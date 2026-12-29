@@ -23,6 +23,9 @@ MAX_FLIGHT = 256 * 1024
 MAX_PLAINTEXT = 128 * 1024
 READ_BUDGET = 64 * 1024
 ALPN = b"raticode/2"
+# The file stream connection (file_streams.py): the same pinned identities, and its own
+# protocol name, so neither connection can be taken for the other.
+FILES_ALPN = b"raticode-files/1"
 
 
 class DeviceTLSError(ValueError):
@@ -71,7 +74,9 @@ class DeviceTLS:
         server: bool,
         enrollment: bool = False,
         trusted_pins: frozenset[bytes] | None = None,
+        alpn: bytes = ALPN,
     ) -> None:
+        self._alpn = alpn
         registry_mode = server and not enrollment and trusted_pins is not None
         if trusted_pins is not None and (not registry_mode or peer_pin is not None):
             raise DeviceTLSError("invalid_authentication_mode")
@@ -99,13 +104,13 @@ class DeviceTLS:
 
             def select_alpn(connection: SSL.Connection, protocols: list[bytes]) -> bytes:
                 del connection
-                if ALPN not in protocols:
+                if alpn not in protocols:
                     raise SSL.Error("unsupported_application_protocol")
-                return ALPN
+                return alpn
 
             context.set_alpn_select_callback(select_alpn)
         else:
-            context.set_alpn_protos([ALPN])
+            context.set_alpn_protos([alpn])
         # A fresh context per connection prevents resumption even on a peer that
         # emits TLS 1.3 tickets. No early-data APIs or TLS secrets logger is used.
         context.use_certificate(x509.load_pem_x509_certificate(certificate_pem))
@@ -167,7 +172,7 @@ class DeviceTLS:
                     return
                 if self._connection.get_protocol_version_name() != "TLSv1.3":
                     raise DeviceTLSError("unsupported_tls_version")
-                if self._connection.get_alpn_proto_negotiated() != ALPN:
+                if self._connection.get_alpn_proto_negotiated() != self._alpn:
                     self._failed = True
                     raise DeviceTLSError("unsupported_application_protocol")
                 if self.peer_pin is None:
@@ -198,6 +203,11 @@ class DeviceTLS:
         except SSL.WantReadError:
             self._output_since_drain = 0
             return b"".join(chunks)
+
+    @property
+    def room(self) -> int:
+        """How many more plaintext bytes ``send`` takes before the next ``drain``."""
+        return MAX_PLAINTEXT - self._output_since_drain
 
     def send(self, plaintext: bytes) -> None:
         self._check()

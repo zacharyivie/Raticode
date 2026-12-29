@@ -15,11 +15,11 @@ interface TransferBlobs {
 }
 
 /** Metadata and offsets commit with the inbox cursor; chunks are encrypted before that commit. */
-class FileTransfers(private val store: TransferBlobs) {
+class FileTransfers(private val store: TransferBlobs, /** Bytes this phone may keep; see [PhoneStorage]. */ private val limit: () -> Long = { PhoneStorage.NO_LIMIT }) {
     fun offer(state: JSONObject, thread: String, name: String, bytes: ByteArray, id: String = UUID.randomUUID().toString()): JSONObject {
         if (bytes.size > MAX_FILE) throw LiveStorageLimit("Files must be 10 MiB or smaller.")
         val files = state.optJSONObject("files") ?: JSONObject()
-        quota(files, bytes.size.toLong())
+        makeRoom(state, files, bytes.size.toLong())
         require(UUID.fromString(id).toString() == id && !files.has(id))
         val offer = JSONObject().put("file_id", id).put("name", FileMetadata.safeName(name)).put("mime", "application/octet-stream")
             .put("size", bytes.size).put("sha256", FileMetadata.digest(bytes)).put("expires_at", System.currentTimeMillis()/1000 + UPLOAD_SECONDS)
@@ -53,11 +53,19 @@ class FileTransfers(private val store: TransferBlobs) {
         state.remove("pending_imports")
         return true
     }
-    private fun quota(files: JSONObject, size: Long) {
-        val active = files.keys().asSequence().filter { files.getJSONObject(it).getString("state") !in setOf("failed", "cancelled") }.toList()
-        if (active.size >= 100) throw LiveStorageLimit("The 100-file limit is reached. Remove finished files before importing or downloading more.")
-        if (active.sumOf { files.getJSONObject(it).getLong("size") } + size > 50L * 1024 * 1024)
-            throw LiveStorageLimit("The 50 MiB file quota is full. Export files you want to keep, then remove finished files from this phone.")
+    /**
+     * Makes room for an upload of [size] bytes in the user's [limit]. Copies the desktop has had for an hour make way by
+     * themselves, oldest first, since it can show them again; newer ones may belong to a message still being written.
+     */
+    private fun makeRoom(state: JSONObject, files: JSONObject, size: Long) {
+        fun active() = files.keys().asSequence().filter { files.getJSONObject(it).let { file -> file.getString("direction") == "upload" && file.getString("state") !in setOf("failed", "cancelled") } }.toList()
+        fun fits() = active().let { it.size < MOST_UPLOADS && it.sumOf { id -> files.getJSONObject(id).getLong("size") } + size <= limit() }
+        val sent = active().filter { id -> files.getJSONObject(id).let { it.getString("state") == "available" && it.optLong("expires_at") < System.currentTimeMillis() / 1000 + UPLOAD_SECONDS - 3600 } }
+            .filter { !LiveJournal.referencesFile(state, it) }.sortedBy { files.getJSONObject(it).optLong("expires_at") }
+        for (id in sent) { if (fits()) return; remove(state, id) }
+        if (fits()) return
+        throw LiveStorageLimit(if (active().size >= MOST_UPLOADS) "$MOST_UPLOADS files from this phone are still on their way. Let some arrive, then send more."
+            else "This file doesn't fit the storage limit you set. Raise it in More, Storage.")
     }
     fun receive(state: JSONObject, event: JSONObject): JSONObject? {
         val payload = event.getJSONObject("payload")
@@ -67,14 +75,13 @@ class FileTransfers(private val store: TransferBlobs) {
         if (state.optJSONObject("expired_files")?.has(id) == true) return null
         if (type == "file.offer") {
             payload.fields("file_id", "name", "mime", "size", "sha256", "expires_at")
-            val size = payload.integer("size"); require(size in 0..MAX_FILE)
+            require(payload.integer("size") >= 0)
             require(payload.integer("expires_at") in (System.currentTimeMillis()/1000 + 1)..(System.currentTimeMillis()/1000 + 86400))
             require(payload.string("sha256", 64).matches(Regex("[a-f0-9]{64}")))
             require(payload.string("name", 160) == FileMetadata.safeName(payload.getString("name")))
             payload.string("mime", 120)
             val old = files.optJSONObject(id)
             if (old != null) { for (field in payload.keys()) require(old.get(field) == payload.get(field)); return null }
-            quota(files, size)
             files.put(id, JSONObject(payload.toString()).put("thread", event.uuid("thread_id")).put("direction", "download").put("state", "offered").put("offset", 0))
             return null
         }
@@ -84,6 +91,8 @@ class FileTransfers(private val store: TransferBlobs) {
             "file.status" -> status(file, payload, System.currentTimeMillis()/1000)
             "file.chunk" -> {
                 require(file.getLong("expires_at") > System.currentTimeMillis()/1000)
+                // Chunks are joined in memory, and desktops send them only up to this size; larger files are streamed.
+                require(file.getLong("size") <= MAX_FILE)
                 payload.fields("file_id", "offset", "data", "eof")
                 require(file.getString("direction") == "download" && file.getString("state") !in setOf("cancelled", "failed"))
                 val offset = payload.integer("offset"); val encoded = payload.string("data", 21846)
@@ -231,6 +240,7 @@ class FileTransfers(private val store: TransferBlobs) {
         fun holds(direction: String, state: String) =
             if (direction == "download") state == "available" else state in setOf("offered", "receiving", "available")
         const val MAX_FILE = 10L * 1024 * 1024; const val CHUNK = 16384
+        private const val MOST_UPLOADS = 100
         /**
          * How long an upload offer lasts. The desktop refuses one that ends more than a day after its own clock, so
          * a full day failed whenever the phone's clock ran even a fraction of a second ahead. Ten minutes short of a
