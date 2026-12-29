@@ -130,14 +130,15 @@ for (const browser of BROWSERS) {
       try { await run(); results[action] = "ok"; } catch (error) { results[action] = error.message.replace(/\s+/g, " ").slice(0, 300); }
     };
     try {
+      // Start the browser before timing the page: Edge's first start on a cold CI
+      // runner has taken more than 30 seconds on its own.
+      await engine.ensure();
       // Every request of a guarded tab waits for Raticode, its frames'
-      // included; one nobody answers keeps the page from finishing loading.
+      // included; one nobody answers keeps the page from finishing loading
+      // until the 30-second navigation timeout.
       const openStarted = Date.now();
       const opened = await call("open", { url: `${base}/` });
       const openSeconds = (Date.now() - openStarted) / 1000;
-      // A request left unanswered keeps the page loading until the 30-second navigation
-      // timeout. The first open also starts the browser, which took a CI runner 18.3 s
-      // for Edge, so anything well under the timeout counts as loaded.
       assert.ok(openSeconds < 25, `opening a page with a frame took ${openSeconds.toFixed(1)} s`);
       const page = tabs[0].contents;
       const out = () => page.evaluateIn("test", "document.getElementById('out').textContent");
